@@ -47,6 +47,11 @@
 #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
 #define NM_V2_HAS_AIR_COMPILER 1
 #include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+#if defined(NM_V2_A540)
+#define NM_V2_TARGET_CHIP_ID NM_AIR_CHIP_ADRENO_540
+#else
+#define NM_V2_TARGET_CHIP_ID NM_AIR_CHIP_ADRENO_740
+#endif
 #if __has_include("../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h")
 #define NM_V2_HAS_AIR_CACHE 1
 #include "../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h"
@@ -1289,7 +1294,7 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
         }
     }
 #if NM_V2_HAS_AIR_COMPILER
-    nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &_airCompiler);
+    nm_air_compiler_create(NM_V2_TARGET_CHIP_ID, &_airCompiler);
 #endif
     return self;
 }
@@ -7735,12 +7740,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
             req.function_name = bundle.internNS(entrySym);
         }
+#if defined(NM_V2_A540)
+        // Adreno 540 (a5xx) uses bindful descriptor tables rather than A6xx/A7xx bindless sets.
+        req.flags = NM_AIR_FLAG_ALLOW_FP16;
+        (void)forceFsDescSet1;
+#else
         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
             // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
             // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
             req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
         }
+#endif
         req.func_constants = fcBuf.empty() ? nullptr : fcBuf.data();
         req.func_constant_count = (uint32_t)fcBuf.size();
         req.linked_functions = bundle.linkedFuncs.empty() ? nullptr : bundle.linkedFuncs.data();
@@ -7759,18 +7770,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         bool haveKey = false;
         bool cacheHit = false;
         if (!captureDebug && (cacheDir || seedDir)) {
-            if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &req, &cacheKey) == NM_AIR_OK) {
+            if (nm_air_cache_compute_key(NM_V2_TARGET_CHIP_ID, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
         }
         if (haveKey && cacheDir) {
-            if (nm_air_cache_load(cacheDir, NM_AIR_CHIP_ADRENO_740, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+            if (nm_air_cache_load(cacheDir, NM_V2_TARGET_CHIP_ID, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
             }
         }
         if (!cacheHit && haveKey && seedDir && (!cacheDir || strcmp(seedDir, cacheDir) != 0)) {
-            if (nm_air_cache_load(seedDir, NM_AIR_CHIP_ADRENO_740, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+            if (nm_air_cache_load(seedDir, NM_V2_TARGET_CHIP_ID, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
             }
@@ -7809,10 +7820,33 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
                             (int)ast, detail.UTF8String ?: "");
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+            static std::atomic<uint32_t> sA540Ir3ErrLog{0};
+            const uint32_t ec = sA540Ir3ErrLog.fetch_add(1u, std::memory_order_relaxed);
+            if (ec < 4u) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "NMV2 IR3ERR st=%d fn=%.20s %.32s",
+                         (int)ast, fn->_name.UTF8String ?: "?", detail.UTF8String ?: "");
+                nm_v2_a540_diag_meta(22u + ec, msg);
+            }
+#endif
             nm_air_shader_free(&compiled);
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, detail);
             return NO;
         }
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        {
+            static std::atomic<uint32_t> sA540Ir3OkLog{0};
+            const uint32_t oc = sA540Ir3OkLog.fetch_add(1u, std::memory_order_relaxed);
+            if (oc < 4u) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "NMV2 IR3OK stg=%lu sz=%zu cl=%u %.24s",
+                         (unsigned long)fn->_functionType, compiled.ir3_byte_count,
+                         compiled.reflection.constlen_vec4s, fn->_name.UTF8String ?: "?");
+                nm_v2_a540_diag_meta(26u + oc, msg);
+            }
+        }
+#endif
 
         if (fn->_hasAirCompiled) {
             nm_air_shader_free(&fn->_airCompiled);

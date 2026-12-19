@@ -1016,13 +1016,14 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
                                (req->missing_linked_function_count == 0);
     const bool want_debug_text = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0;
 
+    const uint32_t chip_id = nm_air_compiler_chip_id(compiler);
     NmAirCacheKey key{};
     bool have_key = false;
-    if (can_use_cache) {
-        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, req, &key) == NM_AIR_OK) {
+    if (can_use_cache && chip_id != 0u) {
+        if (nm_air_cache_compute_key(chip_id, req, &key) == NM_AIR_OK) {
             have_key = true;
             if (!want_debug_text) {
-                if (nm_air_cache_load(cache_dir, NM_AIR_CHIP_ADRENO_740, &key, out_shader) == NM_AIR_CACHE_HIT) {
+                if (nm_air_cache_load(cache_dir, chip_id, &key, out_shader) == NM_AIR_CACHE_HIT) {
                     if (out_cache_hit) *out_cache_hit = 1;
                     return NM_AIR_OK;
                 }

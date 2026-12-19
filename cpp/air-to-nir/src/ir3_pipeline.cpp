@@ -245,9 +245,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     struct ir3_shader_options sh_opts{};
-    if (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) {
-        // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size folds to
-        // immediate 64 instead of reading unpopulated IR3_DP_FS(subgroup_size) driver params.
+    if (!compiler->info->props.supports_double_threadsize ||
+        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups)) {
+        // Force single wavesize when hardware lacks double threadsize (e.g., Adreno 540)
+        // or for FS subgroup shaders so nir_load_subgroup_size folds to immediate.
         sh_opts.api_wavesize = IR3_SINGLE_ONLY;
         sh_opts.real_wavesize = IR3_SINGLE_ONLY;
     } else {
@@ -270,7 +271,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        res.error_detail = "ir3_shader_get_variant failed to emit Adreno IR3 binary";
         return res;
     }
 

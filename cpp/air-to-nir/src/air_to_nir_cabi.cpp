@@ -67,7 +67,9 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740) return NM_AIR_ERR_UNSUPPORTED_CHIP;
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_540) {
+        return NM_AIR_ERR_UNSUPPORTED_CHIP;
+    }
 
     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
@@ -76,20 +78,22 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    const uint8_t gen = info ? fd_dev_gen(&ctx->dev_id) : 0;
+    if (!info || (gen != 7 && gen != 5)) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
-    opts.push_ubo_with_preamble = true;
+    // Adreno 5xx (A540) lacks shader preambles (ir3_compiler.c asserts compiler->has_preamble).
+    opts.push_ubo_with_preamble = (gen >= 6);
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
-    opts.storage_16bit = info->props.storage_16bit;
+    opts.storage_16bit = (gen >= 6) ? info->props.storage_16bit : false;
     // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
-    opts.uche_trap_base = 0x0001fffffffff000ull;
+    opts.uche_trap_base = (gen >= 6) ? 0x0001fffffffff000ull : 0ull;
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
@@ -109,6 +113,10 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     if (compiler->ir3) ir3_compiler_destroy(compiler->ir3);
 #endif
     std::free(compiler);
+}
+
+uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
+    return compiler ? compiler->chip_id : 0u;
 }
 
 int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {

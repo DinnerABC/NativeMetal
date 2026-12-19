@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
+#define NM_AIR_CHIP_ADRENO_540      UINT32_C(0x05040001)
 #define NM_AIR_CABI_VERSION         UINT32_C(3) /* v3: per-linked-function FCs + NmAirStitchGraph */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -429,6 +430,7 @@ typedef struct NmAirFunctionDesc {
 
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
 void        nm_air_compiler_destroy(NmAirCompiler *compiler);
+uint32_t    nm_air_compiler_chip_id(const NmAirCompiler *compiler);
 int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
 const char *nm_air_compiler_revision(void);
 
