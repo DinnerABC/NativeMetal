@@ -18521,6 +18521,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]]) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        nm_v2_a540_diag_meta(17u, descriptor.vertexFunction ? "NMV2 PSOERR bad_vs_cls" : "NMV2 PSOERR nil_vs");
+#endif
         if (error) {
             *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                    @"render pipeline requires valid NativeAdrenoMetalV2 vertex function");
@@ -18543,6 +18546,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (!descriptor.fragmentFunction) {
         // #237.2: Metal allows fragmentFunction == nil for depth-only / shadow-map pipelines!
         if (hasAnyColorAttachment) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+            nm_v2_a540_diag_meta(17u, "NMV2 PSOERR nil_fs_color");
+#endif
             if (error) {
                 *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                        @"render pipeline with color attachments requires a fragment function");
@@ -18552,6 +18558,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         fsFn = nm_v2_make_empty_depth_only_fs((id<MTLDevice>)self);
         synthesizedEmptyDepthFs = YES;
     } else if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        nm_v2_a540_diag_meta(17u, "NMV2 PSOERR bad_fs_cls");
+#endif
         if (error) {
             *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                    @"render pipeline requires valid NativeAdrenoMetalV2 fragment function");
@@ -18648,27 +18657,44 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
 #endif
             if (attrCount >= kNMV2MaxVertexAttrs) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540) && !NM_V2_HAS_AIR_COMPILER
+                continue;
+#else
                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 8 active vertex attributes");
                 return nil;
+#endif
             }
             const uint32_t vfmt = nm_v2_map_vertex_format(ad.format);
             if (vfmt == NM_VTX_FMT_NONE) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+                char msg[64];
+                snprintf(msg, sizeof(msg), "NMV2 PSOERR vfmt=%lu", (unsigned long)ad.format);
+                nm_v2_a540_diag_meta(17u, msg);
+#endif
                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat");
                 return nil;
             }
             const NSUInteger bufIdx = ad.bufferIndex;
             if (bufIdx >= kNMV2MaxComputeBufferSlots) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+                nm_v2_a540_diag_meta(17u, "NMV2 PSOERR vbuf_oor");
+#endif
                 if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"vertex attribute bufferIndex out of range");
                 return nil;
             }
             int32_t packedBinding = slotToBinding[bufIdx];
             if (packedBinding < 0) {
                 if (bindingCount >= kNMV2MaxVertexBindings) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540) && !NM_V2_HAS_AIR_COMPILER
+                    continue;
+#else
                     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 8 vertex buffer bindings");
                     return nil;
+#endif
                 }
                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
                 if (ld) {
+#if !(TARGET_OS_IPHONE && defined(NM_V2_A540) && !NM_V2_HAS_AIR_COMPILER)
                     // Support PerVertex, PerInstance (stepRate==1), and Constant (stride=0, stepRate==0).
                     if ((ld.stepFunction != MTLVertexStepFunctionPerVertex &&
                          ld.stepFunction != MTLVertexStepFunctionPerInstance &&
@@ -18681,6 +18707,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                         }
                         return nil;
                     }
+#endif
                 }
                 packedBinding = (int32_t)bindingCount;
                 slotToBinding[bufIdx] = packedBinding;
@@ -18719,6 +18746,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
         if (mapped == NM_FMT_NONE) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+            char msg[64];
+            snprintf(msg, sizeof(msg), "NMV2 PSOERR fmt=%lu i=%lu", (unsigned long)ca.pixelFormat, (unsigned long)i);
+            nm_v2_a540_diag_meta(17u, msg);
+#endif
             nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported colorAttachments[%lu] mtlFmt=%lu vs=%s fs=%s)",
                             (unsigned long)i, (unsigned long)ca.pixelFormat,
                             vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
@@ -18888,8 +18920,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     for (int i = 0; i < 8; ++i) attFmts[i] = mrtExt.mrts[i].pixel_format;
     attFmts[8] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.depthAttachmentPixelFormat);
     attFmts[9] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.stencilAttachmentPixelFormat);
-    const uint32_t sampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+    uint32_t sampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    if (sampleCount > 4u) sampleCount = 4u;
+#endif
     if (sampleCount != 1u && sampleCount != 2u && sampleCount != 4u) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        char msg[64];
+        snprintf(msg, sizeof(msg), "NMV2 PSOERR msaa=%u", sampleCount);
+        nm_v2_a540_diag_meta(17u, msg);
+#endif
         nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported sampleCount=%u vs=%s fs=%s)",
                         sampleCount, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
         if (error) {
@@ -19215,6 +19255,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     @synchronized(st) {
         st->_pipelineCache[cacheKey] = pso;
     }
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    static std::atomic<uint32_t> sPsoOkCount{0};
+    const uint32_t pc = sPsoOkCount.fetch_add(1u, std::memory_order_relaxed);
+    if (pc < 2u) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "NMV2 PSO OK #%u fmt0=%u", pc + 1u, (unsigned)mrt0Fmt);
+        nm_v2_a540_diag_meta(18u + pc, msg);
+    }
+#endif
     return pso;
 }
 
