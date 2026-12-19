@@ -99,10 +99,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    if (gen < 6) {
-        // Adreno 540 (a5xx) has no preamble to push UBO ranges; keep all UBO loads via UBO_PTRS.
-        ir3_shader_debug = static_cast<enum ir3_shader_debug>(ir3_shader_debug | IR3_DBG_NOUBOOPT);
-    }
+    // On Adreno 540 (gen == 5), opts.push_ubo_with_preamble is false, so
+    // ir3_nir_analyze_ubo_ranges still runs and lowers constant-offset UBO loads
+    // into ubo_ranges uploaded via CP_LOAD_STATE4 (ST4_CONSTANTS), matching Mesa fd5.
     glsl_type_singleton_init_or_ref();
 #endif
 
