@@ -3,13 +3,20 @@
 // Phase 2 Compute + Blit + IOSurface + macOS 27.3 Private SPIs backed by Rust `native-metal-v2-ffi`
 // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
 
+#include <TargetConditionals.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#if TARGET_OS_IPHONE
+#import <IOSurface/IOSurfaceRef.h>
+#import <IOSurface/IOSurfaceObjC.h>
+#include <mach/vm_map.h>
+#else
 #import <IOSurface/IOSurface.h>
+#include <mach/mach_vm.h>
+#endif
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <objc/message.h>
@@ -541,7 +548,11 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
         return NO;
     }
     const uint32_t perSp = (uint32_t)perSp64;
+#if defined(NM_V2_A540)
+    const uint64_t totalBo = 4ULL * (uint64_t)perSp; // A540 num_sp_cores = 4
+#else
     const uint64_t totalBo = 6ULL * (uint64_t)perSp; // A740 num_sp_cores = 6
+#endif
     if (outPerItem) *outPerItem = perItem;
     if (outPerSp) *outPerSp = perSp;
     if (outTotalBo) *outTotalBo = totalBo;
@@ -634,6 +645,9 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
 
 // Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
 static BOOL nm_check_publish_marker(void) {
+#if TARGET_OS_IPHONE
+    return YES;
+#else
     Dl_info info{};
     if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
         return YES;
@@ -650,6 +664,7 @@ static BOOL nm_check_publish_marker(void) {
     // Also honor explicit env override for standalone CLI harness testing on macOS.
     const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
     return (env && env[0] == '1') ? YES : NO;
+#endif
 }
 
 // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
@@ -748,19 +763,29 @@ static inline BOOL nm_v2_query_vm_object_identity(uint64_t cpuAddr,
     if (outObjId) *outObjId = 0ULL;
     if (outObjOffset) *outObjOffset = 0ULL;
     if (cpuAddr == 0ULL || byteExtent == 0ULL) return NO;
+#if TARGET_OS_IPHONE
+    vm_address_t addr = (vm_address_t)cpuAddr;
+    vm_size_t size = 0;
+#else
     mach_vm_address_t addr = (mach_vm_address_t)cpuAddr;
     mach_vm_size_t size = 0;
+#endif
     natural_t depth = 0;
     for (uint32_t step = 0; step < 16u; ++step) {
         vm_region_submap_info_data_64_t info{};
         mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+#if TARGET_OS_IPHONE
+        const kern_return_t kr = vm_region_recurse_64(
+            mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &count);
+#else
         const kern_return_t kr = mach_vm_region_recurse(
             mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &count);
+#endif
         if (kr != KERN_SUCCESS) return NO;
-        if (addr > (mach_vm_address_t)cpuAddr) return NO;
+        if ((uint64_t)addr > cpuAddr) return NO;
         if (info.is_submap) {
             depth += 1u;
-            addr = (mach_vm_address_t)cpuAddr;
+            addr = (decltype(addr))cpuAddr;
             continue;
         }
         const uint64_t relInRegion = cpuAddr - (uint64_t)addr;
@@ -1174,7 +1199,11 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     if (IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
+#if defined(NM_V2_A540)
+        _registryID = 0x05040001ULL;
+#else
         _registryID = 0x43050a01ULL;
+#endif
     }
     nm_v2_device_get_info(_dev, &_devInfo);
     dispatch_queue_attr_t compAttr = dispatch_queue_attr_make_with_autorelease_frequency(
@@ -4691,7 +4720,11 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 @end
 
 // Principal discovery shell (`MetalPluginClassName` in Info.plist).
+#if TARGET_OS_IPHONE
+@interface NativeAdrenoMetalDevice : NSObject
+#else
 @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
+#endif
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 
@@ -11809,7 +11842,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 - (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
     (void)residencySets; (void)count;
 }
-- (void)synchronizeResource:(id<MTLResource>)resource {
+- (void)_nmv2SynchronizeResource:(id<MTLResource>)resource {
     // Pass D1/D2 P1 + #510 P1 #5 / P2 #17: Emit barrier even when _hasGpuCommands == NO to sync prior CBs,
     // and seal any pending shadow write for `resource` (checking BOTH plane 0 and plane 1!) so CPU access sees published data.
     if (_cmdBuf && _cmdBuf->_batch) {
@@ -11857,19 +11890,23 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
         }
     }
 }
+- (void)synchronizeResource:(id<MTLResource>)resource {
+    [self _nmv2SynchronizeResource:resource];
+}
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)slice; (void)level;
-    [self synchronizeResource:texture];
+    [self _nmv2SynchronizeResource:texture];
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void)texture; }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)texture; (void)slice; (void)level;
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
-    [self synchronizeResource:texture];
+    [self _nmv2SynchronizeResource:texture];
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
-    [self synchronizeTexture:texture slice:slice level:level];
+    (void)slice; (void)level;
+    [self _nmv2SynchronizeResource:texture];
 }
 - (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor {
     (void)texture; (void)pattern; (void)accessor;
@@ -14426,9 +14463,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
+#if TARGET_OS_IPHONE
+    [self memoryBarrierWithScope:(MTLBarrierScope)4
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
+#else
     [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
+#endif
 }
 - (void)useResourceGroup:(id)group usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (![group isKindOfClass:[NMV2ResourceGroup class]]) return;
@@ -15758,11 +15801,19 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return w ? w : self;
 }
 
+#if defined(NM_V2_A540)
+- (NSString *)name { return @"Qualcomm Adreno 540 (NativeMetal V2)"; }
+- (uint64_t)registryID {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return st ? st->_registryID : 0x05040001ULL;
+}
+#else
 - (NSString *)name { return @"Qualcomm Adreno 740 (NativeMetal V2)"; }
 - (uint64_t)registryID {
     NMV2DeviceState *st = nm_v2_state(self);
     return st ? st->_registryID : 0x43050a01ULL;
 }
+#endif
 - (BOOL)isBuiltIn { return YES; }
 - (BOOL)isSystemDefaultDevice { return YES; }
 - (BOOL)isLowPower { return NO; }
@@ -15787,9 +15838,15 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 // Report MTLFeatureProfileMac2 (10002) + vendor metadata so Apple's _MTLDevice
 // MTLCompilerService XPC compiles live MSL -> AIR bitcode cleanly without m2v (#197).
 - (uint64_t)featureProfile { return 10002; }
+#if defined(NM_V2_A540)
+- (NSString *)productName { return @"Qualcomm Adreno 540"; }
+- (NSString *)vendorName { return @"Qualcomm"; }
+- (NSString *)familyName { return @"Adreno540"; }
+#else
 - (NSString *)productName { return @"Qualcomm Adreno 740"; }
 - (NSString *)vendorName { return @"Qualcomm"; }
 - (NSString *)familyName { return @"Adreno740"; }
+#endif
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
     return (featureSet >= 10000 && featureSet <= 10005);
 }
@@ -19109,9 +19166,23 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+static inline void nm_v2_a540_progress_marker(io_service_t port, uint16_t code) {
+    if (!port) return;
+    io_connect_t c = 0;
+    if (IOServiceOpen(port, mach_task_self(), 0x41470000u | (uint32_t)code, &c) == KERN_SUCCESS && c) {
+        IOServiceClose(c);
+    }
+}
+#endif
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+#if TARGET_OS_IPHONE
+    self = [super init];
+    if (!self) return nil;
+#else
     // Keep this IOGPUMetalDevice discovery shell alive forever because -[IOGPUMetalDevice dealloc]
     // crashes tearing down uninitialized _deviceRef state when IOGPUMetalDevice's own private
     // initializer was not run. The registered Metal device returned to callers is our separate
@@ -19122,24 +19193,48 @@ static Class nm_v2_metal_device_class(void) {
     @synchronized(keptShells) {
         [keptShells addObject:self];
     }
+#endif
 
     if (!port || !nm_check_publish_marker()) {
         return nil;
     }
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    // CheeseburgerGpuService serves one exclusive 0x4147 client (backboardd); prevent
+    // auxiliary daemons from racing to claim it unless explicitly forced for CLI tests.
+    const char *prog = getprogname();
+    const char *forceEnv = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
+    const BOOL allowed = (prog && strcmp(prog, "backboardd") == 0) || (forceEnv && forceEnv[0] == '1');
+    if (!allowed) {
+        return nil;
+    }
+    nm_v2_a540_progress_marker(port, 0x100u);
+#endif
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
     if (!state) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        nm_v2_a540_progress_marker(port, 0x10cu);
+#endif
         return nil;
     }
     Class cls = nm_v2_metal_device_class();
     if (!cls) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        nm_v2_a540_progress_marker(port, 0x10bu);
+#endif
         return nil;
     }
     id deviceObj = [[cls alloc] init];
     if (!deviceObj) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        nm_v2_a540_progress_marker(port, 0x10bu);
+#endif
         return nil;
     }
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    nm_v2_a540_progress_marker(port, 0x102u);
+#endif
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
 
