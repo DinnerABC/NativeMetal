@@ -4739,6 +4739,48 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
 
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+extern "C" void nm_v2_a540_diag_meta(uint64_t handle, const char *text);
+
+static void nm_v2_a540_log_unknown_sel(id selfObj, SEL sel) {
+    static std::atomic<uint32_t> sUnknownCount{0};
+    const uint32_t n = sUnknownCount.fetch_add(1u, std::memory_order_relaxed);
+    if (n >= 16u) return;
+    const char *cname = selfObj ? class_getName(object_getClass(selfObj)) : "nil";
+    const char *sname = sel ? sel_getName(sel) : "null";
+    char msg[64];
+    snprintf(msg, sizeof(msg), "NMV2 UNK %.16s.%.36s", cname, sname);
+    nm_v2_a540_diag_meta(4u + (n & 7u), msg);
+}
+
+static NSMethodSignature *nm_v2_a540_fallback_sig(SEL selector) {
+    const char *name = selector ? sel_getName(selector) : "";
+    size_t colons = 0;
+    for (const char *p = name; p && *p; ++p) {
+        if (*p == ':') ++colons;
+    }
+    if (colons > 12) colons = 12;
+    char types[20];
+    types[0] = 'q';
+    types[1] = '@';
+    types[2] = ':';
+    for (size_t i = 0; i < colons; ++i) types[3 + i] = '@';
+    types[3 + colons] = '\0';
+    return [NSMethodSignature signatureWithObjCTypes:types];
+}
+
+static void nm_v2_a540_forward_unknown(id selfObj, NSInvocation *invocation) {
+    nm_v2_a540_log_unknown_sel(selfObj, invocation.selector);
+    const NSUInteger retLen = invocation.methodSignature.methodReturnLength;
+    if (retLen > 0) {
+        uint64_t zero[8] = {};
+        if (retLen <= sizeof(zero)) {
+            [invocation setReturnValue:zero];
+        }
+    }
+}
+#endif
+
 @implementation NMV2Object
 + (void)initialize {
     if (self == [NMV2Object class]) {
@@ -4764,6 +4806,15 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
     }
     return [super resolveInstanceMethod:sel];
 }
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+    NSMethodSignature *sig = [super methodSignatureForSelector:selector];
+    return sig ? sig : nm_v2_a540_fallback_sig(selector);
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    nm_v2_a540_forward_unknown(self, invocation);
+}
+#endif
 @end
 
 @implementation NMV2ResourceGroup
@@ -15775,6 +15826,80 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return nm_v2_resolve_ref_instance_method((Class)cls, selector, "IOGPUMetalDevice");
 }
 
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+struct NMV2IOS16Limits {
+    uint32_t maxFramebufferStorageBits, linearTextureArrayAlignmentBytes, linearTextureArrayAlignmentSlice;
+    uint32_t maxTileBuffers, maxTileTextures, maxTileSamplers, maxTileInlineDataSize, minTilePixels;
+    uint32_t maxColorAttachments, maxVertexAttributes, maxVertexBuffers, maxVertexTextures, maxVertexSamplers, maxVertexInlineDataSize, maxInterpolants;
+    uint32_t maxFragmentBuffers, maxFragmentTextures, maxFragmentSamplers, maxFragmentInlineDataSize;
+    uint32_t maxComputeBuffers, maxComputeTextures, maxComputeSamplers, maxComputeInlineDataSize, maxComputeLocalMemorySizes;
+    uint32_t maxTotalComputeThreadsPerThreadgroup, maxComputeThreadgroupMemory;
+    float maxLineWidth, maxPointSize;
+    uint32_t maxVisibilityQueryOffset, padmaxBufferLength, minConstantBufferAlignmentBytes, minBufferNoCopyAlignmentBytes;
+    uint32_t maxTextureWidth1D, maxTextureWidth2D, maxTextureHeight2D, maxTextureWidth3D, maxTextureHeight3D, maxTextureDepth3D, maxTextureDimensionCube, maxTextureLayers;
+    uint32_t linearTextureAlignmentBytes, iosurfaceTextureAlignmentBytes, iosurfaceReadOnlyTextureAlignmentBytes, deviceLinearTextureAlignmentBytes, deviceLinearReadOnlyTextureAlignmentBytes;
+    uint32_t maxFunctionConstantIndices, maxComputeThreadgroupMemoryAlignmentBytes, maxInterpolatedComponents, maxTessellationFactor;
+    uint32_t maxIndirectBuffers, maxIndirectTextures, maxIndirectSamplers, maxIndirectSamplersPerDevice, maxFenceInstances, maxViewportCount, maxCustomSamplePositions;
+    uint32_t maxVertexAmplificationFactor, maxVertexAmplificationCount, maxTextureBufferWidth, maxComputeAttributes, maxIOCommandsInFlight, maxPredicatedNestingDepth;
+    uint32_t maxAccelerationStructureLevels, maxConstantBufferArguments;
+    uint64_t maxBufferLength;
+};
+static_assert(sizeof(NMV2IOS16Limits) == 264, "iOS 16 20H392 _MTLDevice limits layout");
+
+static const NMV2IOS16Limits *nm_v2_a540_ios16_limits(void) {
+    static NMV2IOS16Limits sLimits{};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sLimits.maxFramebufferStorageBits = 32;
+        sLimits.linearTextureArrayAlignmentBytes = 64;
+        sLimits.linearTextureArrayAlignmentSlice = 64;
+        sLimits.maxColorAttachments = 8;
+        sLimits.maxVertexAttributes = 16;
+        sLimits.maxVertexBuffers = 8;
+        sLimits.maxVertexTextures = 16;
+        sLimits.maxVertexSamplers = 16;
+        sLimits.maxVertexInlineDataSize = 4096;
+        sLimits.maxInterpolants = 16;
+        sLimits.maxFragmentBuffers = 8;
+        sLimits.maxFragmentTextures = 16;
+        sLimits.maxFragmentSamplers = 16;
+        sLimits.maxFragmentInlineDataSize = 4096;
+        sLimits.maxComputeBuffers = 8;
+        sLimits.maxComputeTextures = 16;
+        sLimits.maxComputeSamplers = 16;
+        sLimits.maxComputeInlineDataSize = 4096;
+        sLimits.maxTotalComputeThreadsPerThreadgroup = 512;
+        sLimits.maxComputeThreadgroupMemory = 32768;
+        sLimits.maxLineWidth = 1.0f;
+        sLimits.maxPointSize = 511.0f;
+        sLimits.minConstantBufferAlignmentBytes = 64;
+        sLimits.minBufferNoCopyAlignmentBytes = 4096;
+        sLimits.maxTextureWidth1D = 16384;
+        sLimits.maxTextureWidth2D = 16384;
+        sLimits.maxTextureHeight2D = 16384;
+        sLimits.maxTextureWidth3D = 2048;
+        sLimits.maxTextureHeight3D = 2048;
+        sLimits.maxTextureDepth3D = 2048;
+        sLimits.maxTextureDimensionCube = 16384;
+        sLimits.maxTextureLayers = 2048;
+        sLimits.linearTextureAlignmentBytes = 64;
+        sLimits.iosurfaceTextureAlignmentBytes = 64;
+        sLimits.iosurfaceReadOnlyTextureAlignmentBytes = 64;
+        sLimits.deviceLinearTextureAlignmentBytes = 64;
+        sLimits.deviceLinearReadOnlyTextureAlignmentBytes = 64;
+        sLimits.maxFunctionConstantIndices = 65536;
+        sLimits.maxComputeThreadgroupMemoryAlignmentBytes = 16;
+        sLimits.maxInterpolatedComponents = 64;
+        sLimits.maxViewportCount = 16;
+        sLimits.maxVertexAmplificationFactor = 1;
+        sLimits.maxVertexAmplificationCount = 1;
+        sLimits.maxIOCommandsInFlight = 1;
+        sLimits.maxBufferLength = 16ULL * 1024ULL * 1024ULL;
+    });
+    return &sLimits;
+}
+#endif
+
 @implementation NMV2DeviceMethods
 
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -15784,6 +15909,31 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return ((BOOL (*)(struct objc_super *, SEL, SEL))objc_msgSendSuper)(
         &sup, @selector(respondsToSelector:), selector);
 }
+
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+- (const NMV2IOS16Limits *)limits {
+    return nm_v2_a540_ios16_limits();
+}
+- (void)initLimits {
+    (void)nm_v2_a540_ios16_limits();
+}
+- (void)initFeatureQueries {
+    static char sFeatInitKey = 0;
+    if (objc_getAssociatedObject(self, &sFeatInitKey)) return;
+    objc_setAssociatedObject(self, &sFeatInitKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    Class superCls = class_getSuperclass(object_getClass(self));
+    IMP imp = superCls ? class_getMethodImplementation(superCls, @selector(initFeatureQueries)) : nullptr;
+    if (imp) ((void (*)(id, SEL))imp)(self, @selector(initFeatureQueries));
+}
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+    Class superCls = class_getSuperclass(object_getClass(self));
+    NSMethodSignature *sig = superCls ? [superCls instanceMethodSignatureForSelector:selector] : nil;
+    return sig ? sig : nm_v2_a540_fallback_sig(selector);
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    nm_v2_a540_forward_unknown(self, invocation);
+}
+#endif
 
 - (io_service_t)acceleratorPort {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -15837,9 +15987,13 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (uint64_t)dedicatedMemorySize { return 0; }
 - (uint32_t)hwResourcePoolCount { return 0; }
 - (uint64_t)cmdBufArgsSize { return 48; }
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+- (uint64_t)featureProfile { return (uint64_t)NSUIntegerMax; }
+#else
 // Report MTLFeatureProfileMac2 (10002) + vendor metadata so Apple's _MTLDevice
 // MTLCompilerService XPC compiles live MSL -> AIR bitcode cleanly without m2v (#197).
 - (uint64_t)featureProfile { return 10002; }
+#endif
 #if defined(NM_V2_A540)
 - (NSString *)productName { return @"Qualcomm Adreno 540"; }
 - (NSString *)vendorName { return @"Qualcomm"; }
@@ -15850,7 +16004,11 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (NSString *)familyName { return @"Adreno740"; }
 #endif
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    return (featureSet <= 12);
+#else
     return (featureSet >= 10000 && featureSet <= 10005);
+#endif
 }
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
     return [self supportsFeatureSet:featureSet];
@@ -16156,6 +16314,18 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    switch (gpuFamily) {
+        case MTLGPUFamilyCommon1:
+        case MTLGPUFamilyCommon2:
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
+        case MTLGPUFamilyApple3:
+            return YES;
+        default:
+            return NO;
+    }
+#else
     switch (gpuFamily) {
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
@@ -16171,6 +16341,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
             // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.
             return NO;
     }
+#endif
 }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
@@ -19152,8 +19323,17 @@ static Class nm_v2_metal_device_class(void) {
         unsigned count = 0;
         Method *methods = class_copyMethodList([NMV2DeviceMethods class], &count);
         for (unsigned i = 0; i < count; ++i) {
-            class_addMethod(cls, method_getName(methods[i]), method_getImplementation(methods[i]),
-                            method_getTypeEncoding(methods[i]));
+            SEL sel = method_getName(methods[i]);
+            const char *types = method_getTypeEncoding(methods[i]);
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+            if (sel == sel_registerName("limits")) {
+                Method baseLim = class_getInstanceMethod(base, sel);
+                if (baseLim && method_getTypeEncoding(baseLim)) {
+                    types = method_getTypeEncoding(baseLim);
+                }
+            }
+#endif
+            class_addMethod(cls, sel, method_getImplementation(methods[i]), types);
         }
         free(methods);
         class_addProtocol(cls, @protocol(MTLDevice));
@@ -19175,6 +19355,14 @@ static inline void nm_v2_a540_progress_marker(io_service_t port, uint16_t code) 
     if (IOServiceOpen(port, mach_task_self(), 0x41470000u | (uint32_t)code, &c) == KERN_SUCCESS && c) {
         IOServiceClose(c);
     }
+}
+
+static void nm_v2_a540_uncaught_handler(NSException *ex) {
+    const char *name = ex.name.UTF8String ?: "NSException";
+    const char *reason = ex.reason.UTF8String ?: "unknown";
+    char msg[64];
+    snprintf(msg, sizeof(msg), "NMV2 EXC %.14s:%.36s", name, reason);
+    nm_v2_a540_diag_meta(1u, msg);
 }
 #endif
 
@@ -19204,6 +19392,10 @@ static inline void nm_v2_a540_progress_marker(io_service_t port, uint16_t code) 
     if (!allowed) {
         return nil;
     }
+    static dispatch_once_t excOnce;
+    dispatch_once(&excOnce, ^{
+        NSSetUncaughtExceptionHandler(&nm_v2_a540_uncaught_handler);
+    });
     nm_v2_a540_progress_marker(port, 0x100u);
 #endif
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
@@ -19220,16 +19412,34 @@ static inline void nm_v2_a540_progress_marker(io_service_t port, uint16_t code) 
 #endif
         return nil;
     }
-    id deviceObj = [[cls alloc] init];
+    id allocated = [cls alloc];
+    if (!allocated) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+        nm_v2_a540_progress_marker(port, 0x10bu);
+#endif
+        return nil;
+    }
+    // Attach state BEFORE -[_MTLDevice init] so initLimits/limits/featureProfile see it immediately.
+    objc_setAssociatedObject(allocated, &kNMV2DeviceStateKey, state,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    id deviceObj = [allocated init];
     if (!deviceObj) {
 #if TARGET_OS_IPHONE && defined(NM_V2_A540)
         nm_v2_a540_progress_marker(port, 0x10bu);
 #endif
         return nil;
     }
-    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 #if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    @try {
+        if ([deviceObj respondsToSelector:sel_registerName("initLimits")]) {
+            ((void (*)(id, SEL))objc_msgSend)(deviceObj, sel_registerName("initLimits"));
+        }
+        if ([deviceObj respondsToSelector:sel_registerName("initFeatureQueries")]) {
+            ((void (*)(id, SEL))objc_msgSend)(deviceObj, sel_registerName("initFeatureQueries"));
+        }
+    } @catch (NSException *ex) {
+        nm_v2_a540_uncaught_handler(ex);
+    }
     nm_v2_a540_progress_marker(port, 0x102u);
 #endif
     return (NativeAdrenoMetalDevice *)deviceObj;
