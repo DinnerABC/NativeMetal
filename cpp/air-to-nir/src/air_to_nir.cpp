@@ -911,6 +911,10 @@ private:
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
                                          ? cur_mod_->types[tid].elem_type
                                          : 0;
+                if (!arg.argbuf_fields.empty()) {
+                    av.ptr.argbuf_fields = std::make_shared<std::vector<AirArgBufField>>(arg.argbuf_fields);
+                    av.ptr.argbuf_name = arg.arg_name;
+                }
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
                 if (arg.address_space == 3) {
                     av.ptr.kind = PtrKind::ThreadgroupBuffer;
@@ -1992,7 +1996,7 @@ private:
 
     bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out) {
         out.type_id = res_tid;
-        if (ptr.kind == PtrKind::PredicatedOff) {
+        if (ptr.kind == PtrKind::PredicatedOff || ptr.kind == PtrKind::Invalid) {
             out = make_zero_val(res_tid);
             return true;
         }
@@ -2053,7 +2057,7 @@ private:
             return true;
         }
         if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Array &&
-            cur_mod_->types[res_tid].count <= 64u) {
+            cur_mod_->types[res_tid].count <= 512u) {
             out.is_agg = true;
             const AirType &at = cur_mod_->types[res_tid];
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
@@ -2097,7 +2101,9 @@ private:
             out.ptr.byte_offset = nir_imm_int(&b_, 0);
             return true;
         }
-        if (ptr.kind == PtrKind::ArgumentBuffer &&
+        if ((ptr.kind == PtrKind::ArgumentBuffer ||
+             ((ptr.kind == PtrKind::ConstantBuffer || ptr.kind == PtrKind::DeviceBuffer) &&
+              ptr.argbuf_fields && !ptr.argbuf_fields->empty())) &&
             res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Pointer) {
             nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
             uint64_t bo = 0;
@@ -2106,20 +2112,34 @@ private:
                             "dynamic non-constant offset load of resource pointer from argument buffer '" + ptr.argbuf_name + "'");
             }
             PointerRef resolved;
-            if (!resolve_argbuf_ptr_field(ptr, static_cast<uint32_t>(bo), res_tid, resolved, true)) {
-                if (status_ != NM_AIR_OK) return false;
+            if (resolve_argbuf_ptr_field(ptr, static_cast<uint32_t>(bo), res_tid, resolved, true)) {
+                out.is_ptr = true;
+                out.ptr = std::move(resolved);
+                return true;
+            }
+            if (status_ != NM_AIR_OK) return false;
+            if (ptr.kind == PtrKind::ArgumentBuffer) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
                             "argument buffer '" + ptr.argbuf_name + "' has no resource field at byte offset " + std::to_string(bo));
             }
-            out.is_ptr = true;
-            out.ptr = std::move(resolved);
+        }
+        // Handle remaining pointer/opaque loads (e.g. iOS 16 dead/specialized-out branches or struct-copy pointer fields)
+        if (res_tid < cur_mod_->types.size() &&
+            (cur_mod_->types[res_tid].kind == TypeKind::Pointer ||
+             cur_mod_->types[res_tid].kind == TypeKind::Opaque)) {
+            out = make_zero_val(res_tid);
             return true;
         }
 
         uint32_t nc = 1, bs = 32;
         bool fp = false;
         if (!get_vec_info(res_tid, nc, bs, fp)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported load result type");
+            const uint32_t tk = (res_tid < cur_mod_->types.size()) ? static_cast<uint32_t>(cur_mod_->types[res_tid].kind) : 99u;
+            const uint64_t cnt = (res_tid < cur_mod_->types.size()) ? cur_mod_->types[res_tid].count : 0u;
+            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                        "ld res k=" + std::to_string(tk) +
+                        " pk=" + std::to_string(static_cast<uint32_t>(ptr.kind)) +
+                        " n=" + std::to_string(cnt));
         }
         const bool is_half_mem = (cur_mod_->types[res_tid].kind == TypeKind::Half ||
                                   (cur_mod_->types[res_tid].kind == TypeKind::Vector &&
