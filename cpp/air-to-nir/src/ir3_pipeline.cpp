@@ -376,6 +376,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         refl.consts_ubo_idx = cs->consts_ubo.idx;
         if (cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].size_vec4 > 0) {
             refl.ubo_ptrs_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].offset_vec4;
+        } else if (compiler->gen < 6) {
+            // On Adreno 5xx (a5xx), UBO loads lowered into ubo_state.range[] live at c0..
+            // Leave ubo_ptrs_offset_vec4 as 0xFFFFFFFF when no UBO pointer table is allocated
+            // so the backend does not overwrite pushed UBO constants at c0!
+            refl.ubo_ptrs_offset_vec4 = 0xFFFFFFFFu;
         }
     }
 

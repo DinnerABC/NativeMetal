@@ -8059,6 +8059,9 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     // CRITICAL (#199.2): initialize unused regids to 0xFC and VPC locs to 255 so valid r0.x (0)
     // is NEVER treated as unset!
     _constsUboIdx = -1;
+#if defined(NM_V2_A540)
+    _uboPtrsOffsetVec4 = 0xFFFFFFFFu;
+#endif
     _csLocalIdRegid = 0xFCu;
     _csWgidConstid = 0xFCu;
     _csWgsizeConstid = 0xFCu;
@@ -14646,6 +14649,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _pipeline = pso;
     [_cmdBuf->_retainedObjects addObject:pso];
     _pipelineStateDirty = YES;
+#if defined(NM_V2_A540)
+    _bindlessDirty = YES;
+#endif
     if (pso->_vertexAttrCount > 0) {
         _vertexBuffersDirty = YES;
     }
@@ -15106,6 +15112,38 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 [self _recordError:urc message:@"VS embedded constant-data UBO bind failed"];
                 return NO;
             }
+#if defined(NM_V2_A540)
+            // On Adreno 540 (a5xx), ir3 pushes constant-offset UBO loads into ubo_ranges
+            // directly in the constant file (no preamble ldc.k). Upload embedded consts_ubo ranges.
+            NMV2Function *vsFn = _pipeline->_vertexFunction;
+            if (vsFn && vsFn->_hasAirCompiled && vsFn->_ir3Bytecode &&
+                vsFn->_airCompiled.reflection.ubo_ranges && vsFn->_airCompiled.reflection.ubo_range_count > 0) {
+                const uint8_t *bc = (const uint8_t *)vsFn->_ir3Bytecode.bytes;
+                const size_t bcLen = (size_t)vsFn->_ir3Bytecode.length;
+                const uint32_t constOff = _pipeline->_vsConstantDataOffset;
+                const uint32_t constLen = _pipeline->_vsConstantDataSize;
+                const uint32_t maxConstBytes = vsFn->_constlenVec4s * 16u;
+                for (uint32_t ri = 0; ri < vsFn->_airCompiled.reflection.ubo_range_count; ++ri) {
+                    const NmAirUboRange &ur = vsFn->_airCompiled.reflection.ubo_ranges[ri];
+                    if (ur.bindless != 0u || (int32_t)ur.binding != _pipeline->_vsConstsUboIdx) continue;
+                    if (ur.end_bytes <= ur.start_bytes) continue;
+                    if (ur.dst_offset_bytes >= maxConstBytes) continue;
+                    const uint32_t wantBytes = std::min<uint32_t>(ur.end_bytes - ur.start_bytes, maxConstBytes - ur.dst_offset_bytes);
+                    std::vector<uint8_t> tmp(wantBytes, 0u);
+                    if (ur.start_bytes < constLen && constOff + ur.start_bytes < bcLen) {
+                        const size_t avail = std::min<size_t>(constLen - ur.start_bytes, bcLen - (constOff + ur.start_bytes));
+                        const size_t copyN = std::min<size_t>(wantBytes, avail);
+                        if (copyN > 0) memcpy(tmp.data(), bc + constOff + ur.start_bytes, copyN);
+                    }
+                    const int32_t crc = nm_v2_batch_set_graphics_constants(
+                        _cmdBuf->_batch, 0u, ur.dst_offset_bytes / 16u, tmp.data(), wantBytes);
+                    if (crc != NM_V2_OK) {
+                        [self _recordError:crc message:@"VS embedded UBO range upload failed"];
+                        return NO;
+                    }
+                }
+            }
+#endif
         }
         if (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstantDataSize > 0) {
             const int32_t urc = nm_v2_batch_set_shader_ubo(
@@ -15117,6 +15155,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 [self _recordError:urc message:@"FS embedded constant-data UBO bind failed"];
                 return NO;
             }
+#if defined(NM_V2_A540)
+            NMV2Function *fsFn = _pipeline->_fragmentFunction;
+            if (fsFn && fsFn->_hasAirCompiled && fsFn->_ir3Bytecode &&
+                fsFn->_airCompiled.reflection.ubo_ranges && fsFn->_airCompiled.reflection.ubo_range_count > 0) {
+                const uint8_t *bc = (const uint8_t *)fsFn->_ir3Bytecode.bytes;
+                const size_t bcLen = (size_t)fsFn->_ir3Bytecode.length;
+                const uint32_t constOff = _pipeline->_fsConstantDataOffset;
+                const uint32_t constLen = _pipeline->_fsConstantDataSize;
+                const uint32_t maxConstBytes = fsFn->_constlenVec4s * 16u;
+                for (uint32_t ri = 0; ri < fsFn->_airCompiled.reflection.ubo_range_count; ++ri) {
+                    const NmAirUboRange &ur = fsFn->_airCompiled.reflection.ubo_ranges[ri];
+                    if (ur.bindless != 0u || (int32_t)ur.binding != _pipeline->_fsConstsUboIdx) continue;
+                    if (ur.end_bytes <= ur.start_bytes) continue;
+                    if (ur.dst_offset_bytes >= maxConstBytes) continue;
+                    const uint32_t wantBytes = std::min<uint32_t>(ur.end_bytes - ur.start_bytes, maxConstBytes - ur.dst_offset_bytes);
+                    std::vector<uint8_t> tmp(wantBytes, 0u);
+                    if (ur.start_bytes < constLen && constOff + ur.start_bytes < bcLen) {
+                        const size_t avail = std::min<size_t>(constLen - ur.start_bytes, bcLen - (constOff + ur.start_bytes));
+                        const size_t copyN = std::min<size_t>(wantBytes, avail);
+                        if (copyN > 0) memcpy(tmp.data(), bc + constOff + ur.start_bytes, copyN);
+                    }
+                    const int32_t crc = nm_v2_batch_set_graphics_constants(
+                        _cmdBuf->_batch, 4u, ur.dst_offset_bytes / 16u, tmp.data(), wantBytes);
+                    if (crc != NM_V2_OK) {
+                        [self _recordError:crc message:@"FS embedded UBO range upload failed"];
+                        return NO;
+                    }
+                }
+            }
+#endif
         }
         if (_pipeline->_vsImmWords.length > 0) {
             const int32_t irc = nm_v2_batch_set_graphics_constants(
@@ -15419,6 +15487,56 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 [self _recordError:brc message:@"nm_v2_batch_set_graphics_bindless_at failed"];
                 return NO;
             }
+#if defined(NM_V2_A540)
+            // On Adreno 540 (a5xx), ir3 pushes constant-offset UBO loads into ubo_ranges
+            // directly in the constant file (matching Mesa ir3_emit_user_consts). Upload each
+            // non-bindless user UBO range from the currently bound buffer/transient bytes.
+            NMV2Function *stageFn = (bindlessSlot == 0u) ? _pipeline->_vertexFunction : _pipeline->_fragmentFunction;
+            const int32_t stageConstsUboIdx = (bindlessSlot == 0u) ? _pipeline->_vsConstsUboIdx : _pipeline->_fsConstsUboIdx;
+            const uint32_t stageConstId = (bindlessSlot == 0u) ? 0u : 4u;
+            if (stageFn && stageFn->_hasAirCompiled &&
+                stageFn->_airCompiled.reflection.ubo_ranges && stageFn->_airCompiled.reflection.ubo_range_count > 0) {
+                const uint32_t maxConstBytes = stageFn->_constlenVec4s * 16u;
+                for (uint32_t ri = 0; ri < stageFn->_airCompiled.reflection.ubo_range_count; ++ri) {
+                    const NmAirUboRange &ur = stageFn->_airCompiled.reflection.ubo_ranges[ri];
+                    if (ur.bindless != 0u) continue;
+                    if (stageConstsUboIdx >= 0 && (int32_t)ur.binding == stageConstsUboIdx) continue;
+                    if (ur.end_bytes <= ur.start_bytes) continue;
+                    if (ur.dst_offset_bytes >= maxConstBytes) continue;
+                    const uint32_t wantBytes = std::min<uint32_t>(ur.end_bytes - ur.start_bytes, maxConstBytes - ur.dst_offset_bytes);
+                    std::vector<uint8_t> tmp(wantBytes, 0u);
+                    const uint32_t slot = ur.binding;
+                    if (slot < kNMV2MaxComputeBufferSlots) {
+                        const uint8_t *srcCpu = nullptr;
+                        uint64_t srcSize = 0ULL;
+                        if (bufs && bufs[slot] && bufs[slot]->_res.cpu_ptr) {
+                            const uint64_t boOff = offs ? offs[slot] : 0ULL;
+                            if (boOff < bufs[slot]->_length) {
+                                srcCpu = (const uint8_t *)bufs[slot]->_res.cpu_ptr + boOff;
+                                srcSize = (szs && szs[slot]) ? szs[slot] : (bufs[slot]->_length - boOff);
+                            }
+                        } else if (tbufs && tbufs[slot] && tbufs[slot]->_res.cpu_ptr) {
+                            const uint64_t boOff = offs ? offs[slot] : 0ULL;
+                            if (boOff < tbufs[slot]->_res.size_bytes) {
+                                srcCpu = (const uint8_t *)tbufs[slot]->_res.cpu_ptr + boOff;
+                                srcSize = (szs && szs[slot]) ? szs[slot] : (tbufs[slot]->_res.size_bytes - boOff);
+                            }
+                        }
+                        if (srcCpu && ur.start_bytes < srcSize) {
+                            const uint64_t avail = srcSize - ur.start_bytes;
+                            const size_t copyN = (size_t)std::min<uint64_t>(wantBytes, avail);
+                            if (copyN > 0) memcpy(tmp.data(), srcCpu + ur.start_bytes, copyN);
+                        }
+                    }
+                    const int32_t crc = nm_v2_batch_set_graphics_constants(
+                        _cmdBuf->_batch, stageConstId, ur.dst_offset_bytes / 16u, tmp.data(), wantBytes);
+                    if (crc != NM_V2_OK) {
+                        [self _recordError:crc message:@"A540 UBO range constant upload failed"];
+                        return NO;
+                    }
+                }
+            }
+#endif
             return YES;
         };
 
@@ -19075,7 +19193,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     ext2.vs_driver_param_offset_vec4 = vsFn->_vsDriverParamOffsetVec4;
     ext2.vs_driver_param_dwords = vsFn->_vsDriverParamDwords;
     ext2.reserved0 = vsFn->_uboPtrsOffsetVec4;
+#if defined(NM_V2_A540)
+    ext2.reserved1 = fsFn ? fsFn->_uboPtrsOffsetVec4 : 0xFFFFFFFFu;
+#else
     ext2.reserved1 = fsFn ? fsFn->_uboPtrsOffsetVec4 : 0u;
+#endif
     if (vsFn->_vsWritesPsize) ext2.ext2_flags |= NM_V2_RP_EXT2_HAS_PSIZE;
     if (descriptor.isAlphaToCoverageEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_COVERAGE;
     if (descriptor.isAlphaToOneEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_ONE;
