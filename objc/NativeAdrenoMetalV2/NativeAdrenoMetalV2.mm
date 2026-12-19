@@ -7839,12 +7839,25 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         {
             static std::atomic<uint32_t> sA540Ir3OkLog{0};
             const uint32_t oc = sA540Ir3OkLog.fetch_add(1u, std::memory_order_relaxed);
-            if (oc < 4u) {
+            if (oc < 6u) {
                 char msg[96];
+                const NmAirReflection &rr = compiled.reflection;
                 snprintf(msg, sizeof(msg), "NMV2 IR3OK stg=%lu sz=%zu cl=%u %.24s",
                          (unsigned long)fn->_functionType, compiled.ir3_byte_count,
-                         compiled.reflection.constlen_vec4s, fn->_name.UTF8String ?: "?");
+                         rr.constlen_vec4s, fn->_name.UTF8String ?: "?");
                 nm_v2_a540_diag_meta(26u + oc, msg);
+                snprintf(msg, sizeof(msg), "NMV2 RFL #%u up=%x ur=%u im=%u ti=%u io=%u/%u p=%x m=%x",
+                         oc, rr.ubo_ptrs_offset_vec4 & 0xffffu, rr.ubo_range_count,
+                         rr.imm_const_offset_vec4, rr.total_in, rr.input_count, rr.output_count,
+                         rr.vs_pos_regid & 0xffu, rr.fs_mrt_regid[0] & 0x1ffu);
+                nm_v2_a540_diag_meta(32u + oc, msg);
+                const uint32_t maxUr = rr.ubo_range_count < 3u ? rr.ubo_range_count : 3u;
+                for (uint32_t ri = 0; ri < maxUr && rr.ubo_ranges; ++ri) {
+                    const NmAirUboRange &ur = rr.ubo_ranges[ri];
+                    snprintf(msg, sizeof(msg), "NMV2 UR #%u.%u b=%u bl=%u s=%u e=%u d=%u",
+                             oc, ri, ur.binding, ur.bindless, ur.start_bytes, ur.end_bytes, ur.dst_offset_bytes);
+                    nm_v2_a540_diag_meta(38u + ri, msg);
+                }
             }
         }
 #endif
