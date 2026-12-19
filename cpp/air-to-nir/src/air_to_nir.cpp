@@ -1078,7 +1078,9 @@ private:
                 if (opts_.bindless) {
                     tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_bindless_handle(stage_desc_set(), fb_slot));
                 } else {
-                    tex->texture_index = fb_slot;
+                    // Non-bindless A540 (a5xx) TPL1 has 16 FS texture slots (t#0..t#15);
+                    // map [[color(0..7)]] framebuffer fetches to top slots t#15..t#8.
+                    tex->texture_index = 15u - (arg.location_index & 7u);
                 }
                 tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, px);
                 if (is_ms_fb) {
