@@ -4721,7 +4721,9 @@ static constexpr uint32_t kNMV2MaxViewports = 16;
 
 // Principal discovery shell (`MetalPluginClassName` in Info.plist).
 #if TARGET_OS_IPHONE
-@interface NativeAdrenoMetalDevice : NSObject
+@interface _MTLDevice : NSObject
+@end
+@interface NativeAdrenoMetalDevice : _MTLDevice
 #else
 @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
 #endif
@@ -19179,21 +19181,16 @@ static inline void nm_v2_a540_progress_marker(io_service_t port, uint16_t code) 
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
-#if TARGET_OS_IPHONE
-    self = [super init];
-    if (!self) return nil;
-#else
-    // Keep this IOGPUMetalDevice discovery shell alive forever because -[IOGPUMetalDevice dealloc]
-    // crashes tearing down uninitialized _deviceRef state when IOGPUMetalDevice's own private
-    // initializer was not run. The registered Metal device returned to callers is our separate
-    // dynamically-subclassed _MTLDevice instance (`NMV2MetalDevice`, #179.4).
+    // Keep this discovery shell (_MTLDevice on iOS / IOGPUMetalDevice on macOS) alive forever
+    // because -[(_MTLDevice|IOGPUMetalDevice) dealloc] can tear down uninitialized base ivars
+    // when the base private initializer was not run. The registered Metal device returned to
+    // callers is our separate dynamically-subclassed _MTLDevice instance (`NMV2MetalDevice`).
     static NSMutableArray *keptShells = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ keptShells = [[NSMutableArray alloc] init]; });
     @synchronized(keptShells) {
         [keptShells addObject:self];
     }
-#endif
 
     if (!port || !nm_check_publish_marker()) {
         return nil;
