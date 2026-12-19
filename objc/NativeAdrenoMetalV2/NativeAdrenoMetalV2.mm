@@ -15422,7 +15422,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return YES;
         };
 
+#if defined(NM_V2_A540)
+        // Adreno 540 (a5xx) uses per-stage bindful descriptor tables (SB4_VS_TEX / SB4_FS_TEX,
+        // SB4_VS_SHADER / SB4_FS_SHADER). Always isolate VS in slot 0 and FS in slot 1 so
+        // VS [[buffer(i)]]/[[texture(i)]]/[[sampler(i)]] never collide with FS bindings!
+        if (YES) {
+#else
         if (_pipeline->_fsUsesDescSet1) {
+#endif
             // Phase 3 Layer 8A: Full VS/FS bindless isolation:
             //   desc_set=0 (SP_GFX_BINDLESS_BASE[0]) = Vertex stage ONLY
             //   desc_set=1 (SP_GFX_BINDLESS_BASE[1]) = Fragment stage ONLY (+ FB fetch)
