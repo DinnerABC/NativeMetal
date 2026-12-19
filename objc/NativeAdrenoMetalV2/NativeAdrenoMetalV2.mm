@@ -4096,6 +4096,7 @@ struct NMV2FlatStitchNode {
     uint32_t _pvtmemSizeBytes;
     BOOL _pvtmemPerWave;
     uint32_t _vsDriverParamOffsetVec4;
+    uint32_t _uboPtrsOffsetVec4;
     uint32_t _vsDriverParamDwords;
     BOOL _vsWritesPsize;
     uint32_t _vsClipMask;
@@ -7866,6 +7867,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_pvtmemSizeBytes = r.pvtmem_size_bytes;
         fn->_pvtmemPerWave = ((r.flags & NM_AIR_REFL_PVTMEM_PER_WAVE) != 0u);
         fn->_vsDriverParamOffsetVec4 = r.vs_driver_param_offset_vec4;
+        fn->_uboPtrsOffsetVec4 = r.ubo_ptrs_offset_vec4;
         fn->_vsDriverParamDwords = r.vs_driver_param_dwords;
         fn->_vsWritesPsize = ((r.flags & NM_AIR_REFL_WRITES_PSIZE) != 0u);
         fn->_vsClipMask = r.vs_clip_mask & 0xFFu;
@@ -19065,6 +19067,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     ext2.clip_dist_47_loc = 255u;
     ext2.vs_driver_param_offset_vec4 = vsFn->_vsDriverParamOffsetVec4;
     ext2.vs_driver_param_dwords = vsFn->_vsDriverParamDwords;
+    ext2.reserved0 = vsFn->_uboPtrsOffsetVec4;
+    ext2.reserved1 = fsFn ? fsFn->_uboPtrsOffsetVec4 : 0u;
     if (vsFn->_vsWritesPsize) ext2.ext2_flags |= NM_V2_RP_EXT2_HAS_PSIZE;
     if (descriptor.isAlphaToCoverageEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_COVERAGE;
     if (descriptor.isAlphaToOneEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_ONE;

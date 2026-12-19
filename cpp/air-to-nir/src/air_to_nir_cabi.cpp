@@ -99,6 +99,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
+    if (gen < 6) {
+        // Adreno 540 (a5xx) has no preamble to push UBO ranges; keep all UBO loads via UBO_PTRS.
+        ir3_shader_debug = static_cast<enum ir3_shader_debug>(ir3_shader_debug | IR3_DBG_NOUBOOPT);
+    }
     glsl_type_singleton_init_or_ref();
 #endif
 
@@ -280,7 +284,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 
     nm::air::LoweringOptions lopts;
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
-    lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
+    // Adreno 5xx (A540) lacks hardware bindless descriptor sets; force non-bindless lowering.
+    lopts.bindless = (compiler->chip_id != NM_AIR_CHIP_ADRENO_540) &&
+                     ((req->flags & NM_AIR_FLAG_BINDLESS) != 0);
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
