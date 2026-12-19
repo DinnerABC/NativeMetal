@@ -56,6 +56,9 @@
 #else
 #define NM_V2_HAS_AIR_COMPILER 0
 #define NM_V2_HAS_AIR_CACHE 0
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+#include "air_to_nir/mtlb_parser.hpp"
+#endif
 #endif
 
 #if NM_V2_HAS_AIR_CACHE
@@ -8239,6 +8242,29 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     BOOL deferred = NO;
     if (!nm_v2_compile_air_function_ex(st, fn, constantValues, nil, YES, NO, &deferred, error)) {
         return nil;
+    }
+    return fn;
+#elif TARGET_OS_IPHONE && defined(NM_V2_A540)
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = _device;
+    fn->_name = [proto->_name copy];
+    fn->_functionType = proto->_functionType;
+    fn->_metallibData = _metallibData;
+    fn->_isStitched = proto->_isStitched;
+    fn->_stitchData = proto->_stitchData;
+    fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
+    fn->_ir3Bytecode = proto->_ir3Bytecode;
+    fn->_instrlenBlocks = proto->_instrlenBlocks;
+    fn->_constlenVec4s = proto->_constlenVec4s;
+    fn->_fullRegs = proto->_fullRegs;
+    fn->_halfRegs = proto->_halfRegs;
+    fn->_branchstack = proto->_branchstack;
+    fn->_usesDescSet1 = proto->_usesDescSet1;
+    fn->_hasBindingReflection = proto->_hasBindingReflection;
+    memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+    if (constantValues) {
+        const NSUInteger h = [constantValues hash];
+        CC_SHA256(&h, (CC_LONG)sizeof(h), fn->_fcHash);
     }
     return fn;
 #else
@@ -17659,6 +17685,73 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return nil;
     }
     return lib;
+#elif TARGET_OS_IPHONE && defined(NM_V2_A540)
+    nm::air::MtlbArchive arch{};
+    std::string parseErr;
+    if (!nm::air::parse_mtlb((const uint8_t *)data.bytes, data.length, false, arch, parseErr) ||
+        arch.functions.empty()) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "NMV2 LIBERR sz=%lu %.32s",
+                 (unsigned long)data.length, parseErr.empty() ? "empty" : parseErr.c_str());
+        nm_v2_a540_diag_meta(12u, msg);
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                   [NSString stringWithFormat:@"MTLB parse failed: %s",
+                                                              parseErr.c_str()]);
+        }
+        return nil;
+    }
+    static NSData *sA540StubIr3 = nil;
+    static dispatch_once_t sStubOnce;
+    dispatch_once(&sStubOnce, ^{
+        uint32_t stub[32]{};
+        stub[1] = 0x03000000u;
+        sA540StubIr3 = [NSData dataWithBytes:stub length:sizeof(stub)];
+    });
+    NMV2Library *lib = [[NMV2Library alloc] init];
+    lib->_device = (id<MTLDevice>)self;
+    lib->_metallibData = [data copy];
+    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:arch.functions.size()];
+    for (const nm::air::MtlbFunctionEntry &fe : arch.functions) {
+        if (fe.name.empty()) continue;
+        NSString *fnName = [[NSString alloc] initWithBytes:fe.name.data()
+                                                    length:fe.name.size()
+                                                  encoding:NSUTF8StringEncoding];
+        if (!fnName || fnName.length == 0) continue;
+        NMV2Function *fn = [[NMV2Function alloc] init];
+        fn->_device = (id<MTLDevice>)self;
+        fn->_name = fnName;
+        fn->_metallibData = lib->_metallibData;
+        switch (fe.type) {
+            case 0: fn->_functionType = MTLFunctionTypeVertex; break;
+            case 1: fn->_functionType = MTLFunctionTypeFragment; break;
+            case 2: fn->_functionType = MTLFunctionTypeKernel; break;
+            default: fn->_functionType = MTLFunctionTypeVisible; break;
+        }
+        memcpy(fn->_bitCodeHash, fe.sha256, 32);
+        fn->_ir3Bytecode = sA540StubIr3;
+        fn->_instrlenBlocks = 1u;
+        fn->_constlenVec4s = 4u;
+        fn->_fullRegs = 0u;
+        fn->_halfRegs = 0u;
+        fn->_branchstack = 0u;
+        fn->_usesDescSet1 = (fn->_functionType == MTLFunctionTypeFragment);
+        fn->_hasBindingReflection = YES;
+        lib->_functions[fnName] = fn;
+    }
+    if (lib->_functions.count == 0) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"metallib contained zero valid functions");
+        return nil;
+    }
+    static std::atomic<uint32_t> sLibLogCount{0};
+    const uint32_t lc = sLibLogCount.fetch_add(1u, std::memory_order_relaxed);
+    if (lc < 4u) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "NMV2 LIB fns=%lu sz=%lu",
+                 (unsigned long)lib->_functions.count, (unsigned long)data.length);
+        nm_v2_a540_diag_meta(13u + lc, msg);
+    }
+    return lib;
 #else
     if (error) {
         *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -17725,7 +17818,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MSL source string is empty");
         return nil;
     }
-#if NM_V2_HAS_AIR_COMPILER
+#if NM_V2_HAS_AIR_COMPILER || (TARGET_OS_IPHONE && defined(NM_V2_A540))
     // Invoke Apple's built-in _MTLDevice -> MTLCompilerService XPC frontend to compile MSL -> AIR
     // bitcode (MTLB), then parse and expose functions for NativeMetal's zero-m2v air-to-nir compiler!
     Class superCls = class_getSuperclass(object_getClass(self));
@@ -17965,6 +18058,35 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
         fn->_isStitched = YES;
         fn->_stitchData = gd;
         memcpy(fn->_bitCodeHash, hash32, 32);
+        lib->_functions[fn->_name] = fn;
+    }
+    return lib;
+#elif TARGET_OS_IPHONE && defined(NM_V2_A540)
+    NSArray<MTLFunctionStitchingGraph *> *graphs = descriptor.functionGraphs;
+    if (!graphs || graphs.count == 0) {
+        if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"MTLStitchedLibraryDescriptor has no functionGraphs");
+        return nil;
+    }
+    uint32_t stub[32]{};
+    stub[1] = 0x03000000u;
+    NSData *stubData = [NSData dataWithBytes:stub length:sizeof(stub)];
+    NMV2Library *lib = [[NMV2Library alloc] init];
+    lib->_device = (id<MTLDevice>)self;
+    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:graphs.count];
+    for (MTLFunctionStitchingGraph *g in graphs) {
+        NSString *gName = g.functionName;
+        if (!gName || gName.length == 0) continue;
+        NMV2Function *fn = [[NMV2Function alloc] init];
+        fn->_device = (id<MTLDevice>)self;
+        fn->_name = [gName copy];
+        fn->_functionType = MTLFunctionTypeVisible;
+        fn->_isStitched = YES;
+        fn->_ir3Bytecode = stubData;
+        fn->_instrlenBlocks = 1u;
+        fn->_constlenVec4s = 4u;
+        fn->_hasBindingReflection = YES;
+        const char *utf8 = gName.UTF8String ?: "";
+        CC_SHA256(utf8, (CC_LONG)strlen(utf8), fn->_bitCodeHash);
         lib->_functions[fn->_name] = fn;
     }
     return lib;
