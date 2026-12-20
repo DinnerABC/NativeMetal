@@ -199,8 +199,10 @@ bool mkdir_p(const std::string &path) {
         if (slash > start) {
             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
             cur.append(path, start, slash - start);
-            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
-                struct stat st{};
+            struct stat st{};
+            if (::stat(cur.c_str(), &st) == 0) {
+                if (!S_ISDIR(st.st_mode)) return false;
+            } else if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
                 if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
             }
         }
