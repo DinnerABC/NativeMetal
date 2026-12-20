@@ -19688,6 +19688,10 @@ static void nm_v2_a540_uncaught_handler(NSException *ex) {
 }
 #endif
 
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+extern "C" void nm_v2_a540_start_scanout(id device, uint32_t accelerator_port) __attribute__((weak_import));
+#endif
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -19763,6 +19767,9 @@ static void nm_v2_a540_uncaught_handler(NSException *ex) {
         nm_v2_a540_uncaught_handler(ex);
     }
     nm_v2_a540_progress_marker(port, 0x102u);
+    if (nm_v2_a540_start_scanout) {
+        nm_v2_a540_start_scanout(deviceObj, (uint32_t)port);
+    }
 #endif
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
