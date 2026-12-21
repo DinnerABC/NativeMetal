@@ -17478,6 +17478,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     return tex;
 }
 
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)desc isHeap:(BOOL)isHeap {
+    (void)desc;
+    (void)isHeap;
+    return nil;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane

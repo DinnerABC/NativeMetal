@@ -2438,7 +2438,12 @@ private:
         uint32_t dnc = 1, dbs = 32;
         bool dfp = false;
         if (!get_vec_info(dst_tid, dnc, dbs, dfp)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "cast to unsupported destination type");
+            const uint32_t kind = (dst_tid < cur_mod_->types.size())
+                                      ? static_cast<uint32_t>(cur_mod_->types[dst_tid].kind)
+                                      : 0xFFu;
+            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                        "cast dst unsup op=" + std::to_string(opcode) +
+                            " kind=" + std::to_string(kind));
         }
         nir_def *s = src.ssa;
         const uint32_t sbs = s->bit_size;
