@@ -1694,6 +1694,9 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
 }
 
 // Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+extern "C" void nm_v2_a540_diag_meta(uint64_t handle, const char *text) __attribute__((weak_import));
+#endif
 static BOOL nm_check_publish_marker(void) {
 #if TARGET_OS_IPHONE && defined(NM_V2_A540)
     setenv("NM_AIR_LEGACY_V34", "1", 0);
@@ -19757,6 +19760,24 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
                             (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+            if (nm_v2_a540_diag_meta) {
+                static std::atomic<uint32_t> sA540Ir3ErrLog{0};
+                const uint32_t ec = sA540Ir3ErrLog.fetch_add(1u, std::memory_order_relaxed);
+                if (ec < 16u) {
+                    char msg[96];
+                    const char *dstr = detail.UTF8String ?: "";
+                    snprintf(msg, sizeof(msg), "NMV2 IR3ERR st=%d fn=%.18s %.32s",
+                             (int)ast, fn->_name.UTF8String ?: "?", dstr);
+                    nm_v2_a540_diag_meta(22u + ec, msg);
+                    if (strlen(dstr) > 24) {
+                        char msg2[96];
+                        snprintf(msg2, sizeof(msg2), "NMV2 IR3E2 %.48s", dstr + 24);
+                        nm_v2_a540_diag_meta(22u + ec, msg2);
+                    }
+                }
+            }
+#endif
             nm_air_shader_free(&compiled);
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, detail);
             return NO;
