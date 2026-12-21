@@ -3759,7 +3759,10 @@ private:
                         b_.shader->info.num_textures = rt_idx + 1u;
                     }
                 } else {
-                    tex->texture_index = fb_slot;
+                    // Non-bindless A540 (a5xx) TPL1 has 16 FS texture slots (t#0..t#15);
+                    // map [[color(0..7)]] framebuffer fetches to top slots t#15..t#8 so they
+                    // never collide with normal FS textures t#0..t#7.
+                    tex->texture_index = 15u - (rt_idx & 7u);
                     tex->sampler_index = 0u;
                 }
                 unsigned si = 0;
@@ -4980,8 +4983,7 @@ private:
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
         out.type_id = res_tid;
-        if (ptr.kind == PtrKind::PredicatedOff ||
-            (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
+        if (ptr.kind == PtrKind::PredicatedOff || ptr.kind == PtrKind::Invalid) {
             out = make_zero_val(res_tid);
             return true;
         }
@@ -5379,10 +5381,26 @@ private:
             }
         }
 
+        // Handle remaining pointer/opaque loads (e.g. iOS 16 dead/specialized-out branches or
+        // struct-copy pointer fields in fixed_frag_lph_cph) instead of aborting compilation.
+        if (res_tid < cur_mod_->types.size() &&
+            (cur_mod_->types[res_tid].kind == TypeKind::Pointer ||
+             cur_mod_->types[res_tid].kind == TypeKind::Opaque)) {
+            out = make_zero_val(res_tid);
+            return true;
+        }
+
         uint32_t nc = 1, bs = 32;
         bool fp = false;
         if (!get_vec_info(res_tid, nc, bs, fp)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported load result type");
+            const uint32_t tk = (res_tid < cur_mod_->types.size())
+                                    ? static_cast<uint32_t>(cur_mod_->types[res_tid].kind)
+                                    : 99u;
+            const uint64_t cnt = (res_tid < cur_mod_->types.size()) ? cur_mod_->types[res_tid].count : 0u;
+            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                        "ld res k=" + std::to_string(tk) +
+                            " pk=" + std::to_string(static_cast<uint32_t>(ptr.kind)) +
+                            " n=" + std::to_string(cnt));
         }
         const bool is_half_mem = (cur_mod_->types[res_tid].kind == TypeKind::Half ||
                                   (cur_mod_->types[res_tid].kind == TypeKind::Vector &&
@@ -8280,9 +8298,10 @@ private:
             out.ssa = (x->bit_size == 16) ? nir_f2f16(&b_, t32) : t32;
             return true;
         }
-        if ((starts_with(op, "air.sincos.") || starts_with(op, "air.sincospi.")) && a0()) {
+        if ((starts_with(op, "air.sincos.") || starts_with(op, "air.fast_sincos.") ||
+             starts_with(op, "air.sincospi.") || starts_with(op, "air.fast_sincospi.")) && a0()) {
             nir_def *x = a0();
-            const bool is_pi = starts_with(op, "air.sincospi.");
+            const bool is_pi = starts_with(op, "air.sincospi.") || starts_with(op, "air.fast_sincospi.");
             nir_def *sv = nullptr;
             nir_def *cv = nullptr;
             if (is_pi) {
