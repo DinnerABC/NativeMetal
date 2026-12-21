@@ -5835,14 +5835,24 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
 
     // Force unrolling of loops with indirect accesses to function-local arrays (avoiding
     // Adreno 740/750 MERGEDREGS half-register `r<a0.x + K>` hazards and FP32 array spilling).
+    // IMPORTANT: Never ralloc custom_opts off `nir`! nir_shader_clone() copies the raw
+    // `options` pointer, so freeing the original `nir` creates a use-after-free dangling
+    // pointer (observed on Adreno 540 where force_indirect_unrolling starts at 0).
+    // Cache modified option structs by value for the process lifetime instead.
     if (nir->options && (nir->options->force_indirect_unrolling & nir_var_function_temp) == 0) {
-        nir_shader_compiler_options *custom_opts = ralloc(nir, nir_shader_compiler_options);
-        if (custom_opts) {
-            *custom_opts = *nir->options;
-            custom_opts->force_indirect_unrolling = static_cast<nir_variable_mode>(
-                custom_opts->force_indirect_unrolling | nir_var_function_temp);
-            nir->options = custom_opts;
+        static std::mutex s_opts_mu;
+        static std::unordered_map<std::string, std::unique_ptr<nir_shader_compiler_options>>
+            s_opts_cache;
+        const std::string key(reinterpret_cast<const char *>(nir->options),
+                              sizeof(nir_shader_compiler_options));
+        std::lock_guard<std::mutex> lk(s_opts_mu);
+        auto &slot = s_opts_cache[key];
+        if (!slot) {
+            slot = std::make_unique<nir_shader_compiler_options>(*nir->options);
+            slot->force_indirect_unrolling = static_cast<nir_variable_mode>(
+                slot->force_indirect_unrolling | nir_var_function_temp);
         }
+        nir->options = slot.get();
     }
 
     static const bool s_no_dont_flatten = []() {
@@ -11653,70 +11663,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
-
-    if (compiler->gen < 6u) {
-        const char *bad_op = nullptr;
-        nir_foreach_function_impl (impl, nir) {
-            nir_foreach_block (blk, impl) {
-                nir_foreach_instr (ins, blk) {
-                    if (ins->type != nir_instr_type_alu) continue;
-                    const nir_op op = nir_instr_as_alu(ins)->op;
-                    if (nir_op_is_vec(op)) continue;
-                    switch (op) {
-                        case nir_op_andg_ir3: case nir_op_b2b1: case nir_op_b2b32: case nir_op_b2f16:
-                        case nir_op_b2f32: case nir_op_b2i16: case nir_op_b2i32: case nir_op_b2i8:
-                        case nir_op_bcsel: case nir_op_bit_count: case nir_op_bitfield_reverse: case nir_op_f2f16:
-                        case nir_op_f2f16_rtne: case nir_op_f2f16_rtz: case nir_op_f2f32: case nir_op_f2i16:
-                        case nir_op_f2i32: case nir_op_f2i8: case nir_op_f2u16: case nir_op_f2u32:
-                        case nir_op_f2u8: case nir_op_fabs: case nir_op_fadd: case nir_op_fceil:
-                        case nir_op_fcos: case nir_op_feq: case nir_op_fexp2: case nir_op_ffloor:
-                        case nir_op_fge: case nir_op_find_lsb: case nir_op_flog2: case nir_op_flt:
-                        case nir_op_fmad: case nir_op_fmax: case nir_op_fmin: case nir_op_fmul:
-                        case nir_op_fneg: case nir_op_fneu: case nir_op_fquantize2f16: case nir_op_frcp:
-                        case nir_op_fround_even: case nir_op_frsq: case nir_op_fsat: case nir_op_fsign:
-                        case nir_op_fsin: case nir_op_fsqrt: case nir_op_fsub: case nir_op_ftrunc:
-                        case nir_op_i2f16: case nir_op_i2f32: case nir_op_i2i16: case nir_op_i2i32:
-                        case nir_op_i2i8: case nir_op_iabs: case nir_op_iadd: case nir_op_iadd3:
-                        case nir_op_iadd_sat: case nir_op_iand: case nir_op_icsel_eqz: case nir_op_ieq:
-                        case nir_op_ifind_msb: case nir_op_ige: case nir_op_ihadd: case nir_op_ilt:
-                        case nir_op_imad24_ir3: case nir_op_imadsh_mix16: case nir_op_imax: case nir_op_imin:
-                        case nir_op_imul: case nir_op_imul24: case nir_op_ine: case nir_op_ineg:
-                        case nir_op_inot: case nir_op_ior: case nir_op_ishl: case nir_op_ishr:
-                        case nir_op_isub: case nir_op_isub_sat: case nir_op_ixor: case nir_op_mov:
-                        case nir_op_pack_64_2x32_split: case nir_op_sdot_4x8_iadd: case nir_op_sdot_4x8_iadd_sat: case nir_op_shlg_ir3:
-                        case nir_op_shlm_ir3: case nir_op_shrg_ir3: case nir_op_shrm_ir3: case nir_op_sudot_4x8_iadd:
-                        case nir_op_sudot_4x8_iadd_sat: case nir_op_u2f16: case nir_op_u2f32: case nir_op_u2u16:
-                        case nir_op_u2u32: case nir_op_u2u64: case nir_op_u2u8: case nir_op_uadd_sat:
-                        case nir_op_udot_4x8_uadd: case nir_op_udot_4x8_uadd_sat: case nir_op_ufind_msb: case nir_op_uge:
-                        case nir_op_uhadd: case nir_op_ult: case nir_op_umax: case nir_op_umin:
-                        case nir_op_umul24: case nir_op_umul_16x16: case nir_op_unpack_64_2x32_split_x: case nir_op_unpack_64_2x32_split_y:
-                        case nir_op_ushr: case nir_op_usub_sat:
-                            break;
-                        default:
-                            if (!bad_op) bad_op = nir_op_infos[op].name;
-                            break;
-                    }
-                    if (bad_op) break;
-                }
-                if (bad_op) break;
-            }
-            if (bad_op) break;
-        }
-        if (bad_op) {
-            ralloc_free(nir);
-            if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
-            if (pre_licm_nir) ralloc_free(pre_licm_nir);
-            if (pre_f2f32_phi_nir) ralloc_free(pre_f2f32_phi_nir);
-            if (pre_hoist_nir) ralloc_free(pre_hoist_nir);
-            if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
-            if (spill_retry_nir) ralloc_free(spill_retry_nir);
-            if (w128_retry_nir) ralloc_free(w128_retry_nir);
-            if (safe_delay_nir) ralloc_free(safe_delay_nir);
-            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-            res.error_detail = std::string("a540 unhandled alu: ") + bad_op;
-            return res;
-        }
-    }
 
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
