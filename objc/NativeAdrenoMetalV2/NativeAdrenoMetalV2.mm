@@ -19710,14 +19710,9 @@ extern "C" void nm_v2_a540_start_scanout(id device, uint32_t accelerator_port) _
         return nil;
     }
 #if TARGET_OS_IPHONE && defined(NM_V2_A540)
-    // CheeseburgerGpuService serves one exclusive 0x4147 client (backboardd); prevent
-    // auxiliary daemons from racing to claim it unless explicitly forced for CLI tests.
-    const char *prog = getprogname();
-    const char *forceEnv = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
-    const BOOL allowed = (prog && strcmp(prog, "backboardd") == 0) || (forceEnv && forceEnv[0] == '1');
-    if (!allowed) {
-        return nil;
-    }
+    // Multi-client CheeseburgerGpuService (MaxClients=4) assigns each process an
+    // isolated SMMU IOVA slot, allowing PosterBoard/AegirPoster/CollectionsPoster/apps
+    // to open a real Adreno 540 MTLDevice instead of aborting on nil.
     static dispatch_once_t excOnce;
     dispatch_once(&excOnce, ^{
         NSSetUncaughtExceptionHandler(&nm_v2_a540_uncaught_handler);
