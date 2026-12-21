@@ -255,13 +255,19 @@ bool mkdir_p(const std::string &path) {
         if (slash > start) {
             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
             cur.append(path, start, slash - start);
+            /* stat before mkdir so sandboxed processes (backboardd, PridePosterExtension)
+             * do not hit Seatbelt `deny(1) file-write-create /var` on existing parent dirs. */
+            struct stat st{};
+            if (::stat(cur.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                start = slash + 1;
+                continue;
+            }
             if (::mkdir(cur.c_str(), 0755) == 0) {
                 struct stat dst{};
                 if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
                     (void)::chmod(cur.c_str(), 0755);
                 }
             } else if (errno != EEXIST) {
-                struct stat st{};
                 if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
             }
         }
