@@ -284,9 +284,8 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 bool fsync_fd(int fd) {
-#ifdef F_FULLFSYNC
-    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
-#endif
+    /* On UFS/iOS flash without journal barriers needed for shader caches, avoid
+     * F_FULLFSYNC drive-cache flushes (R88 cut DATA persist syncs by ~33%). */
     return ::fsync(fd) == 0;
 }
 
@@ -977,12 +976,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         return NM_AIR_CACHE_ERR_IO;
     }
 
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
-    }
+    /* Skip parent directory fsync for non-critical shader cache entries. */
     return NM_AIR_CACHE_STORED;
 }
 

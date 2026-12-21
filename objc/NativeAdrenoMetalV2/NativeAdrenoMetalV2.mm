@@ -1699,7 +1699,6 @@ extern "C" void nm_v2_a540_diag_meta(uint64_t handle, const char *text) __attrib
 #endif
 static BOOL nm_check_publish_marker(void) {
 #if TARGET_OS_IPHONE && defined(NM_V2_A540)
-    setenv("NM_AIR_LEGACY_V34", "1", 0);
     return YES;
 #endif
     Dl_info info{};
