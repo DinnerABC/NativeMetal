@@ -265,7 +265,8 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 &&
+        chip_id != NM_AIR_CHIP_ADRENO_540) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -276,7 +277,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    const uint8_t gen = info ? fd_dev_gen(&ctx->dev_id) : 0;
+    if (!info || (gen != 7 && gen != 5)) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -317,14 +319,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
-    opts.push_ubo_with_preamble = true;
+    opts.push_ubo_with_preamble = (gen >= 6);
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
-    opts.storage_16bit = ctx->dev_info.props.storage_16bit;
+    opts.storage_16bit = (gen >= 6) ? ctx->dev_info.props.storage_16bit : false;
     // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
-    opts.uche_trap_base = 0x0001fffffffff000ull;
+    opts.uche_trap_base = (gen >= 6) ? 0x0001fffffffff000ull : 0ull;
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
@@ -2069,7 +2071,8 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 
     nm::air::LoweringOptions lopts;
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
-    lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
+    lopts.bindless = (compiler->chip_id != NM_AIR_CHIP_ADRENO_540) &&
+                     ((req->flags & NM_AIR_FLAG_BINDLESS) != 0);
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;

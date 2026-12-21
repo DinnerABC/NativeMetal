@@ -34786,14 +34786,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
+#if TARGET_OS_OSX
     [self memoryBarrierWithScope:(allColorAttachments ? MTLBarrierScopeRenderTargets : MTLBarrierScopeBuffers)
                      afterStages:after
                     beforeStages:before];
+#else
+    [self memoryBarrierWithScope:(allColorAttachments ? static_cast<MTLBarrierScope>(4) : MTLBarrierScopeBuffers)
+                     afterStages:after
+                    beforeStages:before];
+#endif
 }
 - (void)textureBarrier {
+#if TARGET_OS_OSX
     [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
+#else
+    [self memoryBarrierWithScope:static_cast<MTLBarrierScope>(4)
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
+#endif
 }
 - (void)useResourceGroup:(id)group usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (![group isKindOfClass:[NMV2ResourceGroup class]]) return;
@@ -38291,7 +38303,15 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
+#if TARGET_OS_OSX
     [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+#else
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e memoryBarrierWithScope:static_cast<MTLBarrierScope>(4)
+                      afterStages:MTLRenderStageFragment
+                     beforeStages:MTLRenderStageFragment];
+    }];
+#endif
 }
 - (void)endEncoding {
     _ended = YES;
@@ -39305,7 +39325,11 @@ static inline Class nm_v2_device_superclass(void) {
         return nil;
     }
     const BOOL wantRo = ((options & (1UL << 24)) != 0);
+#if TARGET_OS_OSX
     const BOOL isManaged = ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged);
+#else
+    const BOOL isManaged = NO;
+#endif
     int32_t rootRc = NM_V2_OK;
     NMV2NoCopyImportRoot *root = [st _acquireNoCopyRootForDevice:(id<MTLDevice>)self
                                                         pageBase:pageBase
