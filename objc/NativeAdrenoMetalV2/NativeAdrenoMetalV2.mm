@@ -1541,7 +1541,11 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
         return NO;
     }
     const uint32_t perSp = (uint32_t)perSp64;
+#if defined(NM_V2_A540)
+    const uint64_t totalBo = 4ULL * (uint64_t)perSp; // A540 num_sp_cores = 4
+#else
     const uint64_t totalBo = 6ULL * (uint64_t)perSp; // A740 num_sp_cores = 6
+#endif
     // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
     // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
     // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
@@ -1691,6 +1695,9 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
 
 // Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
 static BOOL nm_check_publish_marker(void) {
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    return YES;
+#endif
     Dl_info info{};
     if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
         return YES;
@@ -46872,6 +46879,10 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+extern "C" void nm_v2_a540_start_scanout(id device, uint32_t accelerator_port) __attribute__((weak_import));
+#endif
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -46906,6 +46917,11 @@ static Class nm_v2_metal_device_class(void) {
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     nm_v2_fill_base_limits(deviceObj);
+#if TARGET_OS_IPHONE && defined(NM_V2_A540)
+    if (nm_v2_a540_start_scanout) {
+        nm_v2_a540_start_scanout(deviceObj, (uint32_t)port);
+    }
+#endif
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
 @end
