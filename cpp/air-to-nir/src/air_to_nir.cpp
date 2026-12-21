@@ -37,6 +37,7 @@ enum class PtrKind : uint8_t {
     ConstGlobalData,
     Selected,
     PredicatedOff,
+    RawGlobal,
 };
 
 struct PointerRef {
@@ -67,6 +68,7 @@ struct PointerRef {
     nir_def *vft_index = nullptr;
     const AirModule *fn_ref_mod = nullptr;
     const AirFunction *fn_ref = nullptr;
+    nir_def *raw_addr = nullptr;    // 64-bit GPU virtual address for PtrKind::RawGlobal
     nir_def *byte_offset = nullptr; // 32-bit byte offset from base
 };
 
@@ -403,6 +405,8 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
         case PtrKind::VisibleFuncTable:
         case PtrKind::VisibleFuncPtr:
             return a.vft_location == b.vft_location;
+        case PtrKind::RawGlobal:
+            return a.raw_addr == b.raw_addr;
         default:
             return a.metal_index == b.metal_index && a.desc_slot == b.desc_slot &&
                    a.is_null_tex == b.is_null_tex;
@@ -2190,6 +2194,20 @@ private:
             out.ssa = v;
             return true;
         }
+        if (ptr.kind == PtrKind::RawGlobal && ptr.raw_addr) {
+            nir_def *addr = ptr.raw_addr;
+            if (off) {
+                addr = nir_iadd(&b_, addr, nir_u2u64(&b_, off));
+            }
+            struct _nir_load_global_indices idx{};
+            idx.align_mul = eff_align;
+            idx.align_offset = 0;
+            nir_def *v = _nir_build_load_global(&b_, nc, load_bs, addr, idx);
+            if (is_half_mem && !opts_.allow_fp16) v = nir_f2f32(&b_, v);
+            else if (bs == 1) v = nir_i2b(&b_, v);
+            out.ssa = v;
+            return true;
+        }
         if (ptr.kind == PtrKind::DeviceBuffer) {
             nir_def *buf = opts_.bindless
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
@@ -2375,6 +2393,18 @@ private:
             store_to_word_array(ptr.local_var, off, val.ssa, val.type_id);
             return true;
         }
+        if (ptr.kind == PtrKind::RawGlobal && ptr.raw_addr) {
+            nir_def *addr = ptr.raw_addr;
+            if (off) {
+                addr = nir_iadd(&b_, addr, nir_u2u64(&b_, off));
+            }
+            struct _nir_store_global_indices idx{};
+            idx.write_mask = wrmask;
+            idx.align_mul = eff_align;
+            idx.align_offset = 0;
+            _nir_build_store_global(&b_, sv, addr, idx);
+            return true;
+        }
         if (ptr.kind == PtrKind::DeviceBuffer) {
             nir_def *buf = opts_.bindless
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
@@ -2427,6 +2457,50 @@ private:
         if (src.is_ptr && (opcode == 11 || opcode == 12)) { // BitCast / AddrSpaceCast on pointer
             out = src;
             out.type_id = dst_tid;
+            if (dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Pointer) {
+                out.ptr.pointee_tid = cur_mod_->types[dst_tid].elem_type;
+            }
+            return true;
+        }
+        if (opcode == 9) { // PtrToInt
+            uint32_t dnc = 1, dbs = 64;
+            bool dfp = false;
+            if (!get_vec_info(dst_tid, dnc, dbs, dfp)) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ptrtoint dst unsup");
+            }
+            out.is_ptr = false;
+            if (src.is_ptr && src.ptr.kind == PtrKind::RawGlobal && src.ptr.raw_addr) {
+                nir_def *addr = src.ptr.raw_addr;
+                if (src.ptr.byte_offset) {
+                    addr = nir_iadd(&b_, addr, nir_u2u64(&b_, src.ptr.byte_offset));
+                }
+                out.ssa = (addr->bit_size == dbs) ? addr : nir_u2uN(&b_, addr, dbs);
+                return true;
+            }
+            if (src.is_ptr && (src.ptr.kind == PtrKind::Invalid || src.ptr.kind == PtrKind::PredicatedOff)) {
+                out.ssa = nir_imm_intN_t(&b_, 0, dbs);
+                return true;
+            }
+            if (src.ssa) {
+                out.ssa = (src.ssa->bit_size == dbs) ? src.ssa : nir_u2uN(&b_, src.ssa, dbs);
+                return true;
+            }
+            nir_def *off = (src.is_ptr && src.ptr.byte_offset)
+                               ? src.ptr.byte_offset
+                               : nir_imm_int(&b_, 0);
+            out.ssa = (off->bit_size == dbs) ? off : nir_u2uN(&b_, off, dbs);
+            return true;
+        }
+        if (opcode == 10) { // IntToPtr
+            if (!src.ssa) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "inttoptr on non-SSA value");
+            }
+            out.is_ptr = true;
+            out.ssa = nullptr;
+            out.ptr = PointerRef{};
+            out.ptr.kind = PtrKind::RawGlobal;
+            out.ptr.raw_addr = (src.ssa->bit_size == 64) ? src.ssa : nir_u2u64(&b_, src.ssa);
+            out.ptr.byte_offset = nullptr;
             if (dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Pointer) {
                 out.ptr.pointee_tid = cur_mod_->types[dst_tid].elem_type;
             }

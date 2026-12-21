@@ -4760,6 +4760,11 @@ static void nm_v2_a540_log_unknown_sel(id selfObj, SEL sel) {
     char msg[64];
     snprintf(msg, sizeof(msg), "NMV2 UNK %.16s.%.36s", cname, sname);
     nm_v2_a540_diag_meta(4u + (n & 7u), msg);
+    if (sname && strlen(sname) > 36) {
+        char msg2[64];
+        snprintf(msg2, sizeof(msg2), "NMV2 UNK2 %.48s", sname + 36);
+        nm_v2_a540_diag_meta(4u + (n & 7u), msg2);
+    }
 }
 
 static NSMethodSignature *nm_v2_a540_fallback_sig(SEL selector) {
@@ -17479,6 +17484,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 }
 
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)desc isHeap:(BOOL)isHeap {
+    (void)desc;
+    (void)isHeap;
+    return nil;
+}
+
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)desc isHeapOrBufferBacked:(BOOL)isHeap {
+    (void)desc;
+    (void)isHeap;
+    return nil;
+}
+
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)desc isHeapAllocated:(BOOL)isHeap {
     (void)desc;
     (void)isHeap;
     return nil;
