@@ -35946,7 +35946,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             if (usesBufferVaTable) {
                 maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUF_VA_TABLE);
             }
+#if defined(NM_V2_A540)
+            if (fbFetchMask != 0u) {
+                const uint32_t hiFb = 31u - (uint32_t)__builtin_clz(fbFetchMask & 0xFFu);
+                maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_FB_FETCH_BASE + hiFb);
+            }
+#else
             (void)fbFetchMask;
+#endif
             const size_t gfxAlign = nm_v2_desc_page_align_enabled() ? 4096u : 64u;
             size_t poolBytes = usesArgbuf
                 ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
@@ -35958,9 +35965,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 if (poolBytes > (size_t)NM_A740_BINDLESS_TABLE_BYTES) poolBytes = (size_t)NM_A740_BINDLESS_TABLE_BYTES;
             }
             const BOOL zeroInitFull =
+#if defined(NM_V2_A540)
+                YES;
+#else
                 (!hasRefl || !hasReflSlotMask || !reflSlotMask || usesArgbuf ||
                  poolBytes <= 256u ||
                  nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
+#endif
             uint64_t descPoolOff = 0ULL;
             __unsafe_unretained NMV2TransientBO *descPool = nil;
             (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
@@ -36337,7 +36348,28 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     }
                 }
             }
+#if defined(NM_V2_A540)
+            if (fbFetchMask != 0u) {
+                const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+                for (uint32_t mi = 0; mi < 8u; ++mi) {
+                    if (_colorAttachments[mi] && (fbFetchMask & (1u << mi)) != 0u) {
+                        const uint32_t fbSlot = NM_A740_SLOT_FB_FETCH_BASE + mi;
+                        if ((size_t)fbSlot < totalSliceSlots) {
+                            if (![_colorAttachments[mi] _packA740Descriptor:slotPtr(fbSlot)]) {
+                                [self _recordError:NM_V2_ERR_INVALID_ARG
+                                           message:[NSString stringWithFormat:@"graphics FB-fetch color[%u] descriptor pack failed", mi]];
+                                return NO;
+                            }
+                            markWritten(fbSlot);
+                            nm_v2_append_texture_accesses(_slots->scratchPhysAcc, _colorAttachments[mi], NO);
+                            pushRef(_colorAttachments[mi]->_res, 0u);
+                        }
+                    }
+                }
+            }
+#else
             (void)fbFetchMask;
+#endif
             if (!_slots->scratchPhysAcc.empty()) {
                 if (![_cmdBuf _recordCommandAccesses:_slots->scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
                     return NO;
