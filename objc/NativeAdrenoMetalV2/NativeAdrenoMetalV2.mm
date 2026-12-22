@@ -10689,6 +10689,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint32_t _vsDriverParamDwords;
     BOOL _vsWritesPsize;
     uint32_t _vsClipMask;
+    uint32_t _uboPtrsOffsetVec4;
     uint32_t _shaderFlags;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
@@ -19804,6 +19805,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_vsDriverParamDwords = r.vs_driver_param_dwords;
         fn->_vsWritesPsize = ((r.flags & NM_AIR_REFL_WRITES_PSIZE) != 0u);
         fn->_vsClipMask = r.vs_clip_mask & 0xFFu;
+        fn->_uboPtrsOffsetVec4 = r.ubo_ptrs_offset_vec4;
         // Canonicalize reflected UBO integer-divisor (slot, offset) pairs (sorted & deduplicated)
         // so runtime specialization keys are strictly deterministic.
         {
@@ -20569,6 +20571,7 @@ struct NMV2ReflectionObjectBuilder {
     // CRITICAL (#199.2): initialize unused regids to 0xFC and VPC locs to 255 so valid r0.x (0)
     // is NEVER treated as unset!
     _constsUboIdx = -1;
+    _uboPtrsOffsetVec4 = 0xFFFFFFFFu;
     _csLocalIdRegid = 0xFCu;
     _csWgidConstid = 0xFCu;
     _csWgsizeConstid = 0xFCu;
@@ -21885,6 +21888,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_vsDriverParamDwords = src->_vsDriverParamDwords;
     fn->_vsWritesPsize = src->_vsWritesPsize;
     fn->_vsClipMask = src->_vsClipMask;
+    fn->_uboPtrsOffsetVec4 = src->_uboPtrsOffsetVec4;
     fn->_shaderFlags = src->_shaderFlags;
     fn->_csLocalIdRegid = src->_csLocalIdRegid;
     fn->_csWgidConstid = src->_csWgidConstid;
@@ -45511,6 +45515,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (descriptor.isAlphaToOneEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_ONE;
     if (!descriptor.isRasterizationEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_RASTER_DISCARD;
     ext2.reserved0 = fsFn->_fsOutputConstMask;
+    {
+        const uint32_t vsOff16 = (vsFn && vsFn->_uboPtrsOffsetVec4 <= 0xFFFDu)
+                                     ? (vsFn->_uboPtrsOffsetVec4 + 1u) : 0u;
+        const uint32_t fsOff16 = (fsFn && fsFn->_uboPtrsOffsetVec4 <= 0xFFFDu)
+                                     ? (fsFn->_uboPtrsOffsetVec4 + 1u) : 0u;
+        ext2.reserved1 = (vsOff16 & 0xFFFFu) | ((fsOff16 & 0xFFFFu) << 16);
+    }
 
     // A-P0.2 / B2-P0.3: Ensure VS & FS device-level PVT_MEM scratch BOs when shaders spill.
     NMV2TransientBO *vsPvtBO = nil;

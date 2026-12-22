@@ -429,6 +429,7 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.vs_clip_dist0_regid);
     put_u32(b, r.vs_clip_dist1_regid);
     put_u32(b, r.vs_clip_mask);
+    put_u32(b, r.ubo_ptrs_offset_vec4);
     put_u32(b, r.idiv_ubo_count);
     for (uint32_t i = 0; i < NM_AIR_MAX_UBO_DIV_SPECS; ++i) {
         put_u32(b, r.idiv_ubo_slots[i]);
@@ -486,7 +487,7 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
     ok = ok && rd.get_u32(r.imm_const_offset_vec4) &&
          rd.get_u32(r.vs_driver_param_offset_vec4) && rd.get_u32(r.vs_driver_param_dwords) &&
          rd.get_u32(r.vs_clip_dist0_regid) && rd.get_u32(r.vs_clip_dist1_regid) &&
-         rd.get_u32(r.vs_clip_mask);
+         rd.get_u32(r.vs_clip_mask) && rd.get_u32(r.ubo_ptrs_offset_vec4);
     ok = ok && rd.get_u32(r.idiv_ubo_count);
     if (!ok || r.idiv_ubo_count > NM_AIR_MAX_UBO_DIV_SPECS) return false;
     for (uint32_t i = 0; i < NM_AIR_MAX_UBO_DIV_SPECS && ok; ++i) {

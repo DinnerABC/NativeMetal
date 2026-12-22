@@ -12778,9 +12778,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.fs_primid_loc = kInvalidLoc;
     refl.fs_viewid_loc = kInvalidLoc;
 
+    refl.ubo_ptrs_offset_vec4 = 0xFFFFFFFFu;
     const struct ir3_const_state *cs = ir3_const_state(v);
     if (cs) {
         refl.consts_ubo_idx = cs->consts_ubo.idx;
+        if (cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].size_vec4 > 0) {
+            refl.ubo_ptrs_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].offset_vec4;
+        }
     }
 
     if (entry.stage == AirStage::Compute) {
