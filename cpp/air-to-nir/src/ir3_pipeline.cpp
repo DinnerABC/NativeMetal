@@ -10512,6 +10512,44 @@ bool promote_f2f32_loop_phis(nir_shader *nir) {
 // Widen runtime 16-bit frcp/fdiv (and their bounded pure-FP arithmetic producer chains and
 // immediate fmul/ffma/fsat consumers) to FP32 on gen < 8 while leaving constant-divisor
 // folds (already turned into fmul by nir_opt_algebraic) in native FP16.
+// A740 may flush a native half result before an integer consumer can observe
+// its bits. Subnormal binary16 values occupy a uniform 2^-24 grid. Quantize
+// in FP32, including the tie at the smallest normal, and retain signed zero.
+static bool half_tiny_product(const nir_alu_instr *a) {
+    if (a->op != nir_op_fmul || a->def.bit_size != 16) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        nir_instr *src = nir_def_instr(a->src[i].src.ssa);
+        if (src->type != nir_instr_type_load_const) continue;
+        auto *lc = nir_instr_as_load_const(src);
+        for (unsigned c = 0; c < a->def.num_components; ++c) {
+            const uint16_t mag = lc->value[a->src[i].swizzle[c]].u16 & 0x7fff;
+            if (mag && mag < 0x400) return true;
+        }
+    }
+    return false;
+}
+
+static nir_def *half_grid(nir_builder *b, nir_def *x, bool encode) {
+    const auto saved = b->fp_math_ctrl;
+    b->fp_math_ctrl = 0;
+    nir_def *abs_x = nir_fabs(b, x);
+    nir_def *tiny = nir_flt(b, abs_x, nir_imm_float(b, 0x1p-14f));
+    // Keep the integer conversion defined for large magnitudes, NaN and Inf.
+    nir_def *safe = nir_bcsel(b, tiny, abs_x, nir_imm_float(b, 0.0f));
+    nir_def *units = nir_fround_even(b, nir_fmul_imm(b, safe, 0x1p24f));
+    nir_def *sign = nir_iand_imm(b, x, 0x80000000u);
+    nir_def *result;
+    if (encode) {
+        nir_def *bits = nir_ior(b, nir_ushr_imm(b, sign, 16), nir_f2u32(b, units));
+        result = nir_bcsel(b, tiny, nir_u2u16(b, bits), nir_f2f16(b, x));
+    } else {
+        nir_def *rounded = nir_ior(b, sign, nir_fmul_imm(b, units, 0x1p-24f));
+        result = nir_bcsel(b, tiny, rounded, x);
+    }
+    b->fp_math_ctrl = saved;
+    return result;
+}
+
 bool widen_fp16_div_for_ftz(nir_shader *nir) {
     if (!nir) return false;
     const char *no_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
@@ -10564,7 +10602,8 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                 if (depth > 0 && budget > 0 && def_ins && def_ins->type == nir_instr_type_alu) {
                     const nir_alu_instr *a = nir_instr_as_alu(def_ins);
                     const unsigned nc = a->def.num_components;
-                    if (a->op == nir_op_f2f16 || a->op == nir_op_f2f16_rtne || a->op == nir_op_f2f16_rtz) {
+                    // Explicit RTZ/RTNE conversions are observable rounding boundaries.
+                    if (a->op == nir_op_f2f16) {
                         if (a->src[0].src.ssa->bit_size == 32u) {
                             const uint32_t saved = b.fp_math_ctrl;
                             b.fp_math_ctrl = nir_fp_fast_math;
@@ -10655,6 +10694,7 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                         }
                         b.fp_math_ctrl = saved;
                         if (r) {
+                            if (half_tiny_product(a)) r = half_grid(&b, r, false);
                             blk_cache[def] = r;
                             return r;
                         }
@@ -11026,7 +11066,8 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
                     }
                 }
                 nir_builder_instr_insert(&b, &nalu->instr);
-                f32_map[&alu->def] = &nalu->def;
+                f32_map[&alu->def] = half_tiny_product(alu)
+                    ? half_grid(&b, &nalu->def, false) : &nalu->def;
             }
         }
 
@@ -11102,7 +11143,9 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
                     b.cursor = (fins->type == nir_instr_type_phi)
                                    ? nir_after_phis(fins->block)
                                    : nir_after_instr(fins);
-                    back = nir_f2f16(&b, f32_def);
+                    // A bitcast or store must see the original half encoding.
+                    back = oins->type == nir_instr_type_alu && half_tiny_product(nir_instr_as_alu(oins))
+                        ? half_grid(&b, f32_def, true) : nir_f2f16(&b, f32_def);
                 }
                 return back;
             };
