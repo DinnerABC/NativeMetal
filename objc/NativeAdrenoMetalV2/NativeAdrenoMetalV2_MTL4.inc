@@ -1377,29 +1377,56 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 // --- Barriers, fences, timestamps ---
+- (void)_emitBarrierAfterStages:(MTLStages)afterStages
+                   beforeStages:(MTLStages)beforeStages
+                     visibility:(MTL4VisibilityOptions)visibilityOptions {
+    (void)visibilityOptions;
+    if (_ended) return;
+    // Any barrier involving non-dispatch stages (Render/Blit) or unspecified stages needs a full
+    // CCU+UCHE+WFI barrier (flushMode=1). Pure Dispatch->Dispatch stays on compute-only UCHE (4).
+    const MTLStages kNonDispatch = MTLStageVertex | MTLStageFragment | MTLStageTile |
+                                   MTLStageObject | MTLStageMesh | MTLStageBlit;
+    const BOOL crossDomain = ((afterStages & kNonDispatch) != 0) ||
+                             ((beforeStages & kNonDispatch) != 0) ||
+                             (afterStages == 0) || (beforeStages == 0);
+    const uint32_t flushMode = crossDomain ? 1u : 4u;
+    if ([_underlyingCB isKindOfClass:[NMV2CommandBuffer class]]) {
+        NMV2CommandBuffer *cb = (NMV2CommandBuffer *)_underlyingCB;
+        if (cb->_batch) {
+            const int32_t rc = nm_v2_batch_barrier(cb->_batch, flushMode, 1u);
+            if (rc != NM_V2_OK) {
+                NMV2_LOCK(cb) {
+                    if (!cb->_error) cb->_error = nm_make_error(rc, @"MTL4 compute barrier failed");
+                }
+                return;
+            }
+            cb->_hasGpuCommands = YES;
+        }
+        return;
+    }
+    [[self _ensureCompute] memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
+}
+
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
                    beforeStages:(MTLStages)beforeStages
               visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterQueueStages; (void)beforeStages; (void)visibilityOptions;
-    if (_computeEnc) {
-        [_computeEnc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
-    }
+    [self _emitBarrierAfterStages:afterQueueStages
+                     beforeStages:beforeStages
+                       visibility:visibilityOptions];
 }
 - (void)barrierAfterStages:(MTLStages)afterStages
          beforeQueueStages:(MTLStages)beforeQueueStages
          visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterStages; (void)beforeQueueStages; (void)visibilityOptions;
-    if (_computeEnc) {
-        [_computeEnc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
-    }
+    [self _emitBarrierAfterStages:afterStages
+                     beforeStages:beforeQueueStages
+                       visibility:visibilityOptions];
 }
 - (void)barrierAfterEncoderStages:(MTLStages)afterEncoderStages
               beforeEncoderStages:(MTLStages)beforeEncoderStages
                 visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterEncoderStages; (void)beforeEncoderStages; (void)visibilityOptions;
-    if (_computeEnc) {
-        [_computeEnc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
-    }
+    [self _emitBarrierAfterStages:afterEncoderStages
+                     beforeStages:beforeEncoderStages
+                       visibility:visibilityOptions];
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {

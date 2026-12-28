@@ -8670,9 +8670,12 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
     assert(ce != nil);
     [ce setArgumentTable:at];
+    // Queue barrier before any compute dispatch or blit (_computeEnc == nil) must emit directly to batch.
+    [ce barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [ce fillBuffer:bufB range:NSMakeRange(0, 128) value:0x33];
     [ce copyFromBuffer:bufA sourceOffset:0 toBuffer:bufB destinationOffset:128 size:128];
     [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
     [ce writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ch atIndex:2];
     [ce endEncoding];
 
