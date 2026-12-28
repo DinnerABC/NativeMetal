@@ -4754,6 +4754,15 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
                      res.nir_text.c_str());
         return false;
     }
+    // Keep the original unpromoted global load/store guarantee as a separate check.
+    opts.force_argbuf_global = true;
+    const auto direct = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (direct.status != NM_AIR_OK || direct.ir3_bytes.empty() ||
+        direct.nir_text.find("load_global") == std::string::npos ||
+        direct.nir_text.find("store_global") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v21 unpromoted 64-bit argument-buffer path\n%s\n", direct.nir_text.c_str());
+        return false;
+    }
     std::printf("[PASS] v21 tier2 argbuf lowers structured air.indirect_buffer to 64-bit GlobalAddr (0 Tier-1 >=256 slots, read-only promotion + 64-bit store_global)\n");
     return true;
 }
@@ -7096,9 +7105,9 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
         }
     }
 
-    // Part C: VS & FS optional DeviceBuffer == nullptr check via get_ssbo_size / resinfo.b
+    // Part C: VS & FS optional DeviceBuffer == nullptr check via both words of the VA table
     // (VFX custom_mesh_vert arg 23 `colors` & quad_texture2d_depth_to_grey `zMinMax`), plus
-    // Contract-7 guard rejecting VS ConstantBuffer (UBO) null comparison.
+    // VS ConstantBuffer must never be queried using SSBO resinfo.
     {
         auto run_null_buf_cmp = [&](AirStage stage, uint32_t addr_space, uint32_t buf_sz,
                                     uint32_t loc, bool fs_set1, uint32_t cmp_op) -> LoweringResult {

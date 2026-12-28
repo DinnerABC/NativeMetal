@@ -1120,7 +1120,7 @@ private:
         // Enable across all stages (VS, Binning VS, FS, CS). Normal VS and Binning VS run the exact
         // same lower_air_to_nir pass over identical AIR, so they assign identical descriptor slots 200..231!
         if (in_static_init_ || !opts_.bindless || !opts_.tier2_argbuf ||
-            disable_argbuf_tp_promote()) {
+            opts_.force_argbuf_global || disable_argbuf_tp_promote()) {
             return false;
         }
         if (entry_.stage == AirStage::Fragment && !opts_.fs_desc_set_1) {

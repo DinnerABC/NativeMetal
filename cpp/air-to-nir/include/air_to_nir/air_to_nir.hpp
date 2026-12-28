@@ -49,6 +49,7 @@ struct LoweringOptions {
     bool fs_desc_set_1 = false;
     bool single_sample = false;
     bool tier2_argbuf = false;
+    bool force_argbuf_global = false; // Differential lowering without descriptor promotion.
     bool binning_pass = false;
     bool capture_nir = false;
     bool capture_disasm = false;
