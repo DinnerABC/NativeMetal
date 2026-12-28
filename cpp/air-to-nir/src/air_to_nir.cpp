@@ -6593,7 +6593,8 @@ private:
                           bool force_local,
                           nir_def *&out_def) {
         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
-        if (ptr.kind == PtrKind::PredicatedOff) {
+        if (ptr.kind == PtrKind::PredicatedOff ||
+            (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             out_def = nir_imm_zero(&b_, val ? val->num_components : 1u, val ? val->bit_size : 32u);
             return true;
         }
@@ -6604,26 +6605,80 @@ private:
                 chosen.byte_offset = off;
                 return lower_atomic_rmw(chosen, aop, val, force_local, out_def);
             }
+            const bool t_writable = force_local || ptr_tree_has_writable_leaf(*ptr.sel_true);
+            const bool f_writable = force_local || ptr_tree_has_writable_leaf(*ptr.sel_false);
+            if (!t_writable && !f_writable) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            "atomic RMW on read-only or untracked Selected pointer (sel_t=" +
+                                std::string(ptr_kind_name(ptr.sel_true->kind)) +
+                                ", sel_f=" + ptr_kind_name(ptr.sel_false->kind) + ")");
+            }
             const struct glsl_type *vt = (val->bit_size == 64) ? glsl_uint64_t_type()
                                        : ((val->bit_size == 16) ? glsl_uint16_t_type() : glsl_uint_type());
             nir_variable *tmp = create_temp_var(vt, "sel_atom");
+            nir_store_var(&b_, tmp, nir_imm_zero(&b_, val->num_components, val->bit_size), 1);
             PointerRef tp = *ptr.sel_true;
             PointerRef fp_p = *ptr.sel_false;
             tp.byte_offset = off;
             fp_p.byte_offset = off;
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
-            nir_def *tv = nullptr;
-            bool ok = lower_atomic_rmw(tp, aop, val, force_local, tv);
-            if (ok && tv) nir_store_var(&b_, tmp, tv, 1);
-            nir_push_else(&b_, nif);
-            nir_def *fv = nullptr;
-            if (ok) ok = lower_atomic_rmw(fp_p, aop, val, force_local, fv);
-            if (ok && fv) nir_store_var(&b_, tmp, fv, 1);
+            bool ok = true;
+            if (t_writable) {
+                nir_def *tv = nullptr;
+                ok = lower_atomic_rmw(tp, aop, val, force_local, tv);
+                if (ok && tv) nir_store_var(&b_, tmp, tv, 1);
+            }
+            if (f_writable) {
+                nir_push_else(&b_, nif);
+                nir_def *fv = nullptr;
+                if (ok) ok = lower_atomic_rmw(fp_p, aop, val, force_local, fv);
+                if (ok && fv) nir_store_var(&b_, tmp, fv, 1);
+            }
             nir_pop_if(&b_, nif);
             --dynamic_cf_depth_;
             if (!ok) return false;
             out_def = nir_load_var(&b_, tmp);
+            return true;
+        }
+        if (ptr.kind == PtrKind::LocalAlloca && !force_local) {
+            const uint32_t bs = val ? val->bit_size : 32u;
+            const bool is_fp_op = (aop == nir_atomic_op_fadd || aop == nir_atomic_op_fmin || aop == nir_atomic_op_fmax);
+            uint32_t val_tid = ptr.pointee_tid;
+            uint32_t pnc = 0, pbs = 0; bool pfp = false;
+            if (!get_vec_info(val_tid, pnc, pbs, pfp) || pnc != 1u || pbs != bs || pfp != is_fp_op) {
+                for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+                    if (get_vec_info(t, pnc, pbs, pfp) && pnc == 1u && pbs == bs && pfp == is_fp_op) {
+                        val_tid = t;
+                        break;
+                    }
+                }
+            }
+            const uint32_t align = std::max(1u, bs / 8u);
+            AirVal old_v;
+            if (!lower_load(ptr, val_tid, align, old_v) || !old_v.ssa) return false;
+            nir_def *old = old_v.ssa;
+            nir_def *nv = val;
+            switch (aop) {
+                case nir_atomic_op_iadd: nv = nir_iadd(&b_, old, val); break;
+                case nir_atomic_op_imin: nv = nir_imin(&b_, old, val); break;
+                case nir_atomic_op_umin: nv = nir_umin(&b_, old, val); break;
+                case nir_atomic_op_imax: nv = nir_imax(&b_, old, val); break;
+                case nir_atomic_op_umax: nv = nir_umax(&b_, old, val); break;
+                case nir_atomic_op_iand: nv = nir_iand(&b_, old, val); break;
+                case nir_atomic_op_ior:  nv = nir_ior(&b_, old, val); break;
+                case nir_atomic_op_ixor: nv = nir_ixor(&b_, old, val); break;
+                case nir_atomic_op_xchg: nv = val; break;
+                case nir_atomic_op_fadd: nv = nir_fadd(&b_, old, val); break;
+                case nir_atomic_op_fmin: nv = nir_fmin(&b_, old, val); break;
+                case nir_atomic_op_fmax: nv = nir_fmax(&b_, old, val); break;
+                default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LocalAlloca atomic RMW op");
+            }
+            AirVal store_v;
+            store_v.type_id = val_tid;
+            store_v.ssa = nv;
+            if (!lower_store(ptr, store_v, align)) return false;
+            out_def = old;
             return true;
         }
         if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
@@ -6644,7 +6699,15 @@ private:
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
+            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                        "atomic RMW on non-device/non-threadgroup pointer (ptr_kind=" +
+                            std::string(ptr_kind_name(ptr.kind)) +
+                            ", is_null=" + std::to_string(ptr.is_null_or_dead_const ? 1 : 0) + ")");
+        }
+        for (auto &b : meta_.bindings) {
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
+                b.access |= NM_AIR_ACCESS_WRITE;
+            }
         }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
@@ -6660,7 +6723,8 @@ private:
                               bool force_local,
                               nir_def *&out_def) {
         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
-        if (ptr.kind == PtrKind::PredicatedOff) {
+        if (ptr.kind == PtrKind::PredicatedOff ||
+            (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             out_def = nir_imm_zero(&b_, cmp ? cmp->num_components : 1u, cmp ? cmp->bit_size : 32u);
             return true;
         }
@@ -6671,26 +6735,64 @@ private:
                 chosen.byte_offset = off;
                 return lower_atomic_cmpxchg(chosen, cmp, nw, force_local, out_def);
             }
+            const bool t_writable = force_local || ptr_tree_has_writable_leaf(*ptr.sel_true);
+            const bool f_writable = force_local || ptr_tree_has_writable_leaf(*ptr.sel_false);
+            if (!t_writable && !f_writable) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            "atomic cmpxchg on read-only or untracked Selected pointer (sel_t=" +
+                                std::string(ptr_kind_name(ptr.sel_true->kind)) +
+                                ", sel_f=" + ptr_kind_name(ptr.sel_false->kind) + ")");
+            }
             const struct glsl_type *vt = (cmp->bit_size == 64) ? glsl_uint64_t_type()
                                        : ((cmp->bit_size == 16) ? glsl_uint16_t_type() : glsl_uint_type());
             nir_variable *tmp = create_temp_var(vt, "sel_cas");
+            nir_store_var(&b_, tmp, nir_imm_zero(&b_, cmp->num_components, cmp->bit_size), 1);
             PointerRef tp = *ptr.sel_true;
             PointerRef fp_p = *ptr.sel_false;
             tp.byte_offset = off;
             fp_p.byte_offset = off;
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
-            nir_def *tv = nullptr;
-            bool ok = lower_atomic_cmpxchg(tp, cmp, nw, force_local, tv);
-            if (ok && tv) nir_store_var(&b_, tmp, tv, 1);
-            nir_push_else(&b_, nif);
-            nir_def *fv = nullptr;
-            if (ok) ok = lower_atomic_cmpxchg(fp_p, cmp, nw, force_local, fv);
-            if (ok && fv) nir_store_var(&b_, tmp, fv, 1);
+            bool ok = true;
+            if (t_writable) {
+                nir_def *tv = nullptr;
+                ok = lower_atomic_cmpxchg(tp, cmp, nw, force_local, tv);
+                if (ok && tv) nir_store_var(&b_, tmp, tv, 1);
+            }
+            if (f_writable) {
+                nir_push_else(&b_, nif);
+                nir_def *fv = nullptr;
+                if (ok) ok = lower_atomic_cmpxchg(fp_p, cmp, nw, force_local, fv);
+                if (ok && fv) nir_store_var(&b_, tmp, fv, 1);
+            }
             nir_pop_if(&b_, nif);
             --dynamic_cf_depth_;
             if (!ok) return false;
             out_def = nir_load_var(&b_, tmp);
+            return true;
+        }
+        if (ptr.kind == PtrKind::LocalAlloca && !force_local) {
+            const uint32_t bs = cmp ? cmp->bit_size : 32u;
+            uint32_t val_tid = ptr.pointee_tid;
+            uint32_t pnc = 0, pbs = 0; bool pfp = false;
+            if (!get_vec_info(val_tid, pnc, pbs, pfp) || pnc != 1u || pbs != bs || pfp) {
+                for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+                    if (get_vec_info(t, pnc, pbs, pfp) && pnc == 1u && pbs == bs && !pfp) {
+                        val_tid = t;
+                        break;
+                    }
+                }
+            }
+            const uint32_t align = std::max(1u, bs / 8u);
+            AirVal old_v;
+            if (!lower_load(ptr, val_tid, align, old_v) || !old_v.ssa) return false;
+            nir_def *old = old_v.ssa;
+            nir_def *res_val = nir_bcsel(&b_, nir_ieq(&b_, old, cmp), nw, old);
+            AirVal store_v;
+            store_v.type_id = val_tid;
+            store_v.ssa = res_val;
+            if (!lower_store(ptr, store_v, align)) return false;
+            out_def = old;
             return true;
         }
         if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
@@ -6710,7 +6812,10 @@ private:
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
+            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                        "atomic cmpxchg on non-device/non-threadgroup pointer (ptr_kind=" +
+                            std::string(ptr_kind_name(ptr.kind)) +
+                            ", is_null=" + std::to_string(ptr.is_null_or_dead_const ? 1 : 0) + ")");
         }
         for (auto &b : meta_.bindings) {
             if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
@@ -6908,7 +7013,9 @@ private:
         const bool uses_sampler_arg = starts_with(name, "air.sample_texture_") ||
                                       starts_with(name, "air.sample_depth_") ||
                                       starts_with(name, "air.sample_compare_") ||
-                                      starts_with(name, "air.gather_");
+                                      starts_with(name, "air.gather_") ||
+                                      starts_with(name, "air.calculate_clamped_lod_") ||
+                                      starts_with(name, "air.calculate_unclamped_lod_");
         if (uses_sampler_arg) {
             if (!dispatch_selected_arg(1u, handled_sel)) return false;
             if (handled_sel) return true;
@@ -7521,6 +7628,62 @@ private:
                     }
                 }
             }
+            return true;
+        }
+
+        // 3b. Calculate LOD: air.calculate_clamped_lod_* / air.calculate_unclamped_lod_* -> nir_texop_lod
+        //     NIR nir_texop_lod (Adreno OPC_GETLOD) returns vec2(clamped_lod, unclamped_lod) using
+        //     spatial coordinates only (no array slice coordinate even for array textures).
+        if (starts_with(name, "air.calculate_clamped_lod_") ||
+            starts_with(name, "air.calculate_unclamped_lod_")) {
+            if (args.size() < 3 || !args[1].is_ptr) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
+            }
+            const PointerRef &stex_ptr = tex_ptr;
+            const PointerRef &smp_ptr = args[1].ptr;
+            const bool is_unclamped = starts_with(name, "air.calculate_unclamped_lod_");
+            size_t ai = 2;
+            if (is_depth && ai < args.size() && args[ai].ssa &&
+                !is_fp_type(args[ai].type_id) && args[ai].ssa->num_components == 1) {
+                ++ai; // skip optional i32 depth mode flag
+            }
+            if (ai >= args.size() || !args[ai].ssa) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
+            }
+            if (entry_.stage != AirStage::Fragment) {
+                nir_def *z = nir_imm_floatN_t(&b_, 0.0, dbs);
+                out.ssa = (dnc == 1u) ? z : resize_vec(z, dnc);
+                return true;
+            }
+            nir_def *coord = args[ai].ssa;
+            if (coord->bit_size == 16) coord = nir_f2f32(&b_, coord);
+            const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
+            std::vector<nir_tex_src> srcs;
+            if (opts_.bindless) {
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(stex_ptr)));
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(smp_ptr)));
+            }
+            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, spatial_c)));
+
+            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+            tex->op = nir_texop_lod;
+            tex->sampler_dim = dim;
+            tex->is_array = is_array;
+            tex->is_shadow = false;
+            tex->coord_components = static_cast<uint8_t>(spatial_c);
+            tex->dest_type = nir_type_float32;
+            if (!opts_.bindless) {
+                tex->texture_index = stex_ptr.metal_index;
+                tex->sampler_index = smp_ptr.metal_index;
+            }
+            for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+            const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
+            nir_def_init(&tex->instr, &tex->def, tex_comps, 32);
+            nir_builder_instr_insert(&b_, &tex->instr);
+
+            nir_def *lod_res = nir_channel(&b_, &tex->def, is_unclamped ? 1u : 0u);
+            if (dbs == 16) lod_res = nir_f2f16(&b_, lod_res);
+            out.ssa = (dnc == 1u) ? lod_res : resize_vec(lod_res, dnc);
             return true;
         }
 
@@ -8180,7 +8343,8 @@ private:
             starts_with(name, "air.get_depth_texture_") ||
             starts_with(name, "air.get_array_size_texture_") || starts_with(name, "air.get_array_size_depth_") ||
             starts_with(name, "air.get_num_mip_levels_texture_") || starts_with(name, "air.get_num_mip_levels_depth_") ||
-            starts_with(name, "air.get_num_samples_texture_") || starts_with(name, "air.get_num_samples_depth_")) {
+            starts_with(name, "air.get_num_samples_texture_") || starts_with(name, "air.get_num_samples_depth_") ||
+            starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_")) {
             return lower_texture_call(name, inst, args, out);
         }
 
