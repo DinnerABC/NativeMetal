@@ -9029,6 +9029,69 @@ static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
     [cb4 endCommandBuffer];
     printf("PASS: Metal 4 render pass samplePositions reuse reset and zero-count draw guards\n");
 }
+
+static void test_metal4_multiframe_reuse_and_queue_ordering(id<MTLDevice> dev) {
+    NSError *err = nil;
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    id<MTL4CommandAllocator> allocs[3] = {
+        [dev newCommandAllocator], [dev newCommandAllocator], [dev newCommandAllocator]
+    };
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    assert(q4 && cb4 && allocs[0] && allocs[1] && allocs[2] && ev);
+
+    // Multi-viewport residency sets (ImGui #9623 pattern).
+    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.initialCapacity = 4;
+    id<MTLResidencySet> rsMain = [dev newResidencySetWithDescriptor:rsd error:&err];
+    id<MTLResidencySet> rsViewport = [dev newResidencySetWithDescriptor:rsd error:&err];
+    assert(rsMain && rsViewport && err == nil);
+    const id<MTLResidencySet> sets[2] = { rsMain, rsViewport };
+    [q4 addResidencySets:sets count:2];
+
+    id<MTLBuffer> buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    [rsMain addAllocation:buf];
+    [rsMain commit];
+    [rsViewport commit];
+
+    // 3 frames-in-flight reuse loop + Pocketcat/ImGui event ordering.
+    for (uint64_t frame = 1; frame <= 3; ++frame) {
+        id<MTL4CommandAllocator> a = allocs[(frame - 1) % 3];
+        [a reset];
+        [cb4 beginCommandBufferWithAllocator:a];
+        [cb4 useResidencySets:sets count:2];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        [ce fillBuffer:buf range:NSMakeRange(0, 64) value:(uint8_t)frame];
+        [ce endEncoding];
+        [cb4 endCommandBuffer];
+
+        if (frame > 1) {
+            [q4 waitForEvent:ev value:(frame - 1)];
+        }
+        const id<MTL4CommandBuffer> batch[1] = { cb4 };
+        [q4 commit:batch count:1];
+        // Accidental duplicate commit of the same CB without re-begin must be a safe no-op.
+        [q4 commit:batch count:1];
+        [q4 signalEvent:ev value:frame];
+    }
+
+    // Draining pending wait with count=0 commit + feedback must complete cleanly.
+    [q4 waitForEvent:ev value:3];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL done = NO;
+    MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        done = (fb != nil && fb.error == nil);
+        dispatch_semaphore_signal(sem);
+    }];
+    const id<MTL4CommandBuffer> emptyBatch[1] = { cb4 };
+    [q4 commit:emptyBatch count:0 options:opts];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+    assert(done);
+
+    [q4 removeResidencySets:sets count:2];
+    printf("PASS: Metal 4 multi-frame command buffer reuse, residency sets, and queue ordering\n");
+}
 #endif
 
 
@@ -9047,6 +9110,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
         NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
+        NMV2_RUN_TEST(test_metal4_multiframe_reuse_and_queue_ordering, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);

@@ -1906,6 +1906,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     BOOL _reusedSamplePositions;
     NSString *_label;
     BOOL _ended;
+    BOOL _committed;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
@@ -1938,6 +1939,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     _allocator = [allocator isKindOfClass:[NMV2MTL4CommandAllocator class]]
         ? (NMV2MTL4CommandAllocator *)allocator : nil;
     _ended = NO;
+    _committed = NO;
     [_residencySets removeAllObjects];
     _underlyingCB = [_backingQueue commandBuffer];
     if (_label) _underlyingCB.label = _label;
@@ -2001,6 +2003,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 }
 
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count {
+    if (!residencySets || count == 0u) return;
     for (NSUInteger i = 0u; i < count; ++i) {
         [self useResidencySet:residencySets[i]];
     }
@@ -2121,13 +2124,15 @@ struct NMV2MTL4PendingWait {
     std::vector<__strong id<MTLCommandBuffer>> ucbs;
     // Avoid a vector allocation for the normal single-command submission.
     id<MTLCommandBuffer> single = nil;
-    if (count > 1) ucbs.reserve(count);
-    for (NSUInteger i = 0u; i < count; ++i) {
+    if (commandBuffers && count > 1) ucbs.reserve(count);
+    for (NSUInteger i = 0u; commandBuffers && i < count; ++i) {
         id<MTL4CommandBuffer> cb4 = commandBuffers[i];
         if (![cb4 isKindOfClass:[NMV2MTL4CommandBuffer class]]) continue;
         NMV2MTL4CommandBuffer *ncb = (NMV2MTL4CommandBuffer *)cb4;
+        if (!ncb->_underlyingCB || ncb->_committed) continue;
+        ncb->_committed = YES;
         if (count == 1) single = ncb->_underlyingCB;
-        else if (ncb->_underlyingCB) ucbs.push_back(ncb->_underlyingCB);
+        else ucbs.push_back(ncb->_underlyingCB);
     }
 
     // Coalesce any preceding waitForEvent: calls directly onto the first CB (or a tiny CB if empty),
@@ -2232,6 +2237,7 @@ struct NMV2MTL4PendingWait {
 }
 
 - (void)addResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count {
+    if (!residencySets || count == 0u) return;
     for (NSUInteger i = 0u; i < count; ++i) [self addResidencySet:residencySets[i]];
 }
 
@@ -2246,6 +2252,7 @@ struct NMV2MTL4PendingWait {
 }
 
 - (void)removeResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count {
+    if (!residencySets || count == 0u) return;
     for (NSUInteger i = 0u; i < count; ++i) [self removeResidencySet:residencySets[i]];
 }
 
