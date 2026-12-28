@@ -40,10 +40,22 @@ int main(int argc,char**argv){@autoreleasepool{
  }
  err=nil;
  auto lib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"probe.metallib"] error:&err]; CHECK(lib);
- auto compiler=[d newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err]; CHECK(compiler);
+ auto cd=[MTL4CompilerDescriptor new];
+ bool replay=hot&&getenv("NM_REPLAY");
+ NSURL *url=[NSURL fileURLWithPath:@"roundtrip.mtl4a"];
+ id<MTL4Archive> archive=nil;
+ if(replay){
+  archive=[d newArchiveWithURL:url error:&err];CHECK(archive);
+ }else if(hot){
+  auto config=[MTL4PipelineDataSetSerializerDescriptor new];
+  config.configuration=MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+  cd.pipelineDataSetSerializer=[d newPipelineDataSetSerializerWithDescriptor:config];
+  CHECK(cd.pipelineDataSetSerializer);
+ }
+ auto compiler=[d newCompilerWithDescriptor:cd error:&err]; CHECK(compiler);
  auto fn=[MTL4LibraryFunctionDescriptor new];fn.library=lib;fn.name=@"hotProbe";
  auto pd=[MTL4ComputePipelineDescriptor new];pd.computeFunctionDescriptor=fn;
- auto pso=[compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&err];CHECK(pso);
+ auto pso=replay?[archive newComputePipelineStateWithDescriptor:pd error:&err]:[compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&err];CHECK(pso);
  auto q=[d newMTL4CommandQueue];auto cb=[d newCommandBuffer];auto a=[d newCommandAllocator];
  auto buf=[d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
  auto td=[MTL4ArgumentTableDescriptor new];td.maxBufferBindCount=1;
@@ -68,6 +80,23 @@ int main(int argc,char**argv){@autoreleasepool{
   for(unsigned i=0;i<1024;i++)CHECK(data[i]==((i+j)*17u+i+1u));
  }
 #include "apple.inc"
+ if(hot && !replay){
+  auto ser=cd.pipelineDataSetSerializer;
+  CHECK(![ser serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:@"nonexistent/test"] error:&err]);
+  err=nil;
+  CHECK([ser serializeAsArchiveAndFlushToURL:url error:&err]);
+  NSMutableData *bytes=[NSMutableData dataWithContentsOfURL:url];CHECK(bytes.length>128);
+  printf("PASS saved archive bytes=%lu\n",(unsigned long)bytes.length);
+  ((uint8_t*)bytes.mutableBytes)[50]^=1;
+  NSURL *bad=[NSURL fileURLWithPath:@"bad.mtl4a"];
+  CHECK([bytes writeToURL:bad atomically:YES]);
+  CHECK(![d newArchiveWithURL:bad error:&err] && err);err=nil;
+  CHECK(![ser serializeAsArchiveAndFlushToURL:url error:&err]);err=nil;
+ }else if(replay){
+  rp.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA16Float;
+  CHECK(![archive newRenderPipelineStateWithDescriptor:rp error:&err] && err);err=nil;
+  puts("PASS archive cross-process compute + render, format miss");
+ }
 #include "stages.inc"
  if(hot){
   // A deliberately unrecorded first entry must not be hidden by a valid last one.

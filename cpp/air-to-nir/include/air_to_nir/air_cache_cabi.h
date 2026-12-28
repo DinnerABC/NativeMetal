@@ -37,6 +37,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
                                      const NmAirCompileRequest *req,
                                      NmAirCacheKey *out_key);
 
+/* In-memory representation shared by disk entries and pipeline archives.
+ * Free the returned snapshot with free(). Decode validates key, chip, ABI and revision. */
+NmAirCacheStatus nm_air_cache_snapshot(const NmAirCacheKey *, const NmAirCompiledShader *, void **, size_t *);
+NmAirCacheStatus nm_air_cache_restore(const uint8_t *, size_t, uint32_t, const NmAirCacheKey *, NmAirCompiledShader *);
+
 /* Load and SHA-256-validate a cached IR3 shader + full A740 hardware reflection.
  * Auto-detects flat Apple Seatbelt Metal sandbox naming (`functions<u64>.data`) when
  * cache_dir contains `/com.apple.metal/` or `/com.apple.metalfe/`; otherwise uses sharded

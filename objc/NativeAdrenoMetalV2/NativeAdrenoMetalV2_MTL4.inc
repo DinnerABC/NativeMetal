@@ -2597,38 +2597,7 @@ struct NMV2MTL4PendingWait {
 // NMV2MTL4Archive & NMV2MTL4PipelineDataSetSerializer
 // ---------------------------------------------------------------------------
 
-// The driver has no persistent MTL4 archive codec yet. A successful
-// flush must produce an archive, and a successful open must validate one.
-static NSError *nm_v2_archive_unavailable(NSString *operation) {
-    return [NSError errorWithDomain:NSCocoaErrorDomain code:NSFeatureUnsupportedError
-        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:
-            @"NativeMetal: Metal 4 %@ is not implemented", operation]}];
-}
-
-@interface NMV2MTL4PipelineDataSetSerializer : NMV2Object <MTL4PipelineDataSetSerializer> {
-@public
-    __strong id<MTLDevice> _device;
-}
-- (instancetype)initWithDevice:(id<MTLDevice>)device;
-@end
-
-@implementation NMV2MTL4PipelineDataSetSerializer
-- (instancetype)initWithDevice:(id<MTLDevice>)device {
-    self = [super init];
-    if (!self) return nil;
-    _device = device;
-    return self;
-}
-- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError **)error {
-    (void)url;
-    if (error) *error = nm_v2_archive_unavailable(@"archive serialization");
-    return NO;
-}
-- (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError **)error {
-    if (error) *error = nm_v2_archive_unavailable(@"pipeline script serialization");
-    return nil;
-}
-@end
+#include "NativeMetalArchive.inc"
 
 // ---------------------------------------------------------------------------
 // NMV2MTL4Compiler
@@ -2743,6 +2712,9 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
                                                                         error:(NSError **)error {
     (void)compilerTaskOptions;
     if (!descriptor) return nil;
+    auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
+        ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
+    NMArchiveScope recording(serializer && serializer->_binaries);
     id<MTLFunction> fn = nm_v2_mtl4_resolve_function(descriptor.computeFunctionDescriptor, error);
     if (!fn) return nil;
     MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
@@ -2757,7 +2729,9 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         cpd.requiredThreadsPerThreadgroup = reqTg;
     }
     cpd.supportIndirectCommandBuffers = (descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
-    return [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
+    auto built = [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
+    if (built && recording.records) [serializer record:&recording];
+    return built;
 }
 
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
@@ -2778,12 +2752,16 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
         return nil;
     }
+    auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
+        ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
+    NMArchiveScope recording(serializer && serializer->_binaries);
     MTL4RenderPipelineDescriptor *d4 = (MTL4RenderPipelineDescriptor *)descriptor;
     id<MTLFunction> vs = nm_v2_mtl4_resolve_function(d4.vertexFunctionDescriptor, error);
     if (!vs) return nil;
     id<MTLFunction> fs = d4.fragmentFunctionDescriptor
         ? nm_v2_mtl4_resolve_function(d4.fragmentFunctionDescriptor, error) : nil;
 
+    if (d4.fragmentFunctionDescriptor && !fs) return nil;
     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
     if (d4.label) rpd.label = d4.label;
     rpd.vertexFunction = vs;
@@ -2816,7 +2794,9 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         dst.alphaBlendOperation = src.alphaBlendOperation;
         dst.writeMask = src.writeMask;
     }
-    return [_device newRenderPipelineStateWithDescriptor:rpd error:error];
+    auto built = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
+    if (built && recording.records) [serializer record:&recording];
+    return built;
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
@@ -3087,14 +3067,15 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
         return nil;
     }
-    if (error) *error = nm_v2_archive_unavailable(@"archive loading");
-    return nil;
+    return [[NMV2MTL4Archive alloc] initWithDevice:(id<MTLDevice>)self url:url error:error];
 }
 
 - (nullable id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor {
     (void)descriptor;
     if (!nm_v2_metal4_enabled()) return nil;
-    return [[NMV2MTL4PipelineDataSetSerializer alloc] initWithDevice:(id<MTLDevice>)self];
+    auto result = [[NMV2MTL4PipelineDataSetSerializer alloc] initWithDevice:(id<MTLDevice>)self];
+    if (result) result->_binaries = (descriptor.configuration & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries) != 0;
+    return result;
 }
 
 @end

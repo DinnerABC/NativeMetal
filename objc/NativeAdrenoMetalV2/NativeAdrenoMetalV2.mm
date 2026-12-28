@@ -532,6 +532,38 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #define NM_V2_HAS_AIR_REFLECTION_TYPES 0
 #endif
 
+// Scoped to one synchronous pipeline build, including builds on the async compiler queue.
+struct NMArchiveScope;
+static thread_local NMArchiveScope *nmArchive = nullptr;
+struct NMArchiveScope {
+    NMArchiveScope *previous;
+    NSDictionary *source;
+    NSMutableDictionary *records;
+    NSString *pipeline;
+    explicit NMArchiveScope(bool capture, NSDictionary *input = nil)
+        : previous(nmArchive), source(input), records(capture ? [NSMutableDictionary new] : nil), pipeline(nil) {
+        nmArchive = (capture || input) ? this : previous;
+    }
+    ~NMArchiveScope() { nmArchive = previous; }
+    bool accepts(NSString *key) {
+        pipeline = key;
+        return !source || source[@"pipelines"][key] != nil;
+    }
+#if NM_V2_HAS_AIR_CACHE
+    void save(const uint8_t *bytes, const NmAirCompiledShader *compiled) {
+        if (!records) return;
+        NmAirCacheKey key{};
+        memcpy(key.bytes, bytes, 32);
+        for (int i=0; i<32; ++i) snprintf(key.hex + i*2, 3, "%02x", bytes[i]);
+        NSString *name = [NSString stringWithUTF8String:key.hex];
+        if (records[name]) return;
+        void *data = nullptr; size_t len = 0;
+        if (nm_air_cache_snapshot(&key, compiled, &data, &len) == NM_AIR_CACHE_STORED)
+            records[name] = [NSData dataWithBytesNoCopy:data length:len freeWhenDone:YES];
+    }
+#endif
+};
+
 static BOOL nm_v2_log_cache_enabled(void) {
     static BOOL sEnabled = NO;
     static dispatch_once_t once;
@@ -22857,6 +22889,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
             !binningPass && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
+#if NM_V2_HAS_AIR_CACHE
+            if (nmArchive && fn->_hasAirCacheKey) nmArchive->save(fn->_airCacheKey, &fn->_airCompiled);
+#endif
             return YES;
         }
 
@@ -22954,12 +22989,23 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         bool haveKey = false;
         bool cacheHit = false;
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+        if (!captureDebug && (nmArchive || cacheDir || sysCacheDir || seedPack || seedDir)) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
         }
-        if (haveKey && cacheDir) {
+        if (nmArchive && nmArchive->source) {
+            NSData *blob = haveKey ? nmArchive->source[@"shaders"][[NSString stringWithUTF8String:cacheKey.hex]] : nil;
+            if (!blob || nm_air_cache_restore((const uint8_t *)blob.bytes, blob.length, cacheChipId,
+                                              &cacheKey, &compiled) != NM_AIR_CACHE_HIT) {
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"NativeMetal archive shader miss");
+                return NO;
+            }
+            cacheHit = true;
+            ast = NM_AIR_OK;
+            if (nm_v2_log_cache_enabled()) fprintf(stderr,"NM archive IR3 hit %.16s\n",cacheKey.hex);
+        }
+        if (!cacheHit && haveKey && cacheDir) {
             if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,
                                      cacheMetalNaming ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
@@ -23179,6 +23225,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
 #if NM_V2_HAS_AIR_CACHE
         if (haveKey) {
             memcpy(fn->_airCacheKey, cacheKey.bytes, 32);
+            if (nmArchive) nmArchive->save(cacheKey.bytes, &compiled);
             fn->_hasAirCacheKey = YES;
         } else {
             memset(fn->_airCacheKey, 0, 32);
@@ -51059,6 +51106,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     NSString *cacheKey = [NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
+    if (nmArchive && !nmArchive->accepts(cacheKey)) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"NativeMetal archive pipeline miss");
+        return nil;
+    }
     NMV2_LOCK(st) {
         id cached = nm_v2_find_pipeline_locked(st, cacheKey);
         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
@@ -51910,6 +51961,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
     }
     NSString *cacheKey = [[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
+    if (nmArchive && !nmArchive->accepts(cacheKey)) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"NativeMetal archive pipeline miss");
+        return nil;
+    }
     NMV2_LOCK(st) {
         id cached = nm_v2_find_pipeline_locked(st, cacheKey);
         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
