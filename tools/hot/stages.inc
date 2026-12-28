@@ -9,8 +9,9 @@ auto makePSO=[&](NSString *file,NSString *name){
  return ps;
 };
 auto gray=makePSO(@"blit.metallib",@"convertToGrayscale");CHECK(gray);
+for(int side: {1,8}) {
 auto makeTexture=[&](id<MTLBuffer> b){
- auto t=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+ auto t=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:side height:side mipmapped:NO];
  t.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
  if(b){t.storageMode=MTLStorageModeShared;return [b newTextureWithDescriptor:t offset:0 bytesPerRow:128];}
  t.storageMode=MTLStorageModePrivate;return [d newTextureWithDescriptor:t];
@@ -32,30 +33,31 @@ if(alignment<=128 || !mac){
  for(int round=0;round<3;round++){
   memset(src.contents,0x5a,4096);
   memset(rhs.contents,0xcd,4096);
-  for(int y=0;y<8;y++)for(int x=0;x<8;x++){
+  for(int y=0;y<side;y++)for(int x=0;x<side;x++){
    auto p=(unsigned char*)src.contents+y*128+x*4;
    memset(p,0,4);p[(x+y+round)%3]=255;p[3]=255;
   }
   [a reset];[cb beginCommandBufferWithAllocator:a];
   auto enc=[cb computeCommandEncoder];CHECK(enc);
   [enc setComputePipelineState:gray];[enc setArgumentTable:textures];
-  for(int y=0;y<8;y+=4)
+  for(int y=0;y<side;y+=4)
    [enc copyFromTexture:linear sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,y,0)
-    sourceSize:MTLSizeMake(8,4,1) toTexture:tmp destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,y,0)];
+    sourceSize:MTLSizeMake(side,side==1?1:4,1) toTexture:tmp destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,y,0)];
   [enc barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
   [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
   [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
   [enc copyFromTexture:outTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-   sourceSize:MTLSizeMake(8,8,1) toBuffer:rhs destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:2048];
+   sourceSize:MTLSizeMake(side,side,1) toBuffer:rhs destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:2048];
   [enc endEncoding];CHECK(finish());
   int mismatch=0; const int expected[]={54,182,18};
-  for(int y=0;y<8;y++)for(int x=0;x<8;x++){
+  for(int y=0;y<side;y++)for(int x=0;x<side;x++){
    auto p=(unsigned char*)rhs.contents+y*256+x*4;
    if(p[0]!=expected[(x+y+round)%3]||p[1]!=p[0]||p[2]!=p[0]||p[3]!=255)mismatch++;
   }
-  printf("Apple mixed round=%d mismatch=%d/64 first=%d\n",round,mismatch,*(unsigned char*)rhs.contents);
+  printf("Apple mixed side=%d round=%d mismatch=%d/%d first=%d\n",side,round,mismatch,side*side,*(unsigned char*)rhs.contents);
   faults+=mismatch;
  }
+}
 }
 auto light=makePSO(@"sun.metallib",@"checkSun");CHECK(light);
 AAPLFrameData frame={};
