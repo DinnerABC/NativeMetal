@@ -8890,6 +8890,85 @@ static void test_metal4_compute_and_counter_fences(id<MTLDevice> dev) {
 
     printf("PASS: Metal 4 compute encoder and counter-heap fence synchronization\n");
 }
+
+static void test_metal4_compiler_tasks_and_counter_entry_size(id<MTLDevice> dev) {
+    // 1. Device counter heap entry size query.
+    assert([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == sizeof(MTL4TimestampHeapEntry));
+    assert([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeInvalid] == 0u);
+
+    // 2. Command buffer must reject encoder creation after endCommandBuffer.
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    [cb4 endCommandBuffer];
+    assert([cb4 computeCommandEncoder] == nil);
+    assert([cb4 renderCommandEncoderWithDescriptor:[[MTL4RenderPassDescriptor alloc] init]] == nil);
+
+    // 3. Compiler async tasks + dynamicLinkingDescriptor overloads + error handling.
+    NSError *err = nil;
+    MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
+    cd.label = @"test-mtl4-async-compiler";
+    id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:cd error:&err];
+    assert(comp != nil && err == nil);
+
+    // Sync dynamic-linking overloads must be implemented and return cleanly (nil/error on empty desc).
+    MTL4ComputePipelineDescriptor *cpd = [[MTL4ComputePipelineDescriptor alloc] init];
+    assert([comp newComputePipelineStateWithDescriptor:cpd
+                              dynamicLinkingDescriptor:nil
+                                   compilerTaskOptions:nil
+                                                 error:&err] == nil);
+    MTL4RenderPipelineDescriptor *rpd = [[MTL4RenderPipelineDescriptor alloc] init];
+    assert([comp newRenderPipelineStateWithDescriptor:rpd
+                             dynamicLinkingDescriptor:nil
+                                  compilerTaskOptions:nil
+                                                error:&err] == nil);
+
+    // Async library compilation with missing source should complete with error and Finished status.
+    __block BOOL libDone = NO;
+    __block NSError *libErr = nil;
+    MTL4LibraryDescriptor *ld = [[MTL4LibraryDescriptor alloc] init];
+    id<MTL4CompilerTask> libTask = [comp newLibraryWithDescriptor:ld
+                                                completionHandler:^(id<MTLLibrary> lib, NSError *e) {
+        assert(lib == nil);
+        libErr = e;
+        libDone = YES;
+    }];
+    assert(libTask != nil && libTask.compiler == comp);
+    [libTask waitUntilCompleted];
+    assert(libTask.status == MTL4CompilerTaskStatusFinished && libDone && libErr != nil);
+
+    // Async compute + render + binary-function tasks must complete cleanly without unrecognized selector.
+    __block BOOL csDone = NO, rsDone = NO, bfDone = NO;
+    id<MTL4CompilerTask> csTask = [comp newComputePipelineStateWithDescriptor:cpd
+                                                     dynamicLinkingDescriptor:nil
+                                                          compilerTaskOptions:nil
+                                                            completionHandler:^(id<MTLComputePipelineState> pso, NSError *e) {
+        (void)pso; (void)e;
+        csDone = YES;
+    }];
+    id<MTL4CompilerTask> rsTask = [comp newRenderPipelineStateWithDescriptor:rpd
+                                                    dynamicLinkingDescriptor:nil
+                                                         compilerTaskOptions:nil
+                                                           completionHandler:^(id<MTLRenderPipelineState> pso, NSError *e) {
+        (void)pso; (void)e;
+        rsDone = YES;
+    }];
+    MTL4BinaryFunctionDescriptor *bfd = [[MTL4BinaryFunctionDescriptor alloc] init];
+    id<MTL4CompilerTask> bfTask = [comp newBinaryFunctionWithDescriptor:bfd
+                                                    compilerTaskOptions:nil
+                                                      completionHandler:^(id<MTL4BinaryFunction> fn, NSError *e) {
+        assert(fn == nil && e != nil);
+        bfDone = YES;
+    }];
+    [csTask waitUntilCompleted];
+    [rsTask waitUntilCompleted];
+    [bfTask waitUntilCompleted];
+    assert(csDone && csTask.status == MTL4CompilerTaskStatusFinished);
+    assert(rsDone && rsTask.status == MTL4CompilerTaskStatusFinished);
+    assert(bfDone && bfTask.status == MTL4CompilerTaskStatusFinished);
+
+    printf("PASS: Metal 4 compiler tasks, dynamic-linking overloads, and counter entry size\n");
+}
 #endif
 
 
@@ -8906,6 +8985,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
+        NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);

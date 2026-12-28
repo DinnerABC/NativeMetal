@@ -1939,7 +1939,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor
                                                                     options:(MTL4RenderEncoderOptions)options {
     (void)options;
-    if (!_underlyingCB) return nil;
+    if (!_underlyingCB || _ended) return nil;
     nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil);
     id<MTLRenderCommandEncoder> enc = [_underlyingCB renderCommandEncoderWithDescriptor:_reusedRpd];
     if (!enc) return nil;
@@ -1947,7 +1947,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 }
 
 - (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
-    if (!_underlyingCB) return nil;
+    if (!_underlyingCB || _ended) return nil;
     return [[NMV2MTL4ComputeCommandEncoder alloc] initWithDevice:_device
                                                    commandBuffer:self
                                                     underlyingCB:_underlyingCB];
@@ -2351,11 +2351,48 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     return nil;
 }
 
+@interface NMV2MTL4CompilerTask : NMV2Object <MTL4CompilerTask> {
+@public
+    __strong id<MTL4Compiler> _compiler;
+    std::atomic<MTL4CompilerTaskStatus> _status;
+    dispatch_group_t _group;
+}
+- (instancetype)initWithCompiler:(id<MTL4Compiler>)compiler
+                           queue:(dispatch_queue_t)queue
+                            work:(void (^)(void))work;
+@end
+
+@implementation NMV2MTL4CompilerTask
+- (instancetype)initWithCompiler:(id<MTL4Compiler>)compiler
+                           queue:(dispatch_queue_t)queue
+                            work:(void (^)(void))work {
+    self = [super init];
+    if (!self) return nil;
+    _compiler = compiler;
+    _status.store(MTL4CompilerTaskStatusScheduled, std::memory_order_release);
+    _group = dispatch_group_create();
+    dispatch_group_enter(_group);
+    dispatch_async(queue, ^{
+        self->_status.store(MTL4CompilerTaskStatusCompiling, std::memory_order_release);
+        if (work) work();
+        self->_status.store(MTL4CompilerTaskStatusFinished, std::memory_order_release);
+        dispatch_group_leave(self->_group);
+    });
+    return self;
+}
+- (id<MTL4Compiler>)compiler { return _compiler; }
+- (MTL4CompilerTaskStatus)status { return _status.load(std::memory_order_acquire); }
+- (void)waitUntilCompleted {
+    dispatch_group_wait(_group, DISPATCH_TIME_FOREVER);
+}
+@end
+
 @interface NMV2MTL4Compiler : NMV2Object <MTL4Compiler> {
 @public
     __strong id<MTLDevice> _device;
     NSString *_label;
     __strong id<MTL4PipelineDataSetSerializer> _serializer;
+    dispatch_queue_t _compileQueue;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(nullable MTL4CompilerDescriptor *)descriptor;
 @end
@@ -2367,6 +2404,7 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     _device = device;
     _label = [descriptor.label copy];
     _serializer = descriptor.pipelineDataSetSerializer;
+    _compileQueue = dispatch_queue_create("org.unixnu.nativemetal.mtl4.compiler", DISPATCH_QUEUE_CONCURRENT);
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
@@ -2379,7 +2417,9 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:nil];
         return nil;
     }
-    return [_device newLibraryWithSource:descriptor.source options:descriptor.options error:error];
+    id<MTLLibrary> lib = [_device newLibraryWithSource:descriptor.source options:descriptor.options error:error];
+    if (lib && descriptor.name) lib.label = descriptor.name;
+    return lib;
 }
 
 - (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
@@ -2406,6 +2446,16 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     }
     cpd.supportIndirectCommandBuffers = (descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
     return [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
+}
+
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                        error:(NSError **)error {
+    (void)dynamicLinkingDescriptor;
+    return [self newComputePipelineStateWithDescriptor:descriptor
+                                   compilerTaskOptions:compilerTaskOptions
+                                                 error:error];
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
@@ -2457,6 +2507,16 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     return [_device newRenderPipelineStateWithDescriptor:rpd error:error];
 }
 
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                   dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                                        compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                      error:(NSError **)error {
+    (void)dynamicLinkingDescriptor;
+    return [self newRenderPipelineStateWithDescriptor:descriptor
+                                  compilerTaskOptions:compilerTaskOptions
+                                                error:error];
+}
+
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
                                                                                    pipeline:(id<MTLRenderPipelineState>)pipeline
                                                                                       error:(NSError **)error {
@@ -2470,6 +2530,142 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     (void)descriptor; (void)compilerTaskOptions;
     if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
     return nil;
+}
+
+- (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+                                                                                         error:(NSError **)error {
+    (void)descriptor;
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+    return nil;
+}
+
+- (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor
+                               completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    MTL4LibraryDescriptor *descCopy = [descriptor copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLLibrary> lib = [self newLibraryWithDescriptor:descCopy error:&err];
+        if (completionHandler) completionHandler(lib, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newDynamicLibrary:(id<MTLLibrary>)library
+                        completionHandler:(MTLNewDynamicLibraryCompletionHandler)completionHandler {
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLDynamicLibrary> dlib = [self newDynamicLibrary:library error:&err];
+        if (completionHandler) completionHandler(dlib, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newDynamicLibraryWithURL:(NSURL *)url
+                               completionHandler:(MTLNewDynamicLibraryCompletionHandler)completionHandler {
+    NSURL *urlCopy = [url copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLDynamicLibrary> dlib = [self newDynamicLibraryWithURL:urlCopy error:&err];
+        if (completionHandler) completionHandler(dlib, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                            completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    MTL4ComputePipelineDescriptor *descCopy = [descriptor copy];
+    MTL4CompilerTaskOptions *optsCopy = [compilerTaskOptions copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy
+                                                                  compilerTaskOptions:optsCopy
+                                                                                error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                            completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    MTL4ComputePipelineDescriptor *descCopy = [descriptor copy];
+    MTL4PipelineStageDynamicLinkingDescriptor *linkCopy = [dynamicLinkingDescriptor copy];
+    MTL4CompilerTaskOptions *optsCopy = [compilerTaskOptions copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy
+                                                             dynamicLinkingDescriptor:linkCopy
+                                                                  compilerTaskOptions:optsCopy
+                                                                                error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    MTL4PipelineDescriptor *descCopy = [descriptor copy];
+    MTL4CompilerTaskOptions *optsCopy = [compilerTaskOptions copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy
+                                                                compilerTaskOptions:optsCopy
+                                                                              error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                    dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    MTL4PipelineDescriptor *descCopy = [descriptor copy];
+    MTL4RenderPipelineDynamicLinkingDescriptor *linkCopy = [dynamicLinkingDescriptor copy];
+    MTL4CompilerTaskOptions *optsCopy = [compilerTaskOptions copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy
+                                                           dynamicLinkingDescriptor:linkCopy
+                                                                compilerTaskOptions:optsCopy
+                                                                              error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                                    pipeline:(id<MTLRenderPipelineState>)pipeline
+                                                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    MTL4PipelineDescriptor *descCopy = [descriptor copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateBySpecializationWithDescriptor:descCopy
+                                                                                           pipeline:pipeline
+                                                                                              error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
+                                    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                      completionHandler:(MTL4NewBinaryFunctionCompletionHandler)completionHandler {
+    MTL4BinaryFunctionDescriptor *descCopy = [descriptor copy];
+    MTL4CompilerTaskOptions *optsCopy = [compilerTaskOptions copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTL4BinaryFunction> fn = [self newBinaryFunctionWithDescriptor:descCopy
+                                                      compilerTaskOptions:optsCopy
+                                                                    error:&err];
+        if (completionHandler) completionHandler(fn, err);
+    }];
+}
+
+- (id<MTL4CompilerTask>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+                                                    completionHandler:(MTL4NewMachineLearningPipelineStateCompletionHandler)completionHandler {
+    MTL4MachineLearningPipelineDescriptor *descCopy = [descriptor copy];
+    return [[NMV2MTL4CompilerTask alloc] initWithCompiler:self queue:_compileQueue work:^{
+        NSError *err = nil;
+        id<MTL4MachineLearningPipelineState> pso = [self newMachineLearningPipelineStateWithDescriptor:descCopy
+                                                                                                 error:&err];
+        if (completionHandler) completionHandler(pso, err);
+    }];
 }
 @end
 
@@ -2562,6 +2758,13 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         return nil;
     }
     return [[NMV2MTL4CounterHeap alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+}
+
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type {
+    if (type == MTL4CounterHeapTypeTimestamp) {
+        return sizeof(MTL4TimestampHeapEntry);
+    }
+    return 0u;
 }
 
 - (nullable id<MTL4Archive>)newArchiveWithURL:(NSURL *)url error:(NSError **)error {
