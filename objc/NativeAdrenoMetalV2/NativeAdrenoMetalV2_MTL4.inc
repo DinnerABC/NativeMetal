@@ -1126,7 +1126,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
     const BOOL crossDomain = ((afterQueueStages & (MTLStageDispatch | MTLStageBlit)) != 0) ||
                              (afterQueueStages == 0);
-    if (visibilityOptions == 0 && !crossDomain) return;
+    // None still orders execution. Use the conservative A740 barrier until
+    // a narrower execution-only path is proven for this pair of stages.
+    (void)visibilityOptions;
     const MTLBarrierScope scope = (crossDomain || (afterQueueStages & MTLStageFragment) != 0)
         ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
         : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
@@ -1143,7 +1145,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (!_drewSinceBarrier) return;
     const BOOL crossDomain = ((beforeQueueStages & (MTLStageDispatch | MTLStageBlit)) != 0) ||
                              (beforeQueueStages == 0);
-    if (visibilityOptions == 0 && !crossDomain) return;
+    // None still orders execution. Use the conservative A740 barrier until
+    // a narrower execution-only path is proven for this pair of stages.
+    (void)visibilityOptions;
     const MTLBarrierScope scope = (crossDomain || (afterStages & MTLStageFragment) != 0)
         ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
         : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
@@ -1157,7 +1161,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
               beforeEncoderStages:(MTLStages)beforeEncoderStages
                 visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
     static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
-    if (visibilityOptions == 0 || !_drewSinceBarrier) return;
+    (void)visibilityOptions;
+    if (!_drewSinceBarrier) return;
     const MTLBarrierScope scope = ((afterEncoderStages & MTLStageFragment) != 0)
         ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
         : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
@@ -1896,19 +1901,26 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
     const uint32_t stageMask = nm_v2_mtl4_to_nm_stage_mask(stages, defaultMask);
     nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
     [cb->_retainedObjects addObject:fence];
+    int32_t rc;
     if (isUpdate) {
-        f->_lastSignalStages.store(stageMask, std::memory_order_release);
         const BOOL pureCompute = (stageMask == NM_V2_STAGE_COMPUTE);
         const uint32_t hints = pureCompute ? (1u | 2u | 128u) : 0u;
-        nm_v2_batch_fence_sync_scoped(cb->_batch, 1u, stageMask,
+        rc = nm_v2_batch_fence_sync_scoped(cb->_batch, 1u, stageMask,
                                       pureCompute ? NM_V2_STAGE_COMPUTE : 0u, hints);
     } else {
         const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
         const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
         const uint32_t hints = (stageMask == NM_V2_STAGE_COMPUTE && src != 0u &&
                                 (src & ~spStages) == 0u) ? (1u | 2u | 128u) : 0u;
-        nm_v2_batch_fence_sync_scoped(cb->_batch, 0u, src, stageMask, hints);
+        rc = nm_v2_batch_fence_sync_scoped(cb->_batch, 0u, src, stageMask, hints);
     }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(rc, @"Metal 4 fence encoding failed");
+        }
+        return YES; // handled here, don't append a second fence via fallback
+    }
+    if (isUpdate) f->_lastSignalStages.store(stageMask, std::memory_order_release);
     cb->_hasGpuCommands = YES;
     return YES;
 }
@@ -3151,6 +3163,11 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj) {
     if (![fenceObj isKindOfClass:[NMV2Fence class]]) return 0u;
     return ((NMV2Fence *)fenceObj)->_lastSignalStages.load(std::memory_order_acquire);
+}
+
+extern "C" uint32_t nm_v2_test_mtl4_op_count(id cb4) {
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
+    return nm_v2_batch_op_count(cb->_batch);
 }
 
 extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj) {

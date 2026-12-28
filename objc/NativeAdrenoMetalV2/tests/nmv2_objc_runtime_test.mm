@@ -87,6 +87,7 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
                                                    uint64_t *outTexMaskLo,
                                                    uint32_t *outSmpMask);
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj);
+extern "C" uint32_t nm_v2_test_mtl4_op_count(id);
 extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj);
 extern "C" NSUInteger nm_v2_test_mtl4_cb_reused_rpd_sample_positions(id cb4Obj,
                                                                      MTLSamplePosition *outPos,
@@ -9000,6 +9001,10 @@ static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
     assert(nm_v2_test_mtl4_cb_reused_rpd_sample_positions(cb4, got, 2) == 2u);
     assert(got[0].x == 0.25f && got[1].y == 0.75f);
 
+    const uint32_t before = nm_v2_test_mtl4_op_count(cb4);
+    [re1 barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageFragment
+              visibilityOptions:MTL4VisibilityOptionNone];
+    assert(nm_v2_test_mtl4_op_count(cb4) > before);
     // Zero-count draws must safely no-op without asserting or crashing.
     [re1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:0];
     [re1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:0];
