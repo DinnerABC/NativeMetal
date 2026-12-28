@@ -948,13 +948,14 @@ static void test_unified_log_errors_and_unsupported_notes_once(id<MTLDevice> dev
         id rs = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, rsSel, nil, &err);
         assert(rs == nil && err != nil);
     }
-    // An entry point the driver does not implement (MTL4 command queues) is noted once.
-    SEL mtl4QueueSel = sel_registerName("newMTL4CommandQueue");
-    for (int i = 0; i < 3; ++i) assert(((id (*)(id, SEL))objc_msgSend)(dev, mtl4QueueSel) == nil);
+    // Metal 4 queues are implemented. Exercise the still-unsupported resource-state encoder.
+    id<MTLCommandBuffer> probe = [[dev newCommandQueue] commandBuffer];
+    assert(probe != nil);
+    for (int i = 0; i < 3; ++i) assert([probe resourceStateCommandEncoder] == nil);
 
     NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
     const NSUInteger errLines = nmv2_count_containing(msgs, @"MTLResidencySetDescriptor is nil");
-    const NSUInteger noteLines = nmv2_count_containing(msgs, @"newMTL4CommandQueue");
+    const NSUInteger noteLines = nmv2_count_containing(msgs, @"resourceStateCommandEncoder");
     if (errLines != 1 || noteLines != 1) {
         fprintf(stderr, "FAIL: org.unixnu.nativemetal: %lu error lines, %lu unsupported notes (want 1 and 1) of %lu\n",
                 (unsigned long)errLines, (unsigned long)noteLines, (unsigned long)msgs.count);
@@ -8381,10 +8382,10 @@ static void test_ubwc_concurrency_and_backing_invariants(id<MTLDevice> dev) {
     printf("PASS: UBWC concurrency, constructor guards, volatile mip VA rebase, and compute split invariants\n");
 }
 
+
 extern "C" void nm_v2_test_age_idle_iosurface_roots_ns(id devObj, uint64_t deltaNs);
 extern "C" void nm_v2_test_sweep_expired_iosurface_roots(id devObj);
 extern "C" BOOL nm_v2_test_purge_idle_iosurface_roots_mempressure(id devObj);
-extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj);
 extern "C" BOOL nm_v2_test_tex_has_iosurface_backing(id texObj);
 
 static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastpath(id<MTLDevice> dev) {
@@ -8553,6 +8554,172 @@ static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastp
     printf("PASS: live UBWC4 publisher survives 60s idle TTL + mempressure + reclaims on anchor release; _hasIosurfaceBacking fastpath verified\n");
 }
 
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
+    assert([dev supportsFamily:MTLGPUFamilyMetal4]);
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandQueue)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandAllocator)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4Compiler)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4ComputeCommandEncoder)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4RenderCommandEncoder)));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4Counters)));
+
+    // 1. Queue + feedback queue + residency set
+    __attribute__((objc_precise_lifetime)) dispatch_queue_t fbq = dispatch_queue_create("test.mtl4.feedback", DISPATCH_QUEUE_SERIAL);
+    MTL4CommandQueueDescriptor *qd = [[MTL4CommandQueueDescriptor alloc] init];
+    qd.label = @"test-mtl4-q";
+    qd.feedbackQueue = fbq;
+    NSError *err = nil;
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueueWithDescriptor:qd error:&err];
+    // The SDK declares this property assign. Detach it before descriptor teardown;
+    // the created queue must independently keep the feedback target alive.
+    qd.feedbackQueue = nil;
+    assert(q4 != nil && err == nil);
+    assert(q4.device == dev);
+    assert([q4.label isEqualToString:@"test-mtl4-q"]);
+
+    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.initialCapacity = 8;
+    id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&err];
+    assert(rset != nil && err == nil);
+    [q4 addResidencySet:rset];
+
+    // 2. Allocator + reset
+    MTL4CommandAllocatorDescriptor *ad = [[MTL4CommandAllocatorDescriptor alloc] init];
+    ad.label = @"test-mtl4-alloc";
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocatorWithDescriptor:ad error:&err];
+    assert(alloc != nil && err == nil);
+    assert(alloc.device == dev);
+    assert([alloc allocatedSize] > 0);
+    [alloc reset];
+    assert([alloc allocatedSize] == 0);
+
+    // 3. Buffers, Texture, Sampler, ArgumentTable
+    id<MTLBuffer> bufA = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bufB = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(bufA != nil && bufB != nil && bufA.gpuAddress != 0 && bufB.gpuAddress != 0);
+    memset([bufA contents], 0x5A, 256);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex != nil && tex.gpuResourceID._impl != 0);
+
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+    assert(smp != nil && smp.gpuResourceID._impl != 0);
+
+    if (nmv2_bench_enabled()) {
+        const auto t = tex.gpuResourceID._impl;
+        const auto a = smp.gpuResourceID._impl;
+        const double ns = nmv2_bench_median_ns_per_iter(100000, 9, [&]() {
+            assert(tex.gpuResourceID._impl == t && smp.gpuResourceID._impl == a);
+        });
+        printf("BENCH: Metal4 repeated texture+sampler resource ID pair %.2f ns\n", ns);
+    }
+
+    [rset addAllocation:bufA];
+    [rset addAllocation:bufB];
+    [rset addAllocation:tex];
+    [rset commit];
+
+    MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+    atd.maxBufferBindCount = 8;
+    atd.maxTextureBindCount = 8;
+    atd.maxSamplerStateBindCount = 4;
+    atd.supportAttributeStrides = YES;
+    id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+    assert(at != nil && err == nil);
+    [at setAddress:bufA.gpuAddress atIndex:0];
+    [at setAddress:(bufB.gpuAddress + 64) attributeStride:16 atIndex:1];
+    [at setTexture:tex.gpuResourceID atIndex:0];
+    [at setSamplerState:smp.gpuResourceID atIndex:0];
+
+    // 4. CounterHeap (timestamps)
+    MTL4CounterHeapDescriptor *chd = [[MTL4CounterHeapDescriptor alloc] init];
+    chd.type = MTL4CounterHeapTypeTimestamp;
+    chd.count = 8;
+    id<MTL4CounterHeap> ch = [dev newCounterHeapWithDescriptor:chd error:&err];
+    assert(ch != nil && err == nil);
+    assert(ch.count == 8 && ch.type == MTL4CounterHeapTypeTimestamp);
+
+    // 5. CommandBuffer + RenderEncoder + unified Compute/Blit Encoder + CounterHeap resolve
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    assert(cb4 != nil && cb4.device == dev);
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    [cb4 useResidencySet:rset];
+    [cb4 writeTimestampIntoHeap:ch atIndex:0];
+
+    MTL4RenderPassDescriptor *rp4 = [[MTL4RenderPassDescriptor alloc] init];
+    rp4.colorAttachments[0].texture = tex;
+    rp4.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp4.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp4];
+    assert(re != nil);
+    [re setArgumentTable:at atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    [re setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}];
+    [re setScissorRect:(MTLScissorRect){0, 0, 64, 64}];
+    [re barrierAfterStages:MTLStageVertex beforeQueueStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [re writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:ch atIndex:1];
+    [re endEncoding];
+
+    id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+    assert(ce != nil);
+    [ce setArgumentTable:at];
+    [ce fillBuffer:bufB range:NSMakeRange(0, 128) value:0x33];
+    [ce copyFromBuffer:bufA sourceOffset:0 toBuffer:bufB destinationOffset:128 size:128];
+    [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ch atIndex:2];
+    [ce endEncoding];
+
+    MTL4BufferRange tsOutRange = { bufB.gpuAddress + 512, 3 * sizeof(MTL4TimestampHeapEntry) };
+    [cb4 resolveCounterHeap:ch withRange:NSMakeRange(0, 3) intoBuffer:tsOutRange waitFence:nil updateFence:nil];
+    [cb4 endCommandBuffer];
+
+    NSData *tsData = [ch resolveCounterRange:NSMakeRange(0, 3)];
+    assert(tsData != nil && tsData.length == 3 * sizeof(MTL4TimestampHeapEntry));
+    const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)tsData.bytes;
+    assert(entries[0].timestamp > 0 && entries[1].timestamp >= entries[0].timestamp && entries[2].timestamp >= entries[1].timestamp);
+    const MTL4TimestampHeapEntry *bufEntries = (const MTL4TimestampHeapEntry *)((const uint8_t *)[bufB contents] + 512);
+    assert(bufEntries[0].timestamp == entries[0].timestamp && bufEntries[2].timestamp == entries[2].timestamp);
+
+    // 6. Commit + SharedEvent wait/signal + CommitFeedback verification
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    assert(ev != nil);
+    ev.signaledValue = 1;
+    [q4 waitForEvent:ev value:1];
+    dispatch_semaphore_t fbSem = dispatch_semaphore_create(0);
+    __block BOOL fbFired = NO;
+    __block CFTimeInterval fbEnd = 0.0;
+    MTL4CommitOptions *copts = [[MTL4CommitOptions alloc] init];
+    [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        fbFired = (fb != nil && fb.error == nil);
+        fbEnd = fb.GPUEndTime;
+        dispatch_semaphore_signal(fbSem);
+    }];
+    const id<MTL4CommandBuffer> cbs[1] = { cb4 };
+    [q4 commit:cbs count:1 options:copts];
+    [q4 signalEvent:ev value:2];
+    assert(dispatch_semaphore_wait(fbSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+    assert(fbFired && fbEnd > 0.0);
+
+    // 7. Compiler + Archive + Serializer
+    MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
+    cd.label = @"test-mtl4-compiler";
+    id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:cd error:&err];
+    assert(comp != nil && err == nil && comp.device == dev);
+    id<MTL4PipelineDataSetSerializer> ser = [dev newPipelineDataSetSerializerWithDescriptor:[[MTL4PipelineDataSetSerializerDescriptor alloc] init]];
+    assert(ser != nil);
+
+    [q4 removeResidencySet:rset];
+    printf("PASS: Metal 4 minimal frontend (queue/allocator/argtable/render/compute+blit/counterheap/compiler)\n");
+}
+#endif
+
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -8562,6 +8729,9 @@ int main() {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+        NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
+#endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
