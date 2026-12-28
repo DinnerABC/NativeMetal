@@ -2332,7 +2332,24 @@ struct NMV2MTL4PendingWait {
     }
     os_unfair_lock_unlock(&_lock);
     for (const auto &w : waits) {
-        if (w.event) [cb encodeWaitForEvent:w.event value:w.value];
+        if (!w.event) continue;
+        // encodeWaitForEvent appends to the recorded stream. Queue waits
+        // belong to the pre-submit dependency list, before even segment 0.
+        NMV2CommandBuffer *target = (NMV2CommandBuffer *)cb;
+        if (![target isKindOfClass:[NMV2CommandBuffer class]] ||
+            ![w.event isKindOfClass:[NMV2Event class]]) {
+            [cb encodeWaitForEvent:w.event value:w.value];
+            continue;
+        }
+        NMV2PendingEventOp *op = [NMV2PendingEventOp new];
+        op->_event = (NMV2Event *)w.event;
+        op->_value = w.value;
+        NMV2_LOCK(target) {
+            if (!target->_pendingEventWaits) target->_pendingEventWaits = [NSMutableArray new];
+            [target->_pendingEventWaits addObject:op];
+            [target->_retainedObjects addObject:w.event];
+            target->_hasEventWaits = YES;
+        }
     }
 }
 
@@ -2357,6 +2374,11 @@ struct NMV2MTL4PendingWait {
         if (![cb4 isKindOfClass:[NMV2MTL4CommandBuffer class]]) continue;
         NMV2MTL4CommandBuffer *ncb = (NMV2MTL4CommandBuffer *)cb4;
         if (!ncb->_underlyingCB || ncb->_committed) continue;
+        if (!ncb->_ended || ncb->_device != _device) continue;
+        NMV2CommandBuffer *recorded = (NMV2CommandBuffer *)ncb->_underlyingCB;
+        // No queue has enqueued this recording yet. Transfer it before
+        // attaching waits, taking the residency snapshot or committing.
+        recorded->_queue = (NMV2CommandQueue *)_underlyingQueue;
         ncb->_committed = YES;
         if (count == 1) single = ncb->_underlyingCB;
         else ucbs.push_back(ncb->_underlyingCB);
@@ -2369,10 +2391,10 @@ struct NMV2MTL4PendingWait {
         if (__builtin_expect(_hasPendingWaits.load(std::memory_order_acquire), 0)) {
             [self _drainPendingWaitsIntoCB:first];
         }
-    } else if (_hasPendingWaits.load(std::memory_order_acquire)) {
-        id<MTLCommandBuffer> wcb = [_underlyingQueue commandBuffer];
-        [self _drainPendingWaitsIntoCB:wcb];
-        [wcb commit];
+    } else if (_hasPendingWaits.load(std::memory_order_acquire) || fbDispatch) {
+        // Empty commits with feedback must retire in queue order too.
+        first = single = [_underlyingQueue commandBuffer];
+        [self _drainPendingWaitsIntoCB:first];
     }
 
     if (fbDispatch && [fbDispatch respondsToSelector:sExecSel]) {
@@ -2985,7 +3007,9 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
         return nil;
     }
-    id<MTLCommandQueue> uq = [self _nmv2SharedMtl4BackingQueue];
+    // Recording is device-scoped. Submission must be queue-scoped: a blocked
+    // consumer must not prevent another queue from signaling its dependency.
+    id<MTLCommandQueue> uq = [(id<MTLDevice>)self newCommandQueue];
     if (!uq) {
         if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
         return nil;

@@ -9030,6 +9030,43 @@ static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
     printf("PASS: Metal 4 render pass samplePositions reuse reset and zero-count draw guards\n");
 }
 
+static void test_metal4_queue_prefix_wait(id<MTLDevice> dev) {
+    auto consumer = [dev newMTL4CommandQueue];
+    auto producer = [dev newMTL4CommandQueue];
+    auto gate = [dev newSharedEvent];
+    auto done = [dev newSharedEvent];
+    auto alloc = [dev newCommandAllocator];
+    auto buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:alloc];
+    auto enc = [cb computeCommandEncoder];
+    [enc fillBuffer:buf range:NSMakeRange(0, 64) value:7];
+    [enc endEncoding];
+    [cb endCommandBuffer];
+    const id<MTL4CommandBuffer> batch[] = {cb};
+    [consumer waitForEvent:gate value:1];
+    [consumer waitForEvent:gate value:2];
+    [consumer commit:batch count:1];
+    [consumer signalEvent:done value:1];
+    [producer signalEvent:gate value:1];
+    assert([gate waitUntilSignaledValue:1 timeoutMS:2000]);
+    assert(![done waitUntilSignaledValue:1 timeoutMS:20]);
+    [producer signalEvent:gate value:2];
+    assert([done waitUntilSignaledValue:1 timeoutMS:2000]);
+    auto opt = [MTL4CommitOptions new];
+    auto sem = dispatch_semaphore_create(0);
+    [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        assert(fb && !fb.error && gate.signaledValue >= 3);
+        dispatch_semaphore_signal(sem);
+    }];
+    [consumer waitForEvent:gate value:3];
+    [consumer commit:batch count:0 options:opt];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_MSEC)) != 0);
+    [producer signalEvent:gate value:3];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)) == 0);
+    printf("PASS: Metal 4 independent producer, multiple waits and ordered empty feedback\n");
+}
+
 static void test_metal4_multiframe_reuse_and_queue_ordering(id<MTLDevice> dev) {
     NSError *err = nil;
     id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
@@ -9261,6 +9298,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
         NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
+        NMV2_RUN_TEST(test_metal4_queue_prefix_wait, dev);
         NMV2_RUN_TEST(test_metal4_multiframe_reuse_and_queue_ordering, dev);
         NMV2_RUN_TEST(test_metal4_reference_workflows_e2e, dev);
 #endif
