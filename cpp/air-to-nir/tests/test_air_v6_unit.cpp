@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Targeted Pass B1 + B2 (v6) unit regression suite directly exercising AirModule -> NIR -> A740 IR3.
+#include <sstream>
+#include <tuple>
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
@@ -1402,58 +1404,32 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
                out_res.disasm_text.find("stib.b.typed.1d") == std::string::npos;
     };
 
-    // 13a. Scalar uchar (i8, align=1) load + store -> ldib.b.untyped.1d.u16 + atomic.b.and/or
-    {
+    // Check the native byte path, including each component of unaligned copies.
+    bool ok = true;
+    for (auto c : {std::tuple{"v9_u8_scalar_cs",8,1,1,false},
+                   std::tuple{"v9_u8x4_align4_cs",8,4,4,false},
+                   std::tuple{"v9_u32_align1_cs",32,1,1,true},
+                   std::tuple{"v9_u16_align1_cs",16,1,1,true}}) {
+        auto [name,bits,lanes,align,cast] = c;
         LoweringResult r;
-        if (!compile_ssbo_cs("v9_u8_scalar_cs", 8, 1, 1, 1, false, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
-            r.disasm_text.find("atomic.b.and") == std::string::npos ||
-            r.disasm_text.find("atomic.b.or") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v9_u8_scalar_cs bad IR3 (st=%d err=%s)\n%s\n",
-                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
-            return false;
+        const bool compiled = compile_ssbo_cs(name,bits,lanes,align,align,cast,r);
+        unsigned load = 0, store = 0;
+        std::istringstream dis(r.disasm_text);
+        for (std::string line; std::getline(dis,line);) {
+            const size_t pos = line.rfind(", ");
+            if (pos == std::string::npos) continue;
+            unsigned n = std::strtoul(line.c_str()+pos+2,nullptr,10);
+            if (line.find("ldg.u8 ") != std::string::npos) load += n;
+            if (line.find("stg.u8 ") != std::string::npos) store += n;
+        }
+        if (!compiled || load != unsigned(bits*lanes/8) || store != load) {
+            std::fprintf(stderr, "[FAIL] %s bad IR3 (st=%d err=%s)\n%s\n",
+                         name,r.status,r.error_detail.c_str(),r.disasm_text.c_str());
+            ok = false;
         }
     }
-
-    // 13b. Aligned uchar4 (<4 x i8>, align=4) load + store -> ldib/stib.b.untyped.1d.u32
-    {
-        LoweringResult r;
-        if (!compile_ssbo_cs("v9_u8x4_align4_cs", 8, 4, 4, 4, false, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u32") == std::string::npos ||
-            r.disasm_text.find("stib.b.untyped.1d.u32") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v9_u8x4_align4_cs bad IR3 (st=%d err=%s)\n%s\n",
-                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
-            return false;
-        }
-    }
-
-    // 13c. Unaligned i32 (align=1) load + store -> ldib.b.untyped.1d.u16 + atomic.b.and/or
-    {
-        LoweringResult r;
-        if (!compile_ssbo_cs("v9_u32_align1_cs", 32, 1, 1, 1, true, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
-            r.disasm_text.find("atomic.b.and") == std::string::npos ||
-            r.disasm_text.find("atomic.b.or") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v9_u32_align1_cs bad IR3 (st=%d err=%s)\n%s\n",
-                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
-            return false;
-        }
-    }
-
-    // 13d. Unaligned i16 (align=1) load + store -> ldib.b.untyped.1d.u16 + atomic.b.and/or
-    {
-        LoweringResult r;
-        if (!compile_ssbo_cs("v9_u16_align1_cs", 16, 1, 1, 1, true, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
-            r.disasm_text.find("atomic.b.and") == std::string::npos ||
-            r.disasm_text.find("atomic.b.or") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v9_u16_align1_cs bad IR3 (st=%d err=%s)\n%s\n",
-                         r.status, r.error_detail.c_str(), r.disasm_text.c_str());
-            return false;
-        }
-    }
-
-    std::printf("[PASS] v9 (#555) 8-bit & align-1 SSBO lowering: u8 scalar/vec4 + align-1 u16/u32 emit untyped u16/u32 + atomic RMW (0 typed.1d)\n");
+    if (!ok) return false;
+    std::printf("[PASS] v9 exact byte counts for scalar, vector and unaligned SSBO copies\n");
     return true;
 }
 
@@ -3422,7 +3398,18 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
-        if (res.status != NM_AIR_OK || ldib_n < 2u || res.disasm_text.find("sam") == std::string::npos) {
+        auto slot_read = [&](const char *slot) {
+            size_t start = 0;
+            while ((start = res.disasm_text.find("isam.v.base0 (u32)", start)) != std::string::npos) {
+                size_t end = res.disasm_text.find('\n', start);
+                if (end != std::string::npos && res.disasm_text.substr(start, end-start).ends_with(slot)) return true;
+                ++start;
+            }
+            return false;
+        };
+        if (res.status != NM_AIR_OK || !slot_read("t#0") || !slot_read("t#1") ||
+            res.disasm_text.find("sam.base0 (f32)") == std::string::npos ||
+            res.disasm_text.find("t#32,") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] res-array #c mixed LocalAlloca {tex, bufs[2]}: st=%d ldib=%zu err=%s\n%s\n",
                          res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
             return false;
@@ -4748,19 +4735,26 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
                      res.status, res.error_detail.c_str());
         return false;
     }
+    unsigned promoted_reads = 0;
     for (const auto &b : res.meta.bindings) {
+        if (b.kind == NM_AIR_BIND_ARGBUF_TP_PTR && b.metal_index == 0 && b.type_size == 0 &&
+            b.access == NM_AIR_ACCESS_READ) ++promoted_reads;
         if (b.desc_slot >= 256u) {
             std::fprintf(stderr, "[FAIL] v21 tier2 argbuf hijacked to Tier-1 slot %u!\n", b.desc_slot);
             return false;
         }
     }
-    if (res.nir_text.find("load_global") == std::string::npos ||
-        res.nir_text.find("store_global") == std::string::npos) {
-        std::fprintf(stderr, "[FAIL] v21 tier2 argbuf missing load_global/store_global in NIR:\n%s\n",
+    if (promoted_reads != 1 || res.nir_text.find("@load_ssbo ") == std::string::npos ||
+        res.nir_text.find("access=readonly|reorderable") == std::string::npos ||
+        res.nir_text.find("@load_ubo ") == std::string::npos ||
+        res.nir_text.find("align_offset=8") == std::string::npos ||
+        res.nir_text.find("pack_64_2x32_split") == std::string::npos ||
+        res.nir_text.find("@store_global_ir3 ") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v21 tier2 argbuf invalid read promotion or global write:\n%s\n",
                      res.nir_text.c_str());
         return false;
     }
-    std::printf("[PASS] v21 tier2 argbuf lowers structured air.indirect_buffer to 64-bit GlobalAddr (0 Tier-1 >=256 slots, load_global+store_global)\n");
+    std::printf("[PASS] v21 tier2 argbuf lowers structured air.indirect_buffer to 64-bit GlobalAddr (0 Tier-1 >=256 slots, read-only promotion + 64-bit store_global)\n");
     return true;
 }
 
@@ -4833,18 +4827,19 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
                      res.status, res.error_detail.c_str());
         return false;
     }
-    if (res.nir_text.find("32 ") == std::string::npos ||
-        res.nir_text.find("ddx") == std::string::npos ||
-        res.nir_text.find("ddy") == std::string::npos) {
-        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives missing 32-bit ddx/ddy in NIR:\n%s\n",
-                     res.nir_text.c_str());
-        return false;
+    // Post-lowering quad derivatives must operate on four FP32 lanes per axis.
+    unsigned x = 0, y = 0, narrowed = 0, differences = 0;
+    std::istringstream nir(res.nir_text);
+    for (std::string line; std::getline(nir, line);) {
+        if (line.find("@shuffle_xor") != std::string::npos && line.find("div 32 ") != std::string::npos) {
+            x += line.find("(0x1)") != std::string::npos;
+            y += line.find("(0x2)") != std::string::npos;
+        }
+        if (line.find("div 32 ") != std::string::npos && line.find(" = fadd ") != std::string::npos) ++differences;
+        if (line.find("div 16 ") != std::string::npos && line.find(" = f2f16 ") != std::string::npos) ++narrowed;
     }
-    if (res.nir_text.find("16 ") != std::string::npos &&
-        (res.nir_text.find("16  = ddx") != std::string::npos ||
-         res.nir_text.find("16  = ddy") != std::string::npos)) {
-        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives still emitted 16-bit ddx/ddy in NIR:\n%s\n",
-                     res.nir_text.c_str());
+    if (x != 4 || y != 4 || differences < 8 || narrowed < 8) {
+        std::fprintf(stderr, "[FAIL] v22 FP32 quad derivative lowering\n%s\n", res.nir_text.c_str());
         return false;
     }
     std::printf("[PASS] v22 fp16+fast fragment derivatives widen half->float around ddx/ddy and compile to ir3\n");
@@ -5799,10 +5794,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
 }
 
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
-    // 1. Verify current v115 AIR cache revision string prefix (A740 & A750).
+    // 1. Verify current v123 AIR cache revision string prefix (A740 & A750).
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v116-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v116-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, "air-to-nir-v123-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v123-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 
@@ -6681,8 +6676,9 @@ static bool test_v26_strict_24bit_imul_guard(struct ir3_compiler *ir3) {
         ep2.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
         LoweringResult r_wide = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb2.mod, ep2, opts);
         if (r_wide.status != NM_AIR_OK ||
-            r_wide.nir_text.find("umul24") != std::string::npos ||
-            r_wide.nir_text.find("imul24") != std::string::npos) {
+            r_wide.nir_text.find(" = imul ") == std::string::npos ||
+            r_wide.nir_text.find(" = umul24 ") != std::string::npos ||
+            r_wide.nir_text.find(" = imul24 ") != std::string::npos) {
             std::fprintf(stderr, "[FAIL] test_v26_strict_24bit_imul unsafely narrowed unconstrained 32-bit operand:\n%s\n",
                          r_wide.nir_text.c_str());
             return false;
@@ -7170,24 +7166,39 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
 
         auto vs_dev = run_null_buf_cmp(AirStage::Vertex, 1u, 0u, 5u, false, 32u);
         if (vs_dev.status != NM_AIR_OK || vs_dev.ir3_bytes.empty() ||
-            vs_dev.disasm_text.find("resinfo.b") == std::string::npos ||
-            vs_dev.disasm_text.find("base0") == std::string::npos) {
+            vs_dev.disasm_text.find("ldc.u.offset2.2.imm.base0") == std::string::npos ||
+            vs_dev.disasm_text.find(", 2, 31") == std::string::npos ||
+            vs_dev.disasm_text.find("or.b ") == std::string::npos ||
+            vs_dev.disasm_text.find("cmps.s.ne ") == std::string::npos ||
+            vs_dev.disasm_text.find("br ") == std::string::npos ||
+            vs_dev.disasm_text.find("isam.v.base0") == std::string::npos ||
+            vs_dev.disasm_text.find("t#5") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] v35 VS DeviceBuffer null check failed: st=%d err=%s\n%s\n",
                          vs_dev.status, vs_dev.error_detail.c_str(), vs_dev.disasm_text.c_str());
             return false;
         }
         auto fs_dev = run_null_buf_cmp(AirStage::Fragment, 1u, 0u, 0u, true, 33u);
         if (fs_dev.status != NM_AIR_OK || fs_dev.ir3_bytes.empty() ||
-            fs_dev.disasm_text.find("resinfo.b") == std::string::npos ||
-            fs_dev.disasm_text.find("base1") == std::string::npos) {
+            fs_dev.disasm_text.find("ldc.u.offset0.2.imm.base1") == std::string::npos ||
+            fs_dev.disasm_text.find(", 0, 31") == std::string::npos ||
+            fs_dev.disasm_text.find("or.b ") == std::string::npos ||
+            fs_dev.disasm_text.find("cmps.s.ne ") == std::string::npos ||
+            fs_dev.disasm_text.find("br ") == std::string::npos ||
+            fs_dev.disasm_text.find("isam.v.base1") == std::string::npos ||
+            fs_dev.disasm_text.find("t#0") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] v35 FS DeviceBuffer null check failed: st=%d err=%s\n%s\n",
                          fs_dev.status, fs_dev.error_detail.c_str(), fs_dev.disasm_text.c_str());
             return false;
         }
         // ConstantBuffer (UBO, as=2, size=64) must NOT misuse resinfo.b on UBO descriptor!
         auto vs_ubo = run_null_buf_cmp(AirStage::Vertex, 2u, 64u, 1u, false, 32u);
-        if (vs_ubo.status == NM_AIR_OK) {
-            std::fprintf(stderr, "[FAIL] v35 expected VS ConstantBuffer null check to fail closed\n");
+        if (vs_ubo.status != NM_AIR_OK || vs_ubo.disasm_text.find("resinfo.b") != std::string::npos ||
+            vs_ubo.disasm_text.find("ldc.u.offset") == std::string::npos ||
+            vs_ubo.disasm_text.find(", 0, 31") == std::string::npos ||
+            vs_ubo.disasm_text.find("or.b ") == std::string::npos ||
+            vs_ubo.disasm_text.find("cmps.s.ne ") == std::string::npos ||
+            vs_ubo.disasm_text.find("sel.b32 ") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v35 unsafe UBO null check\n%s\n", vs_ubo.disasm_text.c_str());
             return false;
         }
     }
@@ -7731,8 +7742,24 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
         }
 
         setenv("NM_AIR_NO_WIDEN_F16_DIV", "1", 1);
+        // Exercise the overlapping subnormal pass first, then isolate the division pass.
+        const char *prior = std::getenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE");
+        const std::string saved = prior ? prior : "";
+        unsetenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE");
+        auto chain = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        setenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE", "1", 1);
         LoweringResult res_off = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
         unsetenv("NM_AIR_NO_WIDEN_F16_DIV");
+        auto div_only = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (prior) setenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE", saved.c_str(), 1);
+        else unsetenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE");
+        for (const auto *one : {&chain, &div_only}) {
+            if (one->status != NM_AIR_OK || one->disasm_text.find("rcp r") == std::string::npos ||
+                one->disasm_text.find("rcp hr") != std::string::npos) {
+                std::fprintf(stderr, "[FAIL] v118 isolated pass failed to widen reciprocal\n");
+                return false;
+            }
+        }
         if (res_off.status != NM_AIR_OK ||
             res_off.disasm_text.find("rcp hr") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] v118 part1 opt-out expected rcp hr:\n%s\n",

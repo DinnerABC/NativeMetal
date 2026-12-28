@@ -10779,7 +10779,7 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
 // Only instructions in the forward float-ALU cone of such constants (stopping at fsat /
 // upper-bound clamps >= 0.5) are promoted to FP32; normal FP16 shaders are untouched.
 bool promote_fp16_subnormal_chains(nir_shader *nir) {
-    static const bool s_disable = []() {
+    const bool s_disable = []() {
         const char *e = std::getenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
