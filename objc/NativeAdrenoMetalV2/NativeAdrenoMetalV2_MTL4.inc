@@ -891,6 +891,7 @@ struct NMV2MTL4StageCache {
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount {
+    if (vertexCount == 0u) return;
     [self _flushArgumentTables];
     [_enc drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount];
 }
@@ -899,6 +900,7 @@ struct NMV2MTL4StageCache {
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount {
+    if (vertexCount == 0u || instanceCount == 0u) return;
     [self _flushArgumentTables];
     [_enc drawPrimitives:primitiveType
              vertexStart:vertexStart
@@ -911,6 +913,7 @@ struct NMV2MTL4StageCache {
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
+    if (vertexCount == 0u || instanceCount == 0u) return;
     [self _flushArgumentTables];
     [_enc drawPrimitives:primitiveType
              vertexStart:vertexStart
@@ -934,6 +937,7 @@ struct NMV2MTL4StageCache {
                   indexBuffer:(MTLGPUAddress)indexBuffer
             indexBufferLength:(NSUInteger)indexBufferLength {
     (void)indexBufferLength;
+    if (indexCount == 0u) return;
     [self _flushArgumentTables];
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
@@ -953,6 +957,7 @@ struct NMV2MTL4StageCache {
             indexBufferLength:(NSUInteger)indexBufferLength
                 instanceCount:(NSUInteger)instanceCount {
     (void)indexBufferLength;
+    if (indexCount == 0u || instanceCount == 0u) return;
     [self _flushArgumentTables];
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
@@ -975,6 +980,7 @@ struct NMV2MTL4StageCache {
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
     (void)indexBufferLength;
+    if (indexCount == 0u || instanceCount == 0u) return;
     [self _flushArgumentTables];
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
@@ -1765,7 +1771,8 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
                                 MTL4RenderPassDescriptor *d4,
                                 uint8_t *ioUsedColorMask,
                                 BOOL *ioUsedDepth,
-                                BOOL *ioUsedStencil) {
+                                BOOL *ioUsedStencil,
+                                BOOL *ioUsedSamplePositions) {
     // Clear previously-used slots so we can reuse a single MTLRenderPassDescriptor across passes.
     uint8_t prevColors = *ioUsedColorMask;
     uint8_t newColors = 0u;
@@ -1862,11 +1869,26 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         rpd.threadgroupMemoryLength = d4.threadgroupMemoryLength;
         rpd.tileWidth = d4.tileWidth;
         rpd.tileHeight = d4.tileHeight;
+        rpd.rasterizationRateMap = d4.rasterizationRateMap;
+        const NSUInteger spCount = [d4 getSamplePositions:nullptr count:0u];
+        if (spCount > 0u) {
+            MTLSamplePosition spBuf[16];
+            const NSUInteger n = std::min<NSUInteger>(spCount, 16u);
+            [d4 getSamplePositions:spBuf count:n];
+            [rpd setSamplePositions:spBuf count:n];
+            *ioUsedSamplePositions = YES;
+        }
     } else {
         rpd.visibilityResultBuffer = nil;
         rpd.renderTargetArrayLength = 0u;
         rpd.renderTargetWidth = 0u;
         rpd.renderTargetHeight = 0u;
+        rpd.defaultRasterSampleCount = 0u;
+        rpd.imageblockSampleLength = 0u;
+        rpd.threadgroupMemoryLength = 0u;
+        rpd.tileWidth = 0u;
+        rpd.tileHeight = 0u;
+        rpd.rasterizationRateMap = nil;
     }
 }
 
@@ -1881,6 +1903,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     uint8_t _reusedColorMask;
     BOOL _reusedDepth;
     BOOL _reusedStencil;
+    BOOL _reusedSamplePositions;
     NSString *_label;
     BOOL _ended;
 }
@@ -1898,6 +1921,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     _reusedColorMask = 0u;
     _reusedDepth = NO;
     _reusedStencil = NO;
+    _reusedSamplePositions = NO;
     return self;
 }
 
@@ -1940,7 +1964,17 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
                                                                     options:(MTL4RenderEncoderOptions)options {
     (void)options;
     if (!_underlyingCB || _ended) return nil;
-    nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil);
+    // MTLRenderPassDescriptor's setSamplePositions:nil count:0 does not clear the stored count
+    // in Metal.framework; recreate _reusedRpd when transitioning from custom positions back to none.
+    const NSUInteger spCount = descriptor ? [descriptor getSamplePositions:nullptr count:0u] : 0u;
+    if (_reusedSamplePositions && spCount == 0u) {
+        _reusedRpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        _reusedColorMask = 0u;
+        _reusedDepth = NO;
+        _reusedStencil = NO;
+        _reusedSamplePositions = NO;
+    }
+    nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil, &_reusedSamplePositions);
     id<MTLRenderCommandEncoder> enc = [_underlyingCB renderCommandEncoderWithDescriptor:_reusedRpd];
     if (!enc) return nil;
     return [[NMV2MTL4RenderCommandEncoder alloc] initWithDevice:_device commandBuffer:self underlying:enc];
@@ -2444,6 +2478,10 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     if (descriptor.maxTotalThreadsPerThreadgroup > 0u) {
         cpd.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
     }
+    const MTLSize reqTg = descriptor.requiredThreadsPerThreadgroup;
+    if (reqTg.width > 0u && reqTg.height > 0u && reqTg.depth > 0u) {
+        cpd.requiredThreadsPerThreadgroup = reqTg;
+    }
     cpd.supportIndirectCommandBuffers = (descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
     return [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
 }
@@ -2837,6 +2875,15 @@ extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj) {
     id<MTLCommandBuffer> ucb = ((NMV2MTL4CommandBuffer *)cb4Obj)->_underlyingCB;
     if (![ucb isKindOfClass:[NMV2CommandBuffer class]]) return NO;
     return ((NMV2CommandBuffer *)ucb)->_hasGpuCommands;
+}
+
+extern "C" NSUInteger nm_v2_test_mtl4_cb_reused_rpd_sample_positions(id cb4Obj,
+                                                                     MTLSamplePosition *outPos,
+                                                                     NSUInteger cap) {
+    if (![cb4Obj isKindOfClass:[NMV2MTL4CommandBuffer class]]) return 0u;
+    MTLRenderPassDescriptor *rpd = ((NMV2MTL4CommandBuffer *)cb4Obj)->_reusedRpd;
+    if (!rpd) return 0u;
+    return [rpd getSamplePositions:outPos count:cap];
 }
 #endif
 

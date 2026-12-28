@@ -88,6 +88,9 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
                                                    uint32_t *outSmpMask);
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj);
 extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj);
+extern "C" NSUInteger nm_v2_test_mtl4_cb_reused_rpd_sample_positions(id cb4Obj,
+                                                                     MTLSamplePosition *outPos,
+                                                                     NSUInteger cap);
 #endif
 extern "C" BOOL nm_v2_test_pack_tex_mip_descriptor(id texObj, uint32_t mipLevel,
                                                     uint64_t expectedGen, BOOL checkGen,
@@ -8969,6 +8972,63 @@ static void test_metal4_compiler_tasks_and_counter_entry_size(id<MTLDevice> dev)
 
     printf("PASS: Metal 4 compiler tasks, dynamic-linking overloads, and counter entry size\n");
 }
+
+static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> idxBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    assert(alloc && cb4 && tex && idxBuf);
+
+    [cb4 beginCommandBufferWithAllocator:alloc];
+
+    // Pass 1: custom sample positions forwarded to reused MTLRenderPassDescriptor.
+    MTL4RenderPassDescriptor *rp1 = [[MTL4RenderPassDescriptor alloc] init];
+    rp1.colorAttachments[0].texture = tex;
+    rp1.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp1.colorAttachments[0].storeAction = MTLStoreActionStore;
+    const MTLSamplePosition pos[2] = { {0.25f, 0.25f}, {0.75f, 0.75f} };
+    [rp1 setSamplePositions:pos count:2];
+    id<MTL4RenderCommandEncoder> re1 = [cb4 renderCommandEncoderWithDescriptor:rp1];
+    assert(re1 != nil);
+    MTLSamplePosition got[2] = {};
+    assert(nm_v2_test_mtl4_cb_reused_rpd_sample_positions(cb4, got, 2) == 2u);
+    assert(got[0].x == 0.25f && got[1].y == 0.75f);
+
+    // Zero-count draws must safely no-op without asserting or crashing.
+    [re1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:0];
+    [re1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:0];
+    [re1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                    indexCount:0
+                     indexType:MTLIndexTypeUInt16
+                   indexBuffer:idxBuf.gpuAddress
+             indexBufferLength:64];
+    [re1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                    indexCount:3
+                     indexType:MTLIndexTypeUInt16
+                   indexBuffer:idxBuf.gpuAddress
+             indexBufferLength:64
+                 instanceCount:0];
+    [re1 endEncoding];
+
+    // Pass 2: no custom sample positions -> reused RPD must reset sample position count to 0.
+    MTL4RenderPassDescriptor *rp2 = [[MTL4RenderPassDescriptor alloc] init];
+    rp2.colorAttachments[0].texture = tex;
+    rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> re2 = [cb4 renderCommandEncoderWithDescriptor:rp2];
+    assert(re2 != nil);
+    assert(nm_v2_test_mtl4_cb_reused_rpd_sample_positions(cb4, nullptr, 0) == 0u);
+    [re2 endEncoding];
+
+    [cb4 endCommandBuffer];
+    printf("PASS: Metal 4 render pass samplePositions reuse reset and zero-count draw guards\n");
+}
 #endif
 
 
@@ -8986,6 +9046,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
+        NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
