@@ -25477,6 +25477,10 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_glirBitcodeType = src->_glirBitcodeType;
         fn->_glirCompiled = src->_glirCompiled;
         fn->_specializedBitcodeData = src->_specializedBitcodeData;
+        fn->_uboSpecCount = src->_uboSpecCount;
+        memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+        memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+        memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
         fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
