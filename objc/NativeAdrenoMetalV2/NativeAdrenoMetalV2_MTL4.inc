@@ -259,6 +259,9 @@ struct NMV2MTL4SmpBinding {
     uint64_t _texMask[2];
     uint32_t _smpMask;
     uint64_t _gen;
+    uint64_t _bufGen;
+    uint64_t _texGen;
+    uint64_t _smpGen;
     uint64_t _lastBufEpoch;
     uint64_t _lastBufBaseVa;
     uint64_t _lastBufEndVa;
@@ -284,6 +287,9 @@ struct NMV2MTL4SmpBinding {
     _texMask[1] = 0ULL;
     _smpMask = 0u;
     _gen = 1ULL;
+    _bufGen = 1ULL;
+    _texGen = 1ULL;
+    _smpGen = 1ULL;
     _lastBufEpoch = 0ULL;
     _lastBufBaseVa = 0ULL;
     _lastBufEndVa = 0ULL;
@@ -306,21 +312,21 @@ struct NMV2MTL4SmpBinding {
     slot.attributeStride = stride;
     if (gpuAddress == 0ULL) {
         slot.offset = 0u;
-        slot.cachedBuf = nil;
+        if (slot.cachedBuf) slot.cachedBuf = nil;
         _bufMask &= ~(1u << bindingIndex);
     } else {
         if (_lastBuf && _lastBufEpoch == curEpoch &&
             gpuAddress >= _lastBufBaseVa && gpuAddress < _lastBufEndVa) {
-            slot.cachedBuf = _lastBuf;
+            if (slot.cachedBuf != _lastBuf) slot.cachedBuf = _lastBuf;
             slot.offset = (NSUInteger)(gpuAddress - _lastBufBaseVa);
         } else {
             NSUInteger off = 0u;
             uint64_t bva = 0ULL, eva = 0ULL;
             NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va_ex(_devState, gpuAddress, &off, &bva, &eva);
-            slot.cachedBuf = buf;
+            if (slot.cachedBuf != buf) slot.cachedBuf = buf;
             slot.offset = off;
             if (buf) {
-                _lastBuf = buf;
+                if (_lastBuf != buf) _lastBuf = buf;
                 _lastBufBaseVa = bva;
                 _lastBufEndVa = eva;
                 _lastBufEpoch = curEpoch;
@@ -328,6 +334,7 @@ struct NMV2MTL4SmpBinding {
         }
         _bufMask |= (1u << bindingIndex);
     }
+    ++_bufGen;
     ++_gen;
 }
 
@@ -350,12 +357,14 @@ struct NMV2MTL4SmpBinding {
     const NSUInteger word = bindingIndex >> 6;
     const uint64_t bit = 1ULL << (bindingIndex & 63u);
     if (rid == 0ULL) {
-        slot.cachedTex = nil;
+        if (slot.cachedTex) slot.cachedTex = nil;
         _texMask[word] &= ~bit;
     } else {
-        slot.cachedTex = nm_v2_mtl4_lookup_tex_rid(rid);
+        NMV2Texture *tex = nm_v2_mtl4_lookup_tex_rid(rid);
+        if (slot.cachedTex != tex) slot.cachedTex = tex;
         _texMask[word] |= bit;
     }
+    ++_texGen;
     ++_gen;
 }
 
@@ -368,12 +377,14 @@ struct NMV2MTL4SmpBinding {
     slot.resolvedEpoch = curEpoch;
     slot.rid = rid;
     if (rid == 0ULL) {
-        slot.cachedSmp = nil;
+        if (slot.cachedSmp) slot.cachedSmp = nil;
         _smpMask &= ~(1u << bindingIndex);
     } else {
-        slot.cachedSmp = nm_v2_mtl4_lookup_smp_rid(rid);
+        NMV2SamplerState *smp = nm_v2_mtl4_lookup_smp_rid(rid);
+        if (slot.cachedSmp != smp) slot.cachedSmp = smp;
         _smpMask |= (1u << bindingIndex);
     }
+    ++_smpGen;
     ++_gen;
 }
 @end
@@ -473,6 +484,9 @@ struct NMV2MTL4SmpBinding {
 struct NMV2MTL4StageCache {
     __unsafe_unretained NMV2MTL4ArgumentTable *table = nil;
     uint64_t gen = 0ULL;
+    uint64_t bufGen = 0ULL;
+    uint64_t texGen = 0ULL;
+    uint64_t smpGen = 0ULL;
     uint32_t bufMask = 0u;
     uint64_t texMask[2] = {};
     uint32_t smpMask = 0u;
@@ -484,14 +498,13 @@ struct NMV2MTL4StageCache {
     void reset() {
         table = nil;
         gen = 0ULL;
+        bufGen = 0ULL;
+        texGen = 0ULL;
+        smpGen = 0ULL;
         bufMask = 0u;
         texMask[0] = 0ULL;
         texMask[1] = 0ULL;
         smpMask = 0u;
-        memset(bufAddr, 0, sizeof(bufAddr));
-        memset(bufStride, 0, sizeof(bufStride));
-        memset(texRid, 0, sizeof(texRid));
-        memset(smpRid, 0, sizeof(smpRid));
     }
 };
 
@@ -1141,6 +1154,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     __weak NMV2MTL4CommandBuffer *_cmdBuf;
     __strong id<MTLCommandBuffer> _underlyingCB;
     __strong id<MTLComputeCommandEncoder> _computeEnc;
+    __unsafe_unretained NMV2ComputeCommandEncoder *_rawComputeEnc;
     __strong id<MTLBlitCommandEncoder> _blitEnc;
     __strong id<MTLComputePipelineState> _pso;
     __strong NMV2MTL4ArgumentTable *_argTable;
@@ -1185,6 +1199,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
     if (!_computeEnc) {
         _computeEnc = [_underlyingCB computeCommandEncoder];
+        _rawComputeEnc = [_computeEnc isKindOfClass:[NMV2ComputeCommandEncoder class]]
+            ? (NMV2ComputeCommandEncoder *)_computeEnc : nil;
         _cCache.reset(); // A blit split creates a fresh encoder with no bindings.
         if (_label) _computeEnc.label = _label;
         if (_pso) [_computeEnc setComputePipelineState:_pso];
@@ -1200,6 +1216,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (_computeEnc) {
         [_computeEnc endEncoding];
         _computeEnc = nil;
+        _rawComputeEnc = nil;
     }
     if (!_blitEnc) {
         _blitEnc = [_underlyingCB blitCommandEncoder];
@@ -1208,108 +1225,224 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     return _blitEnc;
 }
 
-- (void)_flushComputeArgs:(id<MTLComputeCommandEncoder>)ce {
+static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce,
+                                                 NMV2ComputeCommandEncoder *rawCe,
+                                                 NMV2MTL4ArgumentTable *table,
+                                                 NMV2MTL4StageCache *cache) {
     if (!ce) return;
-    NMV2MTL4ArgumentTable *table = _argTable;
+    const BOOL sameTable = (cache->table == table);
     if (!table) {
-        if (_cCache.table == nil && _cCache.bufMask == 0u &&
-            _cCache.texMask[0] == 0ULL && _cCache.texMask[1] == 0ULL && _cCache.smpMask == 0u) {
+        if (sameTable && cache->bufMask == 0u &&
+            cache->texMask[0] == 0ULL && cache->texMask[1] == 0ULL && cache->smpMask == 0u) {
             return;
         }
-    } else if (_cCache.table == table && _cCache.gen == table->_gen) {
+    } else if (sameTable && cache->gen == table->_gen) {
         return;
     }
-    _cCache.table = table;
-    _cCache.gen = table ? table->_gen : 0ULL;
+    const BOOL doBufs = !sameTable || !table || cache->bufGen != table->_bufGen;
+    const BOOL doTexs = !sameTable || !table || cache->texGen != table->_texGen;
+    const BOOL doSmps = !sameTable || !table || cache->smpGen != table->_smpGen;
+    cache->table = table;
+    cache->gen = table ? table->_gen : 0ULL;
+    cache->bufGen = table ? table->_bufGen : 0ULL;
+    cache->texGen = table ? table->_texGen : 0ULL;
+    cache->smpGen = table ? table->_smpGen : 0ULL;
 
-    const uint32_t targetBufMask = table ? table->_bufMask : 0u;
-    uint32_t clearBufs = _cCache.bufMask & ~targetBufMask;
-    while (clearBufs) {
-        const unsigned i = (unsigned)__builtin_ctz(clearBufs);
-        clearBufs &= clearBufs - 1u;
-        _cCache.bufAddr[i] = 0ULL;
-        _cCache.bufMask &= ~(1u << i);
-        [ce setBuffer:nil offset:0u atIndex:i];
-    }
-    uint32_t bm = targetBufMask;
-    while (bm) {
-        const unsigned i = (unsigned)__builtin_ctz(bm);
-        bm &= bm - 1u;
-        const NMV2MTL4BufBinding &b = table->_buffers[i];
-        if (!b.cachedBuf) {
-            if (_cCache.bufMask & (1u << i)) {
-                _cCache.bufAddr[i] = 0ULL;
-                _cCache.bufMask &= ~(1u << i);
+    NMV2CommandBuffer *ucb = rawCe ? rawCe->_cmdBuf : nil;
+
+    if (doBufs) {
+        const uint32_t targetBufMask = table ? table->_bufMask : 0u;
+        uint32_t clearBufs = cache->bufMask & ~targetBufMask;
+        while (clearBufs) {
+            const unsigned i = (unsigned)__builtin_ctz(clearBufs);
+            clearBufs &= clearBufs - 1u;
+            cache->bufAddr[i] = 0ULL;
+            cache->bufMask &= ~(1u << i);
+            if (rawCe && i < kNMV2MaxComputeBufferSlots) {
+                if (rawCe->_boundInlineBytes[i]) rawCe->_boundInlineBytes[i] = nil;
+                rawCe->_boundTransientBuffers[i] = nil;
+                rawCe->_boundBuffers[i] = nil;
+                rawCe->_boundOffsets[i] = 0ULL;
+                rawCe->_boundSizes[i] = 0ULL;
+                rawCe->_csBufMask &= ~(1u << i);
+                rawCe->_csDirtyBufMask |= (1u << i);
+            } else {
                 [ce setBuffer:nil offset:0u atIndex:i];
             }
-            continue;
         }
-        if ((_cCache.bufMask & (1u << i)) && _cCache.bufAddr[i] == b.gpuAddress) continue;
-        _cCache.bufAddr[i] = b.gpuAddress;
-        _cCache.bufMask |= (1u << i);
-        [ce setBuffer:b.cachedBuf offset:b.offset atIndex:i];
-    }
-
-    for (unsigned w = 0u; w < 2u; ++w) {
-        const uint64_t targetTexMask = table ? table->_texMask[w] : 0ULL;
-        uint64_t clearTexs = _cCache.texMask[w] & ~targetTexMask;
-        while (clearTexs) {
-            const unsigned bit = (unsigned)__builtin_ctzll(clearTexs);
-            clearTexs &= clearTexs - 1ULL;
-            const unsigned i = (w << 6) | bit;
-            _cCache.texRid[i] = 0ULL;
-            _cCache.texMask[w] &= ~(1ULL << bit);
-            [ce setTexture:nil atIndex:i];
-        }
-        uint64_t tm = targetTexMask;
-        while (tm) {
-            const unsigned bit = (unsigned)__builtin_ctzll(tm);
-            tm &= tm - 1ULL;
-            const unsigned i = (w << 6) | bit;
-            const uint64_t maskBit = 1ULL << bit;
-            const NMV2MTL4TexBinding &t = table->_textures[i];
-            if (!t.cachedTex) {
-                if (_cCache.texMask[w] & maskBit) {
-                    _cCache.texRid[i] = 0ULL;
-                    _cCache.texMask[w] &= ~maskBit;
-                    [ce setTexture:nil atIndex:i];
+        uint32_t bm = targetBufMask;
+        while (bm) {
+            const unsigned i = (unsigned)__builtin_ctz(bm);
+            bm &= bm - 1u;
+            const NMV2MTL4BufBinding &b = table->_buffers[i];
+            NMV2Buffer *buf = b.cachedBuf;
+            if (!buf) {
+                if (cache->bufMask & (1u << i)) {
+                    cache->bufAddr[i] = 0ULL;
+                    cache->bufMask &= ~(1u << i);
+                    if (rawCe && i < kNMV2MaxComputeBufferSlots) {
+                        if (rawCe->_boundInlineBytes[i]) rawCe->_boundInlineBytes[i] = nil;
+                        rawCe->_boundTransientBuffers[i] = nil;
+                        rawCe->_boundBuffers[i] = nil;
+                        rawCe->_boundOffsets[i] = 0ULL;
+                        rawCe->_boundSizes[i] = 0ULL;
+                        rawCe->_csBufMask &= ~(1u << i);
+                        rawCe->_csDirtyBufMask |= (1u << i);
+                    } else {
+                        [ce setBuffer:nil offset:0u atIndex:i];
+                    }
                 }
                 continue;
             }
-            if ((_cCache.texMask[w] & maskBit) && _cCache.texRid[i] == t.rid) continue;
-            _cCache.texRid[i] = t.rid;
-            _cCache.texMask[w] |= maskBit;
-            [ce setTexture:t.cachedTex atIndex:i];
+            if ((cache->bufMask & (1u << i)) && cache->bufAddr[i] == b.gpuAddress) continue;
+            cache->bufAddr[i] = b.gpuAddress;
+            cache->bufMask |= (1u << i);
+            if (rawCe && i < kNMV2MaxComputeBufferSlots && b.offset <= buf->_length) {
+                const uint32_t bit = 1u << i;
+                const uint64_t newSize = (uint64_t)(buf->_length - b.offset);
+                if (rawCe->_boundBuffers[i] == buf &&
+                    !rawCe->_boundTransientBuffers[i] &&
+                    !rawCe->_boundInlineBytes[i]) {
+                    rawCe->_boundOffsets[i] = (uint64_t)b.offset;
+                    rawCe->_boundSizes[i] = newSize;
+                    rawCe->_csBufMask |= bit;
+                    rawCe->_csDirtyBufMask |= bit;
+                } else {
+                    if (rawCe->_boundInlineBytes[i]) rawCe->_boundInlineBytes[i] = nil;
+                    rawCe->_boundTransientBuffers[i] = nil;
+                    rawCe->_boundBuffers[i] = buf;
+                    rawCe->_boundOffsets[i] = (uint64_t)b.offset;
+                    rawCe->_boundSizes[i] = newSize;
+                    rawCe->_csBufMask |= bit;
+                    rawCe->_csDirtyBufMask |= bit;
+                    if (ucb) nm_v2_cb_retain_fast(ucb, buf);
+                }
+            } else {
+                [ce setBuffer:buf offset:b.offset atIndex:i];
+            }
         }
     }
 
-    const uint32_t targetSmpMask = table ? table->_smpMask : 0u;
-    uint32_t clearSmps = _cCache.smpMask & ~targetSmpMask;
-    while (clearSmps) {
-        const unsigned i = (unsigned)__builtin_ctz(clearSmps);
-        clearSmps &= clearSmps - 1u;
-        _cCache.smpRid[i] = 0ULL;
-        _cCache.smpMask &= ~(1u << i);
-        [ce setSamplerState:nil atIndex:i];
+    if (doTexs) {
+        for (unsigned w = 0u; w < 2u; ++w) {
+            const uint64_t targetTexMask = table ? table->_texMask[w] : 0ULL;
+            uint64_t clearTexs = cache->texMask[w] & ~targetTexMask;
+            while (clearTexs) {
+                const unsigned bit = (unsigned)__builtin_ctzll(clearTexs);
+                clearTexs &= clearTexs - 1ULL;
+                const unsigned i = (w << 6) | bit;
+                const uint64_t maskBit = 1ULL << bit;
+                cache->texRid[i] = 0ULL;
+                cache->texMask[w] &= ~maskBit;
+                if (rawCe && i < kNMV2MaxTextureSlots) {
+                    rawCe->_boundTextures[i] = nil;
+                    if (w == 0u) rawCe->_csTexMaskLo &= ~maskBit;
+                    else rawCe->_csTexMaskHi &= ~maskBit;
+                    rawCe->_csBindlessDirty = YES;
+                } else {
+                    [ce setTexture:nil atIndex:i];
+                }
+            }
+            uint64_t tm = targetTexMask;
+            while (tm) {
+                const unsigned bit = (unsigned)__builtin_ctzll(tm);
+                tm &= tm - 1ULL;
+                const unsigned i = (w << 6) | bit;
+                const uint64_t maskBit = 1ULL << bit;
+                const NMV2MTL4TexBinding &t = table->_textures[i];
+                NMV2Texture *tex = t.cachedTex;
+                if (!tex) {
+                    if (cache->texMask[w] & maskBit) {
+                        cache->texRid[i] = 0ULL;
+                        cache->texMask[w] &= ~maskBit;
+                        if (rawCe && i < kNMV2MaxTextureSlots) {
+                            rawCe->_boundTextures[i] = nil;
+                            if (w == 0u) rawCe->_csTexMaskLo &= ~maskBit;
+                            else rawCe->_csTexMaskHi &= ~maskBit;
+                            rawCe->_csBindlessDirty = YES;
+                        } else {
+                            [ce setTexture:nil atIndex:i];
+                        }
+                    }
+                    continue;
+                }
+                if ((cache->texMask[w] & maskBit) && cache->texRid[i] == t.rid) continue;
+                cache->texRid[i] = t.rid;
+                cache->texMask[w] |= maskBit;
+                if (rawCe && i < kNMV2MaxTextureSlots &&
+                    __builtin_expect(tex->_ycbcrSourceTex == nil &&
+                                     !tex->_hasIosurfaceBacking &&
+                                     !(tex->_wsUbwcCandidate && !tex->_gpuReadOnly) &&
+                                     nm_v2_texture_gpu_rot_root(tex) == nil, 1)) {
+                    if (rawCe->_boundTextures[i] != tex) {
+                        rawCe->_boundTextures[i] = tex;
+                        if (w == 0u) rawCe->_csTexMaskLo |= maskBit;
+                        else rawCe->_csTexMaskHi |= maskBit;
+                        rawCe->_csBindlessDirty = YES;
+                        if (ucb) nm_v2_cb_retain_fast(ucb, tex);
+                    }
+                } else {
+                    [ce setTexture:tex atIndex:i];
+                }
+            }
+        }
     }
-    uint32_t sm = targetSmpMask;
-    while (sm) {
-        const unsigned i = (unsigned)__builtin_ctz(sm);
-        sm &= sm - 1u;
-        const NMV2MTL4SmpBinding &s = table->_samplers[i];
-        if (!s.cachedSmp) {
-            if (_cCache.smpMask & (1u << i)) {
-                _cCache.smpRid[i] = 0ULL;
-                _cCache.smpMask &= ~(1u << i);
+
+    if (doSmps) {
+        const uint32_t targetSmpMask = table ? table->_smpMask : 0u;
+        uint32_t clearSmps = cache->smpMask & ~targetSmpMask;
+        while (clearSmps) {
+            const unsigned i = (unsigned)__builtin_ctz(clearSmps);
+            clearSmps &= clearSmps - 1u;
+            cache->smpRid[i] = 0ULL;
+            cache->smpMask &= ~(1u << i);
+            if (rawCe && i < kNMV2MaxSamplerSlots) {
+                rawCe->_boundSamplers[i] = nil;
+                rawCe->_csSampMask &= (uint16_t)~(1u << i);
+                rawCe->_csBindlessDirty = YES;
+            } else {
                 [ce setSamplerState:nil atIndex:i];
             }
-            continue;
         }
-        if ((_cCache.smpMask & (1u << i)) && _cCache.smpRid[i] == s.rid) continue;
-        _cCache.smpRid[i] = s.rid;
-        _cCache.smpMask |= (1u << i);
-        [ce setSamplerState:s.cachedSmp atIndex:i];
+        uint32_t sm = targetSmpMask;
+        while (sm) {
+            const unsigned i = (unsigned)__builtin_ctz(sm);
+            sm &= sm - 1u;
+            const NMV2MTL4SmpBinding &s = table->_samplers[i];
+            NMV2SamplerState *smp = s.cachedSmp;
+            if (!smp) {
+                if (cache->smpMask & (1u << i)) {
+                    cache->smpRid[i] = 0ULL;
+                    cache->smpMask &= ~(1u << i);
+                    if (rawCe && i < kNMV2MaxSamplerSlots) {
+                        rawCe->_boundSamplers[i] = nil;
+                        rawCe->_csSampMask &= (uint16_t)~(1u << i);
+                        rawCe->_csBindlessDirty = YES;
+                    } else {
+                        [ce setSamplerState:nil atIndex:i];
+                    }
+                }
+                continue;
+            }
+            if ((cache->smpMask & (1u << i)) && cache->smpRid[i] == s.rid) continue;
+            cache->smpRid[i] = s.rid;
+            cache->smpMask |= (1u << i);
+            if (rawCe && i < kNMV2MaxSamplerSlots) {
+                if (rawCe->_boundSamplers[i] != smp) {
+                    rawCe->_boundSamplers[i] = smp;
+                    rawCe->_csSampMask |= (uint16_t)(1u << i);
+                    rawCe->_csBindlessDirty = YES;
+                    if (ucb) nm_v2_cb_retain_fast(ucb, smp);
+                }
+            } else {
+                [ce setSamplerState:smp atIndex:i];
+            }
+        }
     }
+}
+
+- (void)_flushComputeArgs:(id<MTLComputeCommandEncoder>)ce {
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
 }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
@@ -1335,21 +1468,21 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 }
 
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    id<MTLComputeCommandEncoder> ce = [self _ensureCompute];
-    [self _flushComputeArgs:ce];
+    id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
     [ce dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    id<MTLComputeCommandEncoder> ce = [self _ensureCompute];
-    [self _flushComputeArgs:ce];
+    id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
     [ce dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
 - (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    id<MTLComputeCommandEncoder> ce = [self _ensureCompute];
-    [self _flushComputeArgs:ce];
+    id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectBuffer, &off);
     if (buf) {
@@ -1758,6 +1891,7 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    _rawComputeEnc = nil;
     if (_computeEnc) { [_computeEnc endEncoding]; _computeEnc = nil; }
     if (_blitEnc) { [_blitEnc endEncoding]; _blitEnc = nil; }
 }
