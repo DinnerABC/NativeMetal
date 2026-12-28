@@ -34336,6 +34336,19 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 // Never snapshot unrelated overlapping shadow roots via `_findLiveShadowRootsOverlappingRange:` at
 // encode time (if a sibling wrapper is released before commit, dynamic resolution via
 // `_cpuReadPhysRange`/`_cpuWritePhysRange` at submit time handles all STILL-live sibling roots!).
+// The host transport submits NOP IBs. For mapped linear subregions use
+// the ordered CPU path when a GPU copy would never execute. Aligned GPU
+// batch emission and non-mappable allocations retain their normal paths.
+static inline bool nm_v2_can_execute_linear_copy(const void *src, const void *dst) {
+#if NM_V2_HOST_TEST
+    return !src || !dst;
+#else
+    (void)src;
+    (void)dst;
+    return true;
+#endif
+}
+
 static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_roots_one(id res) {
     if (!res || ![res isKindOfClass:[NMV2Texture class]]) return nil;
     NMV2Texture *t = (NMV2Texture *)res;
@@ -35488,7 +35501,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     // GPU Linear -> Linear sub-rect / mip / slice / 3D / texture-view blit fast path:
     // Routes through hardware A2D (64B-aligned) or CP_MEMCPY/CP_MEM_TO_MEM (4B-aligned)
     // instead of splitting the command buffer and draining the GPU to idle for a CPU memmove.
-    if (!d->_gpuReadOnly && !s->_iosurfaceShadowRoot && !d->_iosurfaceShadowRoot &&
+    if (nm_v2_can_execute_linear_copy(s->_res.cpu_ptr, d->_res.cpu_ptr) &&
+        !d->_gpuReadOnly && !s->_iosurfaceShadowRoot && !d->_iosurfaceShadowRoot &&
         s->_res.token_id != 0 && d->_res.token_id != 0 &&
         s->_res.gpu_va != 0ULL && d->_res.gpu_va != 0ULL &&
         dFmt != NM_FMT_NONE && dFmt != NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
@@ -36136,7 +36150,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
 
     // v229: Pure GPU copyFromBuffer:toTexture: for unaligned linear textures (when !d->_iosurfaceShadowRoot)
     // using 1-byte GPU A2D nm_v2_batch_blit_copy_buffer per row — zero batch split or CPU drain!
-    if (d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot &&
+    if (nm_v2_can_execute_linear_copy(s->_res.cpu_ptr, d->_res.cpu_ptr) &&
+        d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot &&
         (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == (uint64_t)texPitch && rowBytes == (uint64_t)texPitch))) {
         const uint64_t lastDstOff =
             mipOff +
@@ -36928,7 +36943,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     // v229: Pure GPU unaligned copyFromTexture:toBuffer: (both LINEAR and UBWC_4/TILED_6_3!).
     // Eliminates per-frame kNMV2SegCpuBlit synchronous GPU drains on the serial submit thread
     // (e.g., Cyberpunk 2077's ping-pong luminance/exposure texture readbacks!).
-    if (s->_layout == NM_LAYOUT_LINEAR && !s->_iosurfaceShadowRoot &&
+    if (nm_v2_can_execute_linear_copy(s->_res.cpu_ptr, d->_res.cpu_ptr) &&
+        s->_layout == NM_LAYOUT_LINEAR && !s->_iosurfaceShadowRoot &&
         (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == (uint64_t)texPitch && rowBytes == (uint64_t)texPitch))) {
         const uint64_t lastSrcOff =
             mipOff +
