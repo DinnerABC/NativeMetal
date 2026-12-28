@@ -9078,6 +9078,25 @@ static void test_metal4_drawable_handoff(id<MTLDevice> dev) {
     printf("PASS: Metal 4 two drawable handoffs leave presentation to the application\n");
 }
 
+static void test_metal4_rejected_batch_feedback(id<MTLDevice> dev) {
+    auto q = [dev newMTL4CommandQueue];
+    auto a = [dev newCommandAllocator];
+    auto valid = [dev newCommandBuffer];
+    [valid beginCommandBufferWithAllocator:a];
+    [valid endCommandBuffer];
+    const id<MTL4CommandBuffer> batch[] = {[dev newCommandBuffer], valid};
+    auto sem = dispatch_semaphore_create(0);
+    auto opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        assert([feedback.error.domain isEqual:MTL4CommandQueueErrorDomain]);
+        assert(feedback.error.code == MTL4CommandQueueErrorInternal);
+        dispatch_semaphore_signal(sem);
+    }];
+    [q commit:batch count:2 options:opts];
+    assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)) == 0);
+    printf("PASS: Metal 4 rejected batch entry reaches commit feedback\n");
+}
+
 static void test_metal4_queue_prefix_wait(id<MTLDevice> dev) {
     auto consumer = [dev newMTL4CommandQueue];
     auto producer = [dev newMTL4CommandQueue];
@@ -9347,6 +9366,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
         NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
         NMV2_RUN_TEST(test_metal4_drawable_handoff, dev);
+        NMV2_RUN_TEST(test_metal4_rejected_batch_feedback, dev);
         NMV2_RUN_TEST(test_metal4_queue_prefix_wait, dev);
         NMV2_RUN_TEST(test_metal4_multiframe_reuse_and_queue_ordering, dev);
         NMV2_RUN_TEST(test_metal4_reference_workflows_e2e, dev);

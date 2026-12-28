@@ -2398,6 +2398,17 @@ struct NMV2MTL4PendingWait {
         else ucbs.push_back(ncb->_underlyingCB);
     }
 
+    const NSUInteger accepted = single ? 1 : ucbs.size();
+    NSError *submissionError = nil;
+    if (accepted != count) {
+        NSString *message = [NSString stringWithFormat:
+            @"Metal 4 commit accepted %lu of %lu buffers (check recording end, device and reuse)",
+            (unsigned long)accepted, (unsigned long)count];
+        nm_v2_oslog_err("%s", message.UTF8String);
+        submissionError = [NSError errorWithDomain:MTL4CommandQueueErrorDomain
+            code:MTL4CommandQueueErrorInternal userInfo:@{NSLocalizedDescriptionKey:message}];
+    }
+
     // Coalesce any preceding waitForEvent: calls directly onto the first CB (or a tiny CB if empty),
     // eliminating an extra empty kernel submission on every frame.
     id<MTLCommandBuffer> first = single ?: (ucbs.empty() ? nil : ucbs.front());
@@ -2415,32 +2426,37 @@ struct NMV2MTL4PendingWait {
         const CFTimeInterval startT = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
         if (first) {
             id<MTLCommandBuffer> last = single ?: ucbs.back();
-            if (_hasCustomFeedbackQueue) {
-                dispatch_queue_t fbq = _feedbackQueue;
-                [last addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                    NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
-                    fb->_error = cb.error;
-                    fb->_gpuStartTime = startT;
-                    fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+            // Completion is ordered on this queue. Keep earlier buffers only
+            // for batch feedback. Never capture last in its own handler.
+            NSMutableArray<id<MTLCommandBuffer>> *prior = nil;
+            if (ucbs.size() > 1) {
+                prior = [NSMutableArray arrayWithCapacity:ucbs.size() - 1];
+                for (size_t i = 0; i + 1 < ucbs.size(); ++i) [prior addObject:ucbs[i]];
+            }
+            dispatch_queue_t fbq = _hasCustomFeedbackQueue ? _feedbackQueue : nil;
+            [last addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
+                fb->_error = submissionError;
+                for (id<MTLCommandBuffer> earlier in prior) {
+                    if (fb->_error) break;
+                    fb->_error = earlier.error;
+                }
+                if (!fb->_error) fb->_error = cb.error;
+                fb->_gpuStartTime = startT;
+                fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+                if (fbq) {
                     dispatch_async(fbq, ^{
                         ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
                     });
-                }];
-            } else {
-                // Default path: NMV2CommandBuffer completion handler already runs asynchronously
-                // on its internal serial completion queue; avoid a redundant second GCD hop.
-                [last addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                    NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
-                    fb->_error = cb.error;
-                    fb->_gpuStartTime = startT;
-                    fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+                } else {
                     ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
-                }];
-            }
+                }
+            }];
         } else {
             dispatch_queue_t fbq = _feedbackQueue;
             NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
-            fb->_error = nil;
+            fb->_error = submissionError ?: [NSError errorWithDomain:MTL4CommandQueueErrorDomain
+                code:MTL4CommandQueueErrorOutOfMemory userInfo:nil];
             fb->_gpuStartTime = startT;
             fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
             dispatch_async(fbq, ^{
@@ -2510,6 +2526,10 @@ struct NMV2MTL4PendingWait {
     [cb _enqueuePresentDrawable:drawable mode:kNMV2PrepareDrawableOnly param:0.0];
     [cb commit];
     [cb waitUntilCompleted];
+    if (!cb || cb.error) {
+        nm_v2_oslog_err("MTL4 signalDrawable handoff failed: %s",
+                        cb ? cb.error.description.UTF8String : "no command buffer");
+    }
 }
 
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet {
