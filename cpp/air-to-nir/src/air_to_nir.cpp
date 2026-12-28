@@ -3402,7 +3402,13 @@ private:
             if (arr_handled) return true;
         }
 
-        switch (arg.kind) {
+        // A Tier-2 indirect buffer may contain both GPU addresses and inline
+        // atomic fields. Its writable device storage cannot use a read-only
+        // UBO. SSBO pointer loads below still decode the embedded 64-bit VAs.
+        const bool writable_table = opts_.tier2_argbuf &&
+            arg.kind == AirArgKind::ArgumentBuffer && arg.address_space == 1u &&
+            (arg.access & NM_AIR_ACCESS_WRITE);
+        switch (writable_table ? AirArgKind::Buffer : arg.kind) {
             case AirArgKind::Imageblock: {
                 if (entry_.stage != AirStage::Compute || !opts_.bindless || imageblock_stride_ ||
                     !arg.type_size || arg.type_size>32768 || arg.address_space>4 ||

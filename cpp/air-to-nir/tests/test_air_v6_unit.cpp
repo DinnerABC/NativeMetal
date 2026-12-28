@@ -7207,7 +7207,7 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
     // (VFX particle_compute_bounding_box_simd): loads *expected, runs CAS, stores old back to
     // *expected, returns old (i32) or ok (i1), and marks DeviceBuffer binding writable!
     {
-        auto run_cas_test = [&](bool is_local, bool ret_i1) -> bool {
+        auto run_cas_test = [&](bool is_local, bool ret_i1, bool table = false) -> bool {
             ModBuilder mb;
             const uint32_t tv = mb.t_void();
             const uint32_t ti1 = mb.t_int(1);
@@ -7259,9 +7259,15 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
             ep.func_name = mb.mod.functions[fidx].name;
             AirArgMeta b0 = make_buf_arg(0, 0, is_local ? 3u : 1u, is_local ? 64u : 0u, 4);
             if (!is_local) b0.access = NM_AIR_ACCESS_READ; // Verify atomic promotes binding to WRITE!
+            if (table) {
+                b0.kind = AirArgKind::ArgumentBuffer;
+                b0.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+                b0.buffer_size = 16;
+            }
             ep.inputs = {b0, make_buf_arg(1, 1, 1, 0, 4)};
 
             LoweringOptions opts{};
+            opts.tier2_argbuf = table;
             opts.capture_disasm = true;
             LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
             if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
@@ -7286,7 +7292,7 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
             }
             return true;
         };
-        if (!run_cas_test(false, false) || !run_cas_test(true, true)) return false;
+        if (!run_cas_test(false, false) || !run_cas_test(true, true) || !run_cas_test(false, false, true)) return false;
     }
 
     // Part E: Real VFX.framework default.metallib verification when present (NM_TEST_VFX_METALLIB
