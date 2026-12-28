@@ -14147,6 +14147,7 @@ enum : uint32_t {
     kNMV2PresentNow = 0,
     kNMV2PresentAtTime = 1,
     kNMV2PresentAfterMinDuration = 2,
+    kNMV2PrepareDrawableOnly = 3,
 };
 
 @interface NMV2PendingPresent : NSObject {
@@ -29701,7 +29702,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     continue;
                 }
             }
-            if (p->_drawable) {
+            if (p->_drawable && p->_mode != kNMV2PrepareDrawableOnly) {
                 if (p->_mode == kNMV2PresentAtTime &&
                     [p->_drawable respondsToSelector:@selector(presentAtTime:)]) {
                     [p->_drawable presentAtTime:p->_param];
@@ -30592,7 +30593,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             hasAnyPresent = NO;
             dispatch_async(st->_presentQueue, ^{
                 for (NMV2PendingPresent *p in schedPresents) {
-                    if (p->_drawable) {
+                    if (p->_drawable && p->_mode != kNMV2PrepareDrawableOnly) {
                         if (p->_mode == kNMV2PresentAtTime &&
                             [p->_drawable respondsToSelector:@selector(presentAtTime:)]) {
                             [p->_drawable presentAtTime:p->_param];

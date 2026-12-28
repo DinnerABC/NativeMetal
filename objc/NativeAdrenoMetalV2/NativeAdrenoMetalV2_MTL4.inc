@@ -2292,7 +2292,7 @@ struct NMV2MTL4PendingWait {
     NSString *_label;
     os_unfair_lock _lock;
     __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
-    __strong id<MTLDrawable> _pendingDrawable;
+    __strong NSHashTable<id<MTLDrawable>> *_acquiredDrawables;
     std::atomic<bool> _hasPendingWaits;
     std::vector<NMV2MTL4PendingWait> _pendingWaits;
 }
@@ -2468,20 +2468,34 @@ struct NMV2MTL4PendingWait {
 }
 
 - (void)waitForDrawable:(id<MTLDrawable>)drawable {
+    if (!drawable) return;
+    // A CAMetalLayer drawable has already been acquired by nextDrawable.
+    // Keep each viewport separate. Abandoned draws must not pin a layer.
     os_unfair_lock_lock(&_lock);
-    _pendingDrawable = drawable;
+    if (!_acquiredDrawables) {
+        _acquiredDrawables = [NSHashTable hashTableWithOptions:
+            NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    }
+    [_acquiredDrawables addObject:drawable];
     os_unfair_lock_unlock(&_lock);
 }
 
 - (void)signalDrawable:(id<MTLDrawable>)drawable {
     if (!drawable) return;
-    id<MTLCommandBuffer> cb = [_underlyingQueue commandBuffer];
-    [self _drainPendingWaitsIntoCB:cb];
-    [cb presentDrawable:drawable];
-    [cb commit];
     os_unfair_lock_lock(&_lock);
-    if (_pendingDrawable == drawable) _pendingDrawable = nil;
+    BOOL acquired = [_acquiredDrawables containsObject:drawable];
+    [_acquiredDrawables removeObject:drawable];
     os_unfair_lock_unlock(&_lock);
+    if (!acquired) return;
+
+    // Preserve rotation, IOSurface publication and the scanout transition.
+    // Metal 4 leaves the actual (possibly timed) present to the caller.
+    // Without a drawable fence import, retire this handoff before returning.
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[_underlyingQueue commandBuffer];
+    [self _drainPendingWaitsIntoCB:cb];
+    [cb _enqueuePresentDrawable:drawable mode:kNMV2PrepareDrawableOnly param:0.0];
+    [cb commit];
+    [cb waitUntilCompleted];
 }
 
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet {

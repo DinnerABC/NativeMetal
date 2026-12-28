@@ -9030,6 +9030,21 @@ static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
     printf("PASS: Metal 4 render pass samplePositions reuse reset and zero-count draw guards\n");
 }
 
+static void test_metal4_drawable_handoff(id<MTLDevice> dev) {
+    auto q = [dev newMTL4CommandQueue];
+    auto a = [NMV2TestPresentDrawable new];
+    auto b = [NMV2TestPresentDrawable new];
+    [q waitForDrawable:a];
+    [q waitForDrawable:b];
+    [q signalDrawable:b];
+    [q signalDrawable:a];
+    assert(a->_presentCount.load() == 0 && b->_presentCount.load() == 0);
+    [a present];
+    [b presentAfterMinimumDuration:0.01];
+    assert(a->_presentCount.load() == 1 && b->_presentCount.load() == 1);
+    printf("PASS: Metal 4 two drawable handoffs leave presentation to the application\n");
+}
+
 static void test_metal4_queue_prefix_wait(id<MTLDevice> dev) {
     auto consumer = [dev newMTL4CommandQueue];
     auto producer = [dev newMTL4CommandQueue];
@@ -9298,6 +9313,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
         NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
+        NMV2_RUN_TEST(test_metal4_drawable_handoff, dev);
         NMV2_RUN_TEST(test_metal4_queue_prefix_wait, dev);
         NMV2_RUN_TEST(test_metal4_multiframe_reuse_and_queue_ordering, dev);
         NMV2_RUN_TEST(test_metal4_reference_workflows_e2e, dev);
