@@ -2117,6 +2117,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     __strong id<MTLCommandBuffer> _underlyingCB;
     __strong NMV2MTL4CommandAllocator *_allocator;
     __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
+    BOOL _lastWasRender;
     __strong MTLRenderPassDescriptor *_reusedRpd;
     __strong NMV2MTL4RenderCommandEncoder *_reusedRenderEnc;
     __strong NMV2MTL4ComputeCommandEncoder *_reusedComputeEnc;
@@ -2160,6 +2161,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         ? (NMV2MTL4CommandAllocator *)allocator : nil;
     _ended = NO;
     _committed = NO;
+    _lastWasRender = NO;
     [_residencySets removeAllObjects];
     _underlyingCB = [_backingQueue commandBuffer];
     if (_label) _underlyingCB.label = _label;
@@ -2199,6 +2201,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil, &_reusedSamplePositions);
     id<MTLRenderCommandEncoder> enc = [_underlyingCB renderCommandEncoderWithDescriptor:_reusedRpd];
     if (!enc) return nil;
+    _lastWasRender = YES;
     if (_reusedRenderEnc && _reusedRenderEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedRenderEnc) == 1) {
         [_reusedRenderEnc _resetForCommandBuffer:self underlying:enc];
@@ -2213,6 +2216,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 
 - (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
+    _lastWasRender = NO;
     if (_reusedComputeEnc && _reusedComputeEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedComputeEnc) == 1) {
         [_reusedComputeEnc _resetForCommandBuffer:self underlyingCB:_underlyingCB];
@@ -2307,6 +2311,10 @@ struct NMV2MTL4PendingWait {
     os_unfair_lock _lock;
     __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
     __strong NSHashTable<id<MTLDrawable>> *_acquiredDrawables;
+    __weak id<MTLDrawable> _preparedDrawable;
+    __weak NMV2CommandBuffer *_preparedCB;
+    uint64_t _handoffEpoch;
+    BOOL _mergeHandoff;
     std::atomic<bool> _hasPendingWaits;
     std::vector<NMV2MTL4PendingWait> _pendingWaits;
 }
@@ -2323,6 +2331,8 @@ struct NMV2MTL4PendingWait {
     if (!self) return nil;
     _device = device;
     _underlyingQueue = underlyingQueue;
+    const char *merge = getenv("NM_MTL4_MERGE_HANDOFF");
+    _mergeHandoff = merge && strcmp(merge,"1") == 0;
     _label = [descriptor.label copy];
     _feedbackQueue = descriptor.feedbackQueue;
     _hasCustomFeedbackQueue = (_feedbackQueue != nil);
@@ -2465,7 +2475,35 @@ struct NMV2MTL4PendingWait {
         }
     }
 
+    // Opt-in for wait -> single render -> signal. Preserve GPU completion,
+    // skip the second submit only when the drawable really is the last color target.
+    id<MTLDrawable> acquired = nil;
+    uint64_t epoch = 0;
+    if (_mergeHandoff) {
+        os_unfair_lock_lock(&_lock);
+        epoch = ++_handoffEpoch;
+        _preparedCB = nil;
+        if (count == 1 && accepted == 1 && !fbDispatch && _acquiredDrawables.count == 1)
+            acquired = _acquiredDrawables.anyObject;
+        os_unfair_lock_unlock(&_lock);
+        if (acquired && [acquired respondsToSelector:@selector(texture)]) {
+            id tex = ((id (*)(id, SEL))objc_msgSend)(acquired, @selector(texture));
+            auto recording = (NMV2MTL4CommandBuffer *)commandBuffers[0];
+            if (tex && recording->_lastWasRender && tex == recording->_reusedRpd.colorAttachments[0].texture && [tex isKindOfClass:[NMV2Texture class]] &&
+                ((NMV2Texture *)tex)->_hasIosurfaceBacking && !((NMV2Texture *)tex)->_gpuRotMode) {
+                [(NMV2CommandBuffer *)single _enqueuePresentDrawable:acquired mode:kNMV2PrepareDrawableOnly param:0];
+            } else acquired = nil;
+        } else acquired = nil;
+    }
     if (single) [single commit];
+    if (acquired) {
+        os_unfair_lock_lock(&_lock);
+        if (_handoffEpoch == epoch) {
+            _preparedDrawable = acquired;
+            _preparedCB = (NMV2CommandBuffer *)single;
+        }
+        os_unfair_lock_unlock(&_lock);
+    }
     for (id<MTLCommandBuffer> ucb : ucbs) {
         [ucb commit];
     }
@@ -2483,6 +2521,9 @@ struct NMV2MTL4PendingWait {
 
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
+    if (_mergeHandoff) {
+        os_unfair_lock_lock(&_lock); ++_handoffEpoch; _preparedCB = nil; os_unfair_lock_unlock(&_lock);
+    }
     id<MTLCommandBuffer> cb = [_underlyingQueue commandBuffer];
     [self _drainPendingWaitsIntoCB:cb];
     [cb encodeSignalEvent:event value:value];
@@ -2492,6 +2533,7 @@ struct NMV2MTL4PendingWait {
 - (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
     os_unfair_lock_lock(&_lock);
+    ++_handoffEpoch; _preparedCB = nil;
     _pendingWaits.push_back(NMV2MTL4PendingWait{event, value});
     _hasPendingWaits.store(true, std::memory_order_release);
     os_unfair_lock_unlock(&_lock);
@@ -2506,6 +2548,7 @@ struct NMV2MTL4PendingWait {
         _acquiredDrawables = [NSHashTable hashTableWithOptions:
             NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
     }
+    ++_handoffEpoch; _preparedCB = nil;
     [_acquiredDrawables addObject:drawable];
     os_unfair_lock_unlock(&_lock);
 }
@@ -2514,9 +2557,18 @@ struct NMV2MTL4PendingWait {
     if (!drawable) return;
     os_unfair_lock_lock(&_lock);
     BOOL acquired = [_acquiredDrawables containsObject:drawable];
+    NMV2CommandBuffer *prepared = (_mergeHandoff && _preparedDrawable == drawable) ? _preparedCB : nil;
+    ++_handoffEpoch; _preparedCB = nil;
     [_acquiredDrawables removeObject:drawable];
     os_unfair_lock_unlock(&_lock);
     if (!acquired) return;
+    if (prepared) {
+        [prepared waitUntilCompleted];
+        if (prepared.error) nm_v2_oslog_err("MTL4 combined handoff failed: %s",prepared.error.description.UTF8String);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) fprintf(stderr,"NM combined handoff active\n");
+        return;
+    }
 
     // Preserve rotation, IOSurface publication and the scanout transition.
     // Metal 4 leaves the actual (possibly timed) present to the caller.

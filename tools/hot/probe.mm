@@ -8,6 +8,20 @@
 #include "ShaderTypes.h"
 #include "sun/AAPLShaderTypes.h"
 #include <cmath>
+#include <algorithm>
+#import <IOSurface/IOSurface.h>
+@interface ProbeDrawable : NSObject<MTLDrawable>
+@property(nonatomic,strong) id<MTLTexture> texture;
+@property(nonatomic) int presents;
+@end
+@implementation ProbeDrawable
+- (void)present { self.presents++; }
+- (void)presentAtTime:(CFTimeInterval)t { [self present]; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)t { [self present]; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)h { }
+- (CFTimeInterval)presentedTime { return 0; }
+- (NSUInteger)drawableID { return 1; }
+@end
 #include <cstring>
 @interface NSObject (HotPlugin)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
@@ -98,6 +112,7 @@ int main(int argc,char**argv){@autoreleasepool{
   puts("PASS archive cross-process compute + render, format miss");
  }
 #include "stages.inc"
+#include "handoff.inc"
  if(hot){
   // A deliberately unrecorded first entry must not be hidden by a valid last one.
   [a reset]; [cb beginCommandBufferWithAllocator:a]; [cb endCommandBuffer];
