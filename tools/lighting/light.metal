@@ -95,3 +95,57 @@ fragment float4 bitsDirect(V v [[stage_in]]) {
     half a=as_type<half>(u);
     return float4(float(a)*16777216.f,u,v.p.y,1);
 }
+
+// Exercise the same scaled integer rounding sequence as the candidate lowering
+// on devices still running the previous compiler.
+fragment float4 gridBits(V v [[stage_in]]) {
+    float2 a=v.p.xy*float(0.000001h);
+    float2 u=rint(abs(a)*0x1p24f);
+    ushort2 bits=ushort2(u)|ushort2(as_type<uint2>(a)>>16 & 0x8000u);
+    return float4(float2(bits),rint(v.p.xy*17));
+}
+fragment float4 gridEdge(V v [[stage_in]]) {
+    float2 u=rint(v.p.xy*float(0.000001h)*0x1p24f)*0x1p-24f;
+    half r=half(u.x/u.y);
+    return float4(smoothstep(.96h,1.04h,r),step(1.125h,r),step(.875h,r),1);
+}
+fragment float4 rop(V v [[stage_in]]) {
+    float x=v.p.x;
+    return float4(1+x*0x1p-10f,x*0x1p-24f,-x*0x1p-24f,65504.f+x*2);
+}
+struct G { float4 normal [[color(0)]]; float4 material [[color(1)]]; };
+fragment G gbuffer(V v [[stage_in]]) {
+    float2 uv=v.p.xy/32.f;
+    float3 n=normalize(float3(v.n.xy*1.3,1));
+    float3 t=normalize(cross(float3(0,1,0),n));
+    float3 b=cross(n,t);
+    float3 local=normalize(float3(.2*sin(uv.x*18),.1*cos(uv.y*14),1));
+    return {float4(normalize(float3x3(t,b,n)*local),.2+.6*uv.y),float4(.2+uv.x*.6,.24,.09,uv.x)};
+}
+fragment float4 cloth(V v [[stage_in]], texture2d<float> nt [[texture(0)]],
+                      texture2d<float> mt [[texture(1)]]) {
+    float4 g=nt.read(uint2(v.p.xy)), m=mt.read(uint2(v.p.xy));
+    float3 n=normalize(g.xyz), l=normalize(float3(-.55,.62,.8)), eye=float3(0,0,1);
+    float3 h=normalize(l+eye);
+    float nl=saturate(dot(n,l)), nv=saturate(n.z), nh=saturate(dot(n,h));
+    float a=g.w*g.w, a2=a*a, k=(g.w+1)*(g.w+1)/8;
+    float den=nh*nh*(a2-1)+1;
+    float d=a2/(3.14159265*den*den);
+    float vis=0.25/((nl*(1-k)+k)*(nv*(1-k)+k));
+    float3 f0=mix(float3(.04),m.rgb,m.w);
+    float3 f=f0+(1-f0)*powr(1-h.z,5.f);
+    float3 diff=(1-m.w)*(1-f)*m.rgb/3.14159265;
+    float3 rim=float3(.25,.45,.8)*powr(1-nv,3.f);
+    return float4((diff+d*f*vis)*nl*5+m.rgb*.18+rim,1);
+}
+fragment float4 bloom(V v [[stage_in]], texture2d<float> hdr [[texture(0)]]) {
+    float3 sum=0;
+    int2 xy=int2(v.p.xy);
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++)
+        sum+=max(hdr.read(uint2(clamp(xy+int2(x,y),0,31))).xyz-1.f,0.f);
+    float3 c=hdr.read(uint2(xy)).xyz+sum/9;
+    return float4(c/(1+c),1);
+}
+fragment float4 feedback(V v [[stage_in]], float4 old [[color(0)]]) {
+    return float4(old.rgb*.5+float3(v.p.xy/64,.25),1);
+}

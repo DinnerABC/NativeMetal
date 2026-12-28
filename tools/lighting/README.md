@@ -26,3 +26,18 @@ half multiplication, bitsNormal exercises ordinary half encoding and
 bitsDirect constructs subnormal half values from integer bits. A difference
 in these synthetic shaders cannot identify a game shader without further
 evidence.
+
+The native mode also builds PSOs using MTL4Compiler. The gbuffer draw stores
+normals and materials to separate attachments. The cloth draw samples those
+attachments and evaluates GGX lighting, then bloom applies a neighborhood
+filter and tone mapping. These are serial draws with completed submissions
+between passes. feedback uses two draws in a single encoder. gridBits and
+gridEdge exercise an MSL equivalent of the subnormal product correction.
+Only an actual candidate driver can validate compiled A740 code on device.
+
+The optional inspect.cpp tool uses the existing compiler C ABI for offline
+fragment and compute compilation. It uses the A740 single-sample Tier 2
+configuration without per-draw specialization or linked functions. Keep input
+libraries and generated dumps outside the checkout. The workspace lighting
+entry point accepts a private directory via --samples and reports compilation
+failures separately from the AIR unit suite.
