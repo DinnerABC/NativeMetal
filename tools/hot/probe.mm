@@ -125,6 +125,17 @@ int main(int argc,char**argv){@autoreleasepool{
   CHECK([fault.domain isEqual:MTL4CommandQueueErrorDomain] && fault.code==MTL4CommandQueueErrorInternal);
   printf("PASS rejected batch feedback: %s\n",fault.localizedDescription.UTF8String);
  }
+ if(hot && !replay && getenv("NM_GAME_PSO")){
+  for(NSString *name in @[@"large.metallib",@"small1.metallib",@"small2.metallib"]){
+   @autoreleasepool {
+    uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    auto game=makePSO(name,@"main0");
+    printf("game compile only %s ok=%d time_ms=%.2f\n",name.UTF8String,game!=nil,
+        (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)*1e-6);
+    if(!game)faults++;
+   }
+  }
+ }
  int n=0;
  for(unsigned i=0;i<_dyld_image_count();i++){
   const char *p=_dyld_get_image_name(i);
