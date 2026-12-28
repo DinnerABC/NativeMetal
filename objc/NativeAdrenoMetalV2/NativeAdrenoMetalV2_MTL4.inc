@@ -482,7 +482,9 @@ struct NMV2MTL4SmpBinding {
 // ---------------------------------------------------------------------------
 
 struct NMV2MTL4StageCache {
-    __unsafe_unretained NMV2MTL4ArgumentTable *table = nil;
+    // Keep the last flushed identity alive across intervening setArgumentTable
+    // calls. An allocator can otherwise recycle the address with the same gen.
+    __strong NMV2MTL4ArgumentTable *table = nil;
     uint64_t gen = 0ULL;
     uint64_t bufGen = 0ULL;
     uint64_t texGen = 0ULL;
@@ -553,7 +555,7 @@ static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
     const BOOL doBufs = !sameTable || !table || cache->bufGen != table->_bufGen;
     const BOOL doTexs = !sameTable || !table || cache->texGen != table->_texGen;
     const BOOL doSmps = !sameTable || !table || cache->smpGen != table->_smpGen;
-    cache->table = table;
+    if (!sameTable) cache->table = table;
     cache->gen = table ? table->_gen : 0ULL;
     cache->bufGen = table ? table->_bufGen : 0ULL;
     cache->texGen = table ? table->_texGen : 0ULL;
@@ -1317,7 +1319,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     const BOOL doBufs = !sameTable || !table || cache->bufGen != table->_bufGen;
     const BOOL doTexs = !sameTable || !table || cache->texGen != table->_texGen;
     const BOOL doSmps = !sameTable || !table || cache->smpGen != table->_smpGen;
-    cache->table = table;
+    if (!sameTable) cache->table = table;
     cache->gen = table ? table->_gen : 0ULL;
     cache->bufGen = table ? table->_bufGen : 0ULL;
     cache->texGen = table ? table->_texGen : 0ULL;

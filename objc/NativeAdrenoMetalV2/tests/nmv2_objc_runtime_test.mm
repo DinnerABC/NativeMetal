@@ -8845,6 +8845,21 @@ static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) 
     assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
     assert(csBuf == 0x1u && csTex == 0ULL && csSmp == 0u);
 
+    // An intermediate binding can be replaced without a dispatch. Cache
+    // identity must not alias a recycled object with an equal generation.
+    @autoreleasepool {
+        auto temp = [dev newArgumentTableWithDescriptor:atd error:&err];
+        [temp setAddress:buf1.gpuAddress atIndex:1];
+        [ce setArgumentTable:temp];
+        assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+        assert(csBuf == 2u);
+        [ce setArgumentTable:nil];
+    }
+    auto replacement = [dev newArgumentTableWithDescriptor:atd error:&err];
+    [replacement setAddress:buf0.gpuAddress atIndex:0];
+    [ce setArgumentTable:replacement];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 1u);
     // Unbind compute argument table.
     [ce setArgumentTable:nil];
     assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
