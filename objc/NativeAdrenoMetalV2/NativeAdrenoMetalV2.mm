@@ -44907,6 +44907,12 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     if (nm_v2_is_xr10_mtl_format(format)) return 64;
+    // Buffer views use explicit pitch. Do not impose the 256-byte allocator
+    // pitch on the A740 RGBA8 view path (verified with GPU blit + compute).
+    if (format == MTLPixelFormatRGBA8Unorm) {
+        NMV2DeviceState *st = nm_v2_state((id<MTLDevice>)self);
+        if (st && st->_devInfo.chip_id == NM_ADRENO740_CHIP_ID) return 128;
+    }
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)format);
     return (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, 1);
 }
