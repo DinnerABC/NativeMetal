@@ -8719,6 +8719,18 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
         assert(batch.segments.size() == 1u);
+        // Single-triangle fetch stays fast. A second triangle in the same
+        // draw needs ordered fragment feedback even after a fetch barrier.
+        const uint32_t scReg = GRAS_SC_CNTL(A7XX, .dword = 0u).reg;
+        const uint32_t orderBits = GRAS_SC_CNTL(A7XX, .single_prim_mode = FLUSH_PER_OVERLAP).value;
+        uint32_t sc = 0;
+        assert(last_reg_value(batch.words, scReg, &sc) && (sc & orderBits) == 0u);
+        auto multi = cmds;
+        multi[multi.size() - 2].inline_args[1] = 6ULL << 32;
+        auto orderedBytes = build_batch(as_gen, multi, ress, rels, {}, pl);
+        nm::pm4::SegmentedBatch ordered{};
+        assert(nm::pm4::emit_command_batch(orderedBytes.data(), orderedBytes.size(), as_gen, lim, ordered) == NM_EMIT_OK);
+        assert(last_reg_value(ordered.words, scReg, &sc) && (sc & orderBits) == orderBits);
         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With

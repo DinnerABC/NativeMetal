@@ -2255,6 +2255,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint32_t sc_ux0, sc_uy0, sc_ux1, sc_uy1;
         uint64_t first_fs_va, first_fb_fs_va;
         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
+        bool overlapping_fb;
         bool unsafe_multitile_gmem;
         bool empty_pass_has_other_cmd;
         bool sc_clip_ok;
@@ -2448,6 +2449,20 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     seen_first_draw = true;
                     f.empty_pass_has_other_cmd = true;
                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
+                    // A barrier between draws cannot order two fragments from
+                    // overlapping primitives *within* one programmable blend.
+                    // Indirect counts are unknown until GPU execution.
+                    if (pipe_fb && !f.overlapping_fb) {
+                        const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
+                        const bool direct = indexed || c.opcode == NM_CMD_DRAW_PRIMITIVES;
+                        const uint32_t prim = static_cast<uint32_t>(c.inline_args[indexed ? 1 : 0]);
+                        const uint32_t n = static_cast<uint32_t>(indexed ? c.inline_args[2] : c.inline_args[1] >> 32);
+                        const uint32_t instances = static_cast<uint32_t>(c.inline_args[2] >> (indexed ? 32 : 0));
+                        const uint32_t single = prim == NM_PRIM_POINT_LIST ? 1u :
+                            (prim == NM_PRIM_LINE_STRIP || prim == NM_PRIM_LINE_LIST ? 2u :
+                            (prim == NM_PRIM_LINE_LOOP ? 1u : 3u));
+                        f.overlapping_fb = !direct || n > single || instances > 1u;
+                    }
                     ++f.draws;
                     if (f.sc_clip_ok) {
                         if (!sc_valid) {
@@ -4103,7 +4118,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                           ((cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
                 // inline_args[2] bit 0: framebuffer fetch; bit 1: visibilityResultType == Accumulate.
                 // inline_args[3..4]: visibilityResultBuffer VA & byte length (0 when unused).
-                const bool raster_order_feedback = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK) != 0ULL;
+                bool raster_order_feedback = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK) != 0ULL;
                 const bool oq_vis_accum = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE) != 0ULL;
                 const bool pass_has_uav_writes = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES) != 0ULL;
                 const uint64_t oq_vis_va = cmd.inline_args[3];
@@ -4428,6 +4443,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     }();
                     const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;
                     const PassFacts facts = inspect_pass(ci, hdr.command_count, false, rp.render_width, rp.render_height);
+                    raster_order_feedback |= facts.overlapping_fb;
                     const uint32_t gmem_end_ci = facts.end;
                     uint64_t pending_fb_probe_sig = 0ULL;
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
@@ -6842,7 +6858,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
                             // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
                             // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
-                            const bool gmem_fb_order = raster_order_feedback;
+                            const bool gmem_fb_order = raster_order_feedback || merged.overlapping_fb;
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
