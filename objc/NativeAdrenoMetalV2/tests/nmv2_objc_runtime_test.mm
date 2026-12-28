@@ -975,7 +975,7 @@ static void test_unified_log_errors_and_unsupported_notes_once(id<MTLDevice> dev
 
     NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
     const NSUInteger errLines = nmv2_count_containing(msgs, @"MTLResidencySetDescriptor is nil");
-    const NSUInteger noteLines = nmv2_count_containing(msgs, @"resourceStateCommandEncoder");
+    const NSUInteger noteLines = nmv2_count_containing(msgs, @"unsupported: -[NMV2CommandBuffer resourceStateCommandEncoder]");
     if (errLines != 1 || noteLines != 1) {
         fprintf(stderr, "FAIL: org.unixnu.nativemetal: %lu error lines, %lu unsupported notes (want 1 and 1) of %lu\n",
                 (unsigned long)errLines, (unsigned long)noteLines, (unsigned long)msgs.count);
