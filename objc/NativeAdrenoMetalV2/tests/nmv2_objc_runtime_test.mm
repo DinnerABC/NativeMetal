@@ -73,6 +73,20 @@ extern "C" BOOL nm_v2_test_tier2_smp_slot_in_retire_queue(id devObj, uint32_t sl
 extern "C" BOOL nm_v2_test_tier2_smp_slot_in_free_list(id devObj, uint32_t slot);
 extern "C" uint64_t nm_v2_test_tex_backing_gen(id texObj);
 extern "C" void nm_v2_test_tex_ubwc_vas(id texObj, uint64_t *outRootVa, uint64_t *outPxVa, uint64_t *outFlagVa);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+extern "C" void nm_v2_test_mtl4_flush_render_args(id encObj);
+extern "C" BOOL nm_v2_test_mtl4_render_slot_state(id encObj,
+                                                  uint32_t *outVsBufMask,
+                                                  uint32_t *outFsBufMask,
+                                                  uint64_t *outVsTexMaskLo,
+                                                  uint16_t *outVsSampMask,
+                                                  uint32_t strideSlot,
+                                                  uint32_t *outStride);
+extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
+                                                   uint32_t *outBufMask,
+                                                   uint64_t *outTexMaskLo,
+                                                   uint32_t *outSmpMask);
+#endif
 extern "C" BOOL nm_v2_test_pack_tex_mip_descriptor(id texObj, uint32_t mipLevel,
                                                     uint64_t expectedGen, BOOL checkGen,
                                                     uint32_t outDwords[16]);
@@ -8721,6 +8735,119 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     [q4 removeResidencySet:rset];
     printf("PASS: Metal 4 minimal frontend (queue/allocator/argtable/render/compute+blit/counterheap/compiler)\n");
 }
+
+static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) {
+    NSError *err = nil;
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    assert(alloc != nil);
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    assert(cb4 != nil);
+    [cb4 beginCommandBufferWithAllocator:alloc];
+
+    id<MTLBuffer> buf0 = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf1 = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:[[MTLSamplerDescriptor alloc] init]];
+    assert(buf0 && buf1 && tex && smp);
+
+    MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+    atd.maxBufferBindCount = 4;
+    atd.maxTextureBindCount = 4;
+    atd.maxSamplerStateBindCount = 4;
+    atd.supportAttributeStrides = YES;
+    id<MTL4ArgumentTable> t1 = [dev newArgumentTableWithDescriptor:atd error:&err];
+    id<MTL4ArgumentTable> t2 = [dev newArgumentTableWithDescriptor:atd error:&err];
+    assert(t1 && t2 && err == nil);
+
+    [t1 setAddress:buf0.gpuAddress atIndex:0];
+    [t1 setAddress:buf1.gpuAddress attributeStride:24 atIndex:1];
+    [t1 setTexture:tex.gpuResourceID atIndex:2];
+    [t1 setSamplerState:smp.gpuResourceID atIndex:1];
+
+    [t2 setAddress:buf0.gpuAddress + 64 atIndex:0];
+
+    // 1. Render encoder: bind t1, reset stride 24->0, clear slot, switch to t2, then clear to nil.
+    MTL4RenderPassDescriptor *rp4 = [[MTL4RenderPassDescriptor alloc] init];
+    rp4.colorAttachments[0].texture = tex;
+    rp4.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp4.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp4];
+    assert(re != nil);
+    [re setArgumentTable:t1 atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    nm_v2_test_mtl4_flush_render_args(re);
+
+    uint32_t vsBuf = 0, fsBuf = 0, stride = 0;
+    uint64_t vsTex = 0;
+    uint16_t vsSmp = 0;
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0x3u && fsBuf == 0x3u && vsTex == (1ULL << 2) && vsSmp == (1u << 1) && stride == 24u);
+
+    // Reset dynamic attribute stride on slot 1 back to 0 (static stride).
+    [t1 setAddress:buf1.gpuAddress atIndex:1];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0x3u && stride == 0u);
+
+    // Clear texture slot 2 and sampler slot 1 via zero resourceID.
+    [t1 setTexture:(MTLResourceID){0} atIndex:2];
+    [t1 setSamplerState:(MTLResourceID){0} atIndex:1];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsTex == 0ULL && vsSmp == 0u);
+
+    // Switch to t2 (only binds buffer 0) -> buffer 1 must be unbound.
+    [re setArgumentTable:t2 atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0x1u && fsBuf == 0x1u);
+
+    // Unbind table completely -> all slots cleared.
+    [re setArgumentTable:nil atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    nm_v2_test_mtl4_flush_render_args(re);
+    assert(nm_v2_test_mtl4_render_slot_state(re, &vsBuf, &fsBuf, &vsTex, &vsSmp, 1, &stride));
+    assert(vsBuf == 0u && fsBuf == 0u && vsTex == 0ULL && vsSmp == 0u);
+    [re endEncoding];
+
+    // 2. Compute encoder: bind t1, clear buffer 1, switch to t2, blit-split, and rebind.
+    [t1 setTexture:tex.gpuResourceID atIndex:2];
+    [t1 setSamplerState:smp.gpuResourceID atIndex:1];
+    id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+    assert(ce != nil);
+    [ce setArgumentTable:t1];
+    uint32_t csBuf = 0, csSmp = 0;
+    uint64_t csTex = 0;
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x3u && csTex == (1ULL << 2) && csSmp == (1u << 1));
+
+    // Clear buffer 1 in t1.
+    [t1 setAddress:0 atIndex:1];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x1u && csTex == (1ULL << 2) && csSmp == (1u << 1));
+
+    // Switch to t2 -> texture 2 & sampler 1 must be unbound.
+    [ce setArgumentTable:t2];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x1u && csTex == 0ULL && csSmp == 0u);
+
+    // Blit split must reset cache and rebind t2 on next compute flush.
+    [ce fillBuffer:buf0 range:NSMakeRange(0, 64) value:0xAA];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0x1u && csTex == 0ULL && csSmp == 0u);
+
+    // Unbind compute argument table.
+    [ce setArgumentTable:nil];
+    assert(nm_v2_test_mtl4_flush_compute_args(ce, &csBuf, &csTex, &csSmp));
+    assert(csBuf == 0u && csTex == 0ULL && csSmp == 0u);
+    [ce endEncoding];
+
+    [cb4 endCommandBuffer];
+    printf("PASS: Metal 4 argument table unbinding, stride reset, and compute slot cache\n");
+}
 #endif
 
 
@@ -8735,6 +8862,7 @@ int main() {
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
+        NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
