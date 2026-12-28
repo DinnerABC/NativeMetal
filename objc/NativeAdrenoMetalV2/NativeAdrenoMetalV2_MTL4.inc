@@ -42,6 +42,12 @@ static std::unordered_map<const void *, uint64_t> gNmV2Mtl4RidBySmp;
 static inline void nm_v2_mtl4_register_tex_rid(uint64_t rid, NMV2Texture *tex) {
     if (rid == 0ULL || !tex) return;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
+    // A repeated getter must still detect a resource ID recycled by a different owner.
+    auto current = gNmV2Mtl4TexByRid.find(rid);
+    if (current != gNmV2Mtl4TexByRid.end() && current->second == tex) {
+        os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
+        return;
+    }
     auto oldIt = gNmV2Mtl4RidByTex.find((__bridge const void *)tex);
     if (oldIt != gNmV2Mtl4RidByTex.end() && oldIt->second != rid) {
         auto rev = gNmV2Mtl4TexByRid.find(oldIt->second);
@@ -83,6 +89,12 @@ static inline NMV2Texture *nm_v2_mtl4_lookup_tex_rid(uint64_t rid) {
 static inline void nm_v2_mtl4_register_smp_rid(uint64_t rid, NMV2SamplerState *smp) {
     if (rid == 0ULL || !smp) return;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
+    // A repeated getter must still detect a resource ID recycled by a different owner.
+    auto current = gNmV2Mtl4SmpByRid.find(rid);
+    if (current != gNmV2Mtl4SmpByRid.end() && current->second == smp) {
+        os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
+        return;
+    }
     auto oldIt = gNmV2Mtl4RidBySmp.find((__bridge const void *)smp);
     if (oldIt != gNmV2Mtl4RidBySmp.end() && oldIt->second != rid) {
         auto rev = gNmV2Mtl4SmpByRid.find(oldIt->second);
@@ -213,6 +225,7 @@ static constexpr NSUInteger kNmV2Mtl4MaxTexs = 128u;
 static constexpr NSUInteger kNmV2Mtl4MaxSmps = 16u;
 
 struct NMV2MTL4BufBinding {
+    uint64_t resolvedEpoch = 0ULL;
     uint64_t gpuAddress = 0ULL;
     NSUInteger offset = 0u;
     NSUInteger attributeStride = 0u;
@@ -279,7 +292,8 @@ struct NMV2MTL4SmpBinding {
     NMV2MTL4BufBinding &slot = _buffers[bindingIndex];
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
     if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
-        (gpuAddress == 0ULL || _lastBufEpoch == curEpoch)) return;
+        (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
+    slot.resolvedEpoch = curEpoch;
     slot.gpuAddress = gpuAddress;
     slot.attributeStride = stride;
     if (gpuAddress == 0ULL) {
@@ -949,6 +963,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     __strong NMV2MTL4ArgumentTable *_argTable;
     NSString *_label;
     std::vector<NSUInteger> _tgMem;
+    uint64_t _boundGeneration;
     BOOL _ended;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device
@@ -987,6 +1002,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
     if (!_computeEnc) {
         _computeEnc = [_underlyingCB computeCommandEncoder];
+        _boundGeneration = 0; // A blit split creates a fresh encoder with no bindings.
         if (_label) _computeEnc.label = _label;
         if (_pso) [_computeEnc setComputePipelineState:_pso];
         for (NSUInteger i = 0u; i < _tgMem.size(); ++i) {
@@ -1010,7 +1026,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 }
 
 - (void)_flushComputeArgs:(id<MTLComputeCommandEncoder>)ce {
-    if (!ce || !_argTable) return;
+    if (!ce || !_argTable || _boundGeneration == _argTable->_gen) return;
+    _boundGeneration = _argTable->_gen;
     uint32_t bm = _argTable->_bufMask;
     while (bm) {
         const unsigned i = (unsigned)__builtin_ctz(bm);
@@ -1043,6 +1060,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable {
+    if (argumentTable == _argTable) return;
+    _boundGeneration = 0;
     _argTable = [argumentTable isKindOfClass:[NMV2MTL4ArgumentTable class]]
         ? (NMV2MTL4ArgumentTable *)argumentTable : nil;
 }
@@ -1728,18 +1747,22 @@ struct NMV2MTL4PendingWait {
     // Collect valid underlying CBs first so we can attach the completion handler to the last one
     // BEFORE calling -commit on it.
     std::vector<__strong id<MTLCommandBuffer>> ucbs;
-    ucbs.reserve(count);
+    // Avoid a vector allocation for the normal single-command submission.
+    id<MTLCommandBuffer> single = nil;
+    if (count > 1) ucbs.reserve(count);
     for (NSUInteger i = 0u; i < count; ++i) {
         id<MTL4CommandBuffer> cb4 = commandBuffers[i];
         if (![cb4 isKindOfClass:[NMV2MTL4CommandBuffer class]]) continue;
         NMV2MTL4CommandBuffer *ncb = (NMV2MTL4CommandBuffer *)cb4;
-        if (ncb->_underlyingCB) ucbs.push_back(ncb->_underlyingCB);
+        if (count == 1) single = ncb->_underlyingCB;
+        else if (ncb->_underlyingCB) ucbs.push_back(ncb->_underlyingCB);
     }
 
     // Coalesce any preceding waitForEvent: calls directly onto the first CB (or a tiny CB if empty),
     // eliminating an extra empty kernel submission on every frame.
-    if (!ucbs.empty()) {
-        [self _drainPendingWaitsIntoCB:ucbs.front()];
+    id<MTLCommandBuffer> first = single ?: (ucbs.empty() ? nil : ucbs.front());
+    if (first) {
+        [self _drainPendingWaitsIntoCB:first];
     } else {
         os_unfair_lock_lock(&_lock);
         const bool hasWaits = !_pendingWaits.empty();
@@ -1765,8 +1788,9 @@ struct NMV2MTL4PendingWait {
                     ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, execSel, fb);
                 });
             };
-            if (!ucbs.empty()) {
-                [ucbs.back() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            if (first) {
+                id<MTLCommandBuffer> last = single ?: ucbs.back();
+                [last addCompletedHandler:^(id<MTLCommandBuffer> cb) {
                     fireFeedback(cb.error);
                 }];
             } else {
@@ -1775,6 +1799,7 @@ struct NMV2MTL4PendingWait {
         }
     }
 
+    if (single) [single commit];
     for (id<MTLCommandBuffer> ucb : ucbs) {
         [ucb commit];
     }
