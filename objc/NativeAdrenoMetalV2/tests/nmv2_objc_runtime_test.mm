@@ -8740,6 +8740,16 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     assert(comp != nil && err == nil && comp.device == dev);
     id<MTL4PipelineDataSetSerializer> ser = [dev newPipelineDataSetSerializerWithDescriptor:[[MTL4PipelineDataSetSerializerDescriptor alloc] init]];
     assert(ser != nil);
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    // Refuse phantom success until there is a real writer and reader.
+    assert(![ser serializeAsArchiveAndFlushToURL:url error:&err]);
+    assert(err.code == NSFeatureUnsupportedError);
+    assert(![[NSFileManager defaultManager] fileExistsAtPath:url.path]);
+    err = nil;
+    assert(![dev newArchiveWithURL:url error:&err] && err);
+    err = nil;
+    assert(![ser serializeAsPipelinesScriptWithError:&err] && err);
 
     [q4 removeResidencySet:rset];
     printf("PASS: Metal 4 minimal frontend (queue/allocator/argtable/render/compute+blit/counterheap/compiler)\n");

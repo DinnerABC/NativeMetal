@@ -2577,54 +2577,13 @@ struct NMV2MTL4PendingWait {
 // NMV2MTL4Archive & NMV2MTL4PipelineDataSetSerializer
 // ---------------------------------------------------------------------------
 
-@interface NMV2MTL4Archive : NMV2Object <MTL4Archive> {
-@public
-    __strong id<MTLDevice> _device;
-    NSString *_label;
+// The driver has no persistent MTL4 archive codec yet. A successful
+// flush must produce an archive, and a successful open must validate one.
+static NSError *nm_v2_archive_unavailable(NSString *operation) {
+    return [NSError errorWithDomain:NSCocoaErrorDomain code:NSFeatureUnsupportedError
+        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:
+            @"NativeMetal: Metal 4 %@ is not implemented", operation]}];
 }
-- (instancetype)initWithDevice:(id<MTLDevice>)device;
-@end
-
-@implementation NMV2MTL4Archive
-- (instancetype)initWithDevice:(id<MTLDevice>)device {
-    self = [super init];
-    if (!self) return nil;
-    _device = device;
-    return self;
-}
-- (NSString *)label { return _label; }
-- (void)setLabel:(NSString *)label { _label = [label copy]; }
-- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                                                                        error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
-    return nil;
-}
-- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                                                          dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
-                                                                        error:(NSError **)error {
-    (void)dynamicLinkingDescriptor;
-    return [self newComputePipelineStateWithDescriptor:descriptor error:error];
-}
-- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                                                                      error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
-    return nil;
-}
-- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                                                        dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
-                                                                      error:(NSError **)error {
-    (void)dynamicLinkingDescriptor;
-    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
-}
-- (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
-                                                             error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
-    return nil;
-}
-@end
 
 @interface NMV2MTL4PipelineDataSetSerializer : NMV2Object <MTL4PipelineDataSetSerializer> {
 @public
@@ -2642,12 +2601,12 @@ struct NMV2MTL4PendingWait {
 }
 - (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError **)error {
     (void)url;
-    if (error) *error = nil;
-    return YES;
+    if (error) *error = nm_v2_archive_unavailable(@"archive serialization");
+    return NO;
 }
 - (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError **)error {
-    if (error) *error = nil;
-    return [NSData data];
+    if (error) *error = nm_v2_archive_unavailable(@"pipeline script serialization");
+    return nil;
 }
 @end
 
@@ -3108,7 +3067,8 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
         return nil;
     }
-    return [[NMV2MTL4Archive alloc] initWithDevice:(id<MTLDevice>)self];
+    if (error) *error = nm_v2_archive_unavailable(@"archive loading");
+    return nil;
 }
 
 - (nullable id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor {
