@@ -890,8 +890,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
                    beforeStages:(MTLStages)beforeStages
               visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    if (visibilityOptions == 0) return;
-    [_enc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+    static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
+    const BOOL crossDomain = ((afterQueueStages & (MTLStageDispatch | MTLStageBlit)) != 0) ||
+                             (afterQueueStages == 0);
+    if (visibilityOptions == 0 && !crossDomain) return;
+    const MTLBarrierScope scope = (crossDomain || (afterQueueStages & MTLStageFragment) != 0)
+        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
+        : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+    [_enc memoryBarrierWithScope:scope
                      afterStages:nm_v2_mtl4_to_render_stages(afterQueueStages)
                     beforeStages:nm_v2_mtl4_to_render_stages(beforeStages)];
     _drewSinceBarrier = NO;
@@ -900,8 +906,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 - (void)barrierAfterStages:(MTLStages)afterStages
          beforeQueueStages:(MTLStages)beforeQueueStages
          visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    if (visibilityOptions == 0 || !_drewSinceBarrier) return;
-    [_enc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+    static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
+    if (!_drewSinceBarrier) return;
+    const BOOL crossDomain = ((beforeQueueStages & (MTLStageDispatch | MTLStageBlit)) != 0) ||
+                             (beforeQueueStages == 0);
+    if (visibilityOptions == 0 && !crossDomain) return;
+    const MTLBarrierScope scope = (crossDomain || (afterStages & MTLStageFragment) != 0)
+        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
+        : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+    [_enc memoryBarrierWithScope:scope
                      afterStages:nm_v2_mtl4_to_render_stages(afterStages)
                     beforeStages:nm_v2_mtl4_to_render_stages(beforeQueueStages)];
     _drewSinceBarrier = NO;
@@ -910,8 +923,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 - (void)barrierAfterEncoderStages:(MTLStages)afterEncoderStages
               beforeEncoderStages:(MTLStages)beforeEncoderStages
                 visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
+    static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
     if (visibilityOptions == 0 || !_drewSinceBarrier) return;
-    [_enc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+    const MTLBarrierScope scope = ((afterEncoderStages & MTLStageFragment) != 0)
+        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
+        : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+    [_enc memoryBarrierWithScope:scope
                      afterStages:nm_v2_mtl4_to_render_stages(afterEncoderStages)
                     beforeStages:nm_v2_mtl4_to_render_stages(beforeEncoderStages)];
     _drewSinceBarrier = NO;

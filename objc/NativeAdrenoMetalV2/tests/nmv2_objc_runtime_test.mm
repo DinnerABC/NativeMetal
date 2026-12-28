@@ -8662,6 +8662,7 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     [re setArgumentTable:at atStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
     [re setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}];
     [re setScissorRect:(MTLScissorRect){0, 0, 64, 64}];
+    [re barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
     [re barrierAfterStages:MTLStageVertex beforeQueueStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
     [re writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:ch atIndex:1];
     [re endEncoding];
