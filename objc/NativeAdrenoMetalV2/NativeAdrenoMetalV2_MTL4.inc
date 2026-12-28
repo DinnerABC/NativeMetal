@@ -2288,10 +2288,12 @@ struct NMV2MTL4PendingWait {
     __strong id<MTLDevice> _device;
     __strong id<MTLCommandQueue> _underlyingQueue;
     dispatch_queue_t _feedbackQueue;
+    BOOL _hasCustomFeedbackQueue;
     NSString *_label;
     os_unfair_lock _lock;
     __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
     __strong id<MTLDrawable> _pendingDrawable;
+    std::atomic<bool> _hasPendingWaits;
     std::vector<NMV2MTL4PendingWait> _pendingWaits;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device
@@ -2309,9 +2311,11 @@ struct NMV2MTL4PendingWait {
     _underlyingQueue = underlyingQueue;
     _label = [descriptor.label copy];
     _feedbackQueue = descriptor.feedbackQueue;
+    _hasCustomFeedbackQueue = (_feedbackQueue != nil);
     if (!_feedbackQueue) _feedbackQueue = dispatch_queue_create("org.unixnu.nativemetal.mtl4.feedback", DISPATCH_QUEUE_SERIAL);
     _lock = OS_UNFAIR_LOCK_INIT;
     _residencySets = [[NSMutableArray alloc] init];
+    _hasPendingWaits.store(false, std::memory_order_relaxed);
     return self;
 }
 
@@ -2319,10 +2323,12 @@ struct NMV2MTL4PendingWait {
 - (NSString *)label { return _label; }
 
 - (void)_drainPendingWaitsIntoCB:(id<MTLCommandBuffer>)cb {
+    if (__builtin_expect(!_hasPendingWaits.load(std::memory_order_acquire), 1)) return;
     std::vector<NMV2MTL4PendingWait> waits;
     os_unfair_lock_lock(&_lock);
     if (!_pendingWaits.empty()) {
         waits.swap(_pendingWaits);
+        _hasPendingWaits.store(false, std::memory_order_release);
     }
     os_unfair_lock_unlock(&_lock);
     for (const auto &w : waits) {
@@ -2333,12 +2339,11 @@ struct NMV2MTL4PendingWait {
 - (void)_commitBuffers:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])commandBuffers
                  count:(NSUInteger)count
                options:(MTL4CommitOptions * _Nullable)options {
+    static const SEL sGetDispSel = sel_registerName("commitFeedbackDispatch");
+    static const SEL sExecSel = sel_registerName("executeBlocksWithCommitFeedback:");
     id fbDispatch = nil;
-    if (options) {
-        SEL getDispSel = sel_registerName("commitFeedbackDispatch");
-        if ([options respondsToSelector:getDispSel]) {
-            fbDispatch = ((id (*)(id, SEL))objc_msgSend)(options, getDispSel);
-        }
+    if (options && [options respondsToSelector:sGetDispSel]) {
+        fbDispatch = ((id (*)(id, SEL))objc_msgSend)(options, sGetDispSel);
     }
 
     // Collect valid underlying CBs first so we can attach the completion handler to the last one
@@ -2361,40 +2366,50 @@ struct NMV2MTL4PendingWait {
     // eliminating an extra empty kernel submission on every frame.
     id<MTLCommandBuffer> first = single ?: (ucbs.empty() ? nil : ucbs.front());
     if (first) {
-        [self _drainPendingWaitsIntoCB:first];
-    } else {
-        os_unfair_lock_lock(&_lock);
-        const bool hasWaits = !_pendingWaits.empty();
-        os_unfair_lock_unlock(&_lock);
-        if (hasWaits) {
-            id<MTLCommandBuffer> wcb = [_underlyingQueue commandBuffer];
-            [self _drainPendingWaitsIntoCB:wcb];
-            [wcb commit];
+        if (__builtin_expect(_hasPendingWaits.load(std::memory_order_acquire), 0)) {
+            [self _drainPendingWaitsIntoCB:first];
         }
+    } else if (_hasPendingWaits.load(std::memory_order_acquire)) {
+        id<MTLCommandBuffer> wcb = [_underlyingQueue commandBuffer];
+        [self _drainPendingWaitsIntoCB:wcb];
+        [wcb commit];
     }
 
-    if (fbDispatch) {
-        SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
-        if ([fbDispatch respondsToSelector:execSel]) {
-            dispatch_queue_t fbq = _feedbackQueue;
-            const CFTimeInterval startT = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
-            void (^fireFeedback)(NSError *) = ^(NSError *err) {
-                NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
-                fb->_error = err;
-                fb->_gpuStartTime = startT;
-                fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
-                dispatch_async(fbq, ^{
-                    ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, execSel, fb);
-                });
-            };
-            if (first) {
-                id<MTLCommandBuffer> last = single ?: ucbs.back();
+    if (fbDispatch && [fbDispatch respondsToSelector:sExecSel]) {
+        const CFTimeInterval startT = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+        if (first) {
+            id<MTLCommandBuffer> last = single ?: ucbs.back();
+            if (_hasCustomFeedbackQueue) {
+                dispatch_queue_t fbq = _feedbackQueue;
                 [last addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                    fireFeedback(cb.error);
+                    NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
+                    fb->_error = cb.error;
+                    fb->_gpuStartTime = startT;
+                    fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+                    dispatch_async(fbq, ^{
+                        ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
+                    });
                 }];
             } else {
-                fireFeedback(nil);
+                // Default path: NMV2CommandBuffer completion handler already runs asynchronously
+                // on its internal serial completion queue; avoid a redundant second GCD hop.
+                [last addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                    NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
+                    fb->_error = cb.error;
+                    fb->_gpuStartTime = startT;
+                    fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+                    ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
+                }];
             }
+        } else {
+            dispatch_queue_t fbq = _feedbackQueue;
+            NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
+            fb->_error = nil;
+            fb->_gpuStartTime = startT;
+            fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+            dispatch_async(fbq, ^{
+                ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
+            });
         }
     }
 
@@ -2426,6 +2441,7 @@ struct NMV2MTL4PendingWait {
     if (!event) return;
     os_unfair_lock_lock(&_lock);
     _pendingWaits.push_back(NMV2MTL4PendingWait{event, value});
+    _hasPendingWaits.store(true, std::memory_order_release);
     os_unfair_lock_unlock(&_lock);
 }
 
