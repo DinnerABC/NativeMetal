@@ -531,7 +531,300 @@ struct NMV2MTL4StageCache {
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                  commandBuffer:(NMV2MTL4CommandBuffer *)cmdBuf
                     underlying:(id<MTLRenderCommandEncoder>)enc;
+- (void)_resetForCommandBuffer:(NMV2MTL4CommandBuffer *)cmdBuf
+                    underlying:(id<MTLRenderCommandEncoder>)enc;
 @end
+
+static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
+                                                NMV2RenderCommandEncoder *re,
+                                                NMV2MTL4ArgumentTable *table,
+                                                NMV2MTL4StageCache *cache,
+                                                BOOL isFrag) {
+    if (!enc) return;
+    const BOOL sameTable = (cache->table == table);
+    if (!table) {
+        if (sameTable && cache->bufMask == 0u &&
+            cache->texMask[0] == 0ULL && cache->texMask[1] == 0ULL && cache->smpMask == 0u) {
+            return;
+        }
+    } else if (sameTable && cache->gen == table->_gen) {
+        return;
+    }
+    const BOOL doBufs = !sameTable || !table || cache->bufGen != table->_bufGen;
+    const BOOL doTexs = !sameTable || !table || cache->texGen != table->_texGen;
+    const BOOL doSmps = !sameTable || !table || cache->smpGen != table->_smpGen;
+    cache->table = table;
+    cache->gen = table ? table->_gen : 0ULL;
+    cache->bufGen = table ? table->_bufGen : 0ULL;
+    cache->texGen = table ? table->_texGen : 0ULL;
+    cache->smpGen = table ? table->_smpGen : 0ULL;
+
+    NMV2RenderSlotTable *slots = (re && !re->_ended) ? re->_slots : nullptr;
+    NMV2CommandBuffer *ucb = re ? re->_cmdBuf : nil;
+
+    if (doBufs) {
+        auto unbindBuf = [&](unsigned i) {
+            cache->bufAddr[i] = 0ULL;
+            cache->bufStride[i] = 0u;
+            cache->bufMask &= ~(1u << i);
+            if (slots && i < kNMV2MaxComputeBufferSlots) {
+                const uint32_t bit = 1u << i;
+                if (isFrag) {
+                    if (slots->fragmentTransientBuffers[i]) slots->fragmentTransientBuffers[i] = nil;
+                    slots->fragmentBuffers[i] = nil;
+                    slots->fragmentOffsets[i] = 0ULL;
+                    slots->fragmentSizes[i] = 0ULL;
+                    re->_fsBufMask &= ~bit;
+                    re->_fsDirtyBufMask |= bit;
+                    re->_fsDirectUboDirtyBufMask |= bit;
+                } else {
+                    if (slots->vertexTransientBuffers[i]) slots->vertexTransientBuffers[i] = nil;
+                    slots->vertexBuffers[i] = nil;
+                    slots->vertexOffsets[i] = 0ULL;
+                    slots->vertexSizes[i] = 0ULL;
+                    slots->vertexAttributeStrides[i] = 0u;
+                    re->_vsBufMask &= ~bit;
+                    re->_vsDirtyVbSlotMask |= bit;
+                    re->_vsDirtyBufMask |= bit;
+                    re->_vsDirectUboDirtyBufMask |= bit;
+                }
+            } else if (isFrag) {
+                [enc setFragmentBuffer:nil offset:0u atIndex:i];
+            } else {
+                [enc setVertexBuffer:nil offset:0u atIndex:i];
+            }
+        };
+
+        const uint32_t targetBufMask = table ? table->_bufMask : 0u;
+        uint32_t clearBufs = cache->bufMask & ~targetBufMask;
+        while (clearBufs) {
+            const unsigned i = (unsigned)__builtin_ctz(clearBufs);
+            clearBufs &= clearBufs - 1u;
+            unbindBuf(i);
+        }
+
+        uint32_t bm = targetBufMask;
+        while (bm) {
+            const unsigned i = (unsigned)__builtin_ctz(bm);
+            bm &= bm - 1u;
+            const NMV2MTL4BufBinding &b = table->_buffers[i];
+            NMV2Buffer *buf = b.cachedBuf;
+            if (!buf) {
+                if (cache->bufMask & (1u << i)) unbindBuf(i);
+                continue;
+            }
+            if ((cache->bufMask & (1u << i)) &&
+                cache->bufAddr[i] == b.gpuAddress && cache->bufStride[i] == b.attributeStride) {
+                continue;
+            }
+            const NSUInteger prevStride = cache->bufStride[i];
+            cache->bufAddr[i] = b.gpuAddress;
+            cache->bufStride[i] = b.attributeStride;
+            cache->bufMask |= (1u << i);
+            if (slots && i < kNMV2MaxComputeBufferSlots && b.offset <= buf->_length) {
+                const uint32_t bit = 1u << i;
+                const uint64_t newSize = (uint64_t)(buf->_length - b.offset);
+                if (isFrag) {
+                    if (slots->fragmentBuffers[i] == buf && !slots->fragmentTransientBuffers[i]) {
+                        slots->fragmentOffsets[i] = (uint64_t)b.offset;
+                        slots->fragmentSizes[i] = newSize;
+                        re->_fsBufMask |= bit;
+                        re->_fsDirtyBufMask |= bit;
+                        re->_fsDirectUboDirtyBufMask |= bit;
+                    } else {
+                        if (slots->fragmentTransientBuffers[i]) slots->fragmentTransientBuffers[i] = nil;
+                        slots->fragmentBuffers[i] = buf;
+                        slots->fragmentOffsets[i] = (uint64_t)b.offset;
+                        slots->fragmentSizes[i] = newSize;
+                        re->_fsBufMask |= bit;
+                        re->_fsDirtyBufMask |= bit;
+                        re->_fsDirectUboDirtyBufMask |= bit;
+                        nm_v2_cb_retain_fast(ucb, buf);
+                    }
+                } else {
+                    if (slots->vertexBuffers[i] == buf && !slots->vertexTransientBuffers[i]) {
+                        slots->vertexOffsets[i] = (uint64_t)b.offset;
+                        slots->vertexSizes[i] = newSize;
+                        slots->vertexAttributeStrides[i] = (uint32_t)b.attributeStride;
+                        re->_vsBufMask |= bit;
+                        re->_vsDirtyVbSlotMask |= bit;
+                        re->_vsDirtyBufMask |= bit;
+                        re->_vsDirectUboDirtyBufMask |= bit;
+                    } else {
+                        if (slots->vertexTransientBuffers[i]) slots->vertexTransientBuffers[i] = nil;
+                        slots->vertexBuffers[i] = buf;
+                        slots->vertexOffsets[i] = (uint64_t)b.offset;
+                        slots->vertexSizes[i] = newSize;
+                        slots->vertexAttributeStrides[i] = (uint32_t)b.attributeStride;
+                        re->_vsBufMask |= bit;
+                        re->_vsDirtyVbSlotMask |= bit;
+                        re->_vsDirtyBufMask |= bit;
+                        re->_vsDirectUboDirtyBufMask |= bit;
+                        nm_v2_cb_retain_fast(ucb, buf);
+                    }
+                }
+            } else if (isFrag) {
+                [enc setFragmentBuffer:buf offset:b.offset atIndex:i];
+            } else if (b.attributeStride > 0u || prevStride > 0u) {
+                [enc setVertexBuffer:buf
+                              offset:b.offset
+                     attributeStride:(b.attributeStride > 0u ? b.attributeStride : MTLAttributeStrideStatic)
+                             atIndex:i];
+            } else {
+                [enc setVertexBuffer:buf offset:b.offset atIndex:i];
+            }
+        }
+    }
+
+    if (doTexs) {
+        auto unbindTex = [&](unsigned i) {
+            const unsigned w = i >> 6;
+            const uint64_t bit = 1ULL << (i & 63u);
+            cache->texRid[i] = 0ULL;
+            cache->texMask[w] &= ~bit;
+            if (slots && i < kNMV2MaxTextureSlots) {
+                if (isFrag) {
+                    slots->fragmentTextures[i] = nil;
+                    if (i < 64u) re->_fsTexMaskLo &= ~bit;
+                    else re->_fsTexMaskHi &= ~bit;
+                    re->_fsBindlessDirty = YES;
+                } else {
+                    slots->vertexTextures[i] = nil;
+                    if (i < 64u) re->_vsTexMaskLo &= ~bit;
+                    else re->_vsTexMaskHi &= ~bit;
+                    re->_vsBindlessDirty = YES;
+                }
+            } else if (isFrag) {
+                [enc setFragmentTexture:nil atIndex:i];
+            } else {
+                [enc setVertexTexture:nil atIndex:i];
+            }
+        };
+
+        for (unsigned w = 0u; w < 2u; ++w) {
+            const uint64_t targetTexMask = table ? table->_texMask[w] : 0ULL;
+            uint64_t clearTexs = cache->texMask[w] & ~targetTexMask;
+            while (clearTexs) {
+                const unsigned bit = (unsigned)__builtin_ctzll(clearTexs);
+                clearTexs &= clearTexs - 1ULL;
+                unbindTex((w << 6) | bit);
+            }
+            uint64_t tm = targetTexMask;
+            while (tm) {
+                const unsigned bit = (unsigned)__builtin_ctzll(tm);
+                tm &= tm - 1ULL;
+                const unsigned i = (w << 6) | bit;
+                const uint64_t maskBit = 1ULL << bit;
+                const NMV2MTL4TexBinding &t = table->_textures[i];
+                NMV2Texture *tex = t.cachedTex;
+                if (!tex) {
+                    if (cache->texMask[w] & maskBit) unbindTex(i);
+                    continue;
+                }
+                if ((cache->texMask[w] & maskBit) && cache->texRid[i] == t.rid) continue;
+                cache->texRid[i] = t.rid;
+                cache->texMask[w] |= maskBit;
+                if (slots && i < kNMV2MaxTextureSlots) {
+                    if (__builtin_expect(tex->_hasIosurfaceBacking, 0) && ucb) {
+                        [ucb _recordLinearAnchorUse:tex];
+                    }
+                    if (__builtin_expect(tex->_ycbcrSourceTex != nil, 0)) {
+                        nm_v2_refresh_ycbcr_rgb_texture(tex, ucb);
+                    }
+                    if (isFrag) {
+                        slots->fragmentTextures[i] = tex;
+                        if (i < 64u) re->_fsTexMaskLo |= maskBit;
+                        else re->_fsTexMaskHi |= maskBit;
+                        re->_fsBindlessDirty = YES;
+                    } else {
+                        slots->vertexTextures[i] = tex;
+                        if (i < 64u) re->_vsTexMaskLo |= maskBit;
+                        else re->_vsTexMaskHi |= maskBit;
+                        re->_vsBindlessDirty = YES;
+                    }
+                    nm_v2_cb_retain_fast(ucb, tex);
+                } else if (isFrag) {
+                    [enc setFragmentTexture:tex atIndex:i];
+                } else {
+                    [enc setVertexTexture:tex atIndex:i];
+                }
+            }
+        }
+    }
+
+    if (doSmps) {
+        auto unbindSmp = [&](unsigned i) {
+            cache->smpRid[i] = 0ULL;
+            cache->smpMask &= ~(1u << i);
+            if (slots && i < kNMV2MaxSamplerSlots) {
+                const uint16_t sbit = (uint16_t)(1u << i);
+                if (isFrag) {
+                    slots->fragmentSamplers[i] = nil;
+                    re->_fsSampMask &= (uint16_t)~sbit;
+                    re->_fsBindlessDirty = YES;
+                } else {
+                    slots->vertexSamplers[i] = nil;
+                    re->_vsSampMask &= (uint16_t)~sbit;
+                    re->_vsBindlessDirty = YES;
+                }
+            } else if (isFrag) {
+                [enc setFragmentSamplerState:nil atIndex:i];
+            } else {
+                [enc setVertexSamplerState:nil atIndex:i];
+            }
+        };
+
+        const uint32_t targetSmpMask = table ? table->_smpMask : 0u;
+        uint32_t clearSmps = cache->smpMask & ~targetSmpMask;
+        while (clearSmps) {
+            const unsigned i = (unsigned)__builtin_ctz(clearSmps);
+            clearSmps &= clearSmps - 1u;
+            unbindSmp(i);
+        }
+
+        uint32_t sm = targetSmpMask;
+        while (sm) {
+            const unsigned i = (unsigned)__builtin_ctz(sm);
+            sm &= sm - 1u;
+            const NMV2MTL4SmpBinding &s = table->_samplers[i];
+            NMV2SamplerState *smp = s.cachedSmp;
+            if (!smp) {
+                if (cache->smpMask & (1u << i)) unbindSmp(i);
+                continue;
+            }
+            if ((cache->smpMask & (1u << i)) && cache->smpRid[i] == s.rid) continue;
+            cache->smpRid[i] = s.rid;
+            cache->smpMask |= (1u << i);
+            if (slots && i < kNMV2MaxSamplerSlots) {
+                const uint16_t sbit = (uint16_t)(1u << i);
+                if (isFrag) {
+                    slots->fragmentSamplers[i] = smp;
+                    re->_fsSampMask |= sbit;
+                    re->_fsBindlessDirty = YES;
+                } else {
+                    slots->vertexSamplers[i] = smp;
+                    re->_vsSampMask |= sbit;
+                    re->_vsBindlessDirty = YES;
+                }
+                nm_v2_cb_retain_fast(ucb, smp);
+            } else if (isFrag) {
+                [enc setFragmentSamplerState:smp atIndex:i];
+            } else {
+                [enc setVertexSamplerState:smp atIndex:i];
+            }
+        }
+    }
+}
+
+static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *self) {
+    if (self->_vt || self->_vCache.table) {
+        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, &self->_vCache, NO);
+    }
+    if (self->_ft || self->_fCache.table) {
+        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, &self->_fCache, YES);
+    }
+    self->_drewSinceBarrier = YES;
+}
 
 @implementation NMV2MTL4RenderCommandEncoder
 - (instancetype)initWithDevice:(id<MTLDevice>)device
@@ -541,16 +834,28 @@ struct NMV2MTL4StageCache {
     if (!self) return nil;
     _device = device;
     _devState = nm_v2_state(device);
+    [self _resetForCommandBuffer:cmdBuf underlying:enc];
+    return self;
+}
+
+- (void)_resetForCommandBuffer:(NMV2MTL4CommandBuffer *)cmdBuf
+                    underlying:(id<MTLRenderCommandEncoder>)enc {
     _cmdBuf = cmdBuf;
     _enc = enc;
     _rawEnc = [enc isKindOfClass:[NMV2RenderCommandEncoder class]]
         ? (NMV2RenderCommandEncoder *)enc : nil;
+    _label = nil;
+    _vt = nil;
+    _ft = nil;
+    _tt = nil;
+    _vCache.reset();
+    _fCache.reset();
     _lastIdxEpoch = 0ULL;
     _lastIdxBaseVa = 0ULL;
     _lastIdxEndVa = 0ULL;
     _lastIdxBuf = nil;
     _drewSinceBarrier = NO;
-    return self;
+    _ended = NO;
 }
 
 - (NSString *)label { return _label; }
@@ -580,259 +885,8 @@ struct NMV2MTL4StageCache {
     return buf;
 }
 
-- (void)_bindTable:(NMV2MTL4ArgumentTable *)table
-             cache:(NMV2MTL4StageCache *)cache
-        isFragment:(BOOL)isFrag {
-    if (!_enc) return;
-    if (!table) {
-        if (cache->table == nil && cache->bufMask == 0u &&
-            cache->texMask[0] == 0ULL && cache->texMask[1] == 0ULL && cache->smpMask == 0u) {
-            return;
-        }
-    } else if (cache->table == table && cache->gen == table->_gen) {
-        return;
-    }
-    cache->table = table;
-    cache->gen = table ? table->_gen : 0ULL;
-
-    // Fast path: write directly into NMV2RenderCommandEncoder->_slots in C++ (zero objc_msgSend per slot).
-    NMV2RenderCommandEncoder *re = _rawEnc;
-    NMV2RenderSlotTable *slots = (re && !re->_ended) ? re->_slots : nullptr;
-    NMV2CommandBuffer *ucb = re ? re->_cmdBuf : nil;
-
-    auto unbindBuf = [&](unsigned i) {
-        cache->bufAddr[i] = 0ULL;
-        cache->bufStride[i] = 0u;
-        cache->bufMask &= ~(1u << i);
-        if (slots && i < kNMV2MaxComputeBufferSlots) {
-            const uint32_t bit = 1u << i;
-            if (isFrag) {
-                slots->fragmentTransientBuffers[i] = nil;
-                slots->fragmentBuffers[i] = nil;
-                slots->fragmentOffsets[i] = 0ULL;
-                slots->fragmentSizes[i] = 0ULL;
-                re->_fsBufMask &= ~bit;
-                re->_fsDirtyBufMask |= bit;
-                re->_fsDirectUboDirtyBufMask |= bit;
-            } else {
-                slots->vertexTransientBuffers[i] = nil;
-                slots->vertexBuffers[i] = nil;
-                slots->vertexOffsets[i] = 0ULL;
-                slots->vertexSizes[i] = 0ULL;
-                slots->vertexAttributeStrides[i] = 0u;
-                re->_vsBufMask &= ~bit;
-                re->_vsDirtyVbSlotMask |= bit;
-                re->_vsDirtyBufMask |= bit;
-                re->_vsDirectUboDirtyBufMask |= bit;
-            }
-        } else if (isFrag) {
-            [_enc setFragmentBuffer:nil offset:0u atIndex:i];
-        } else {
-            [_enc setVertexBuffer:nil offset:0u atIndex:i];
-        }
-    };
-
-    const uint32_t targetBufMask = table ? table->_bufMask : 0u;
-    uint32_t clearBufs = cache->bufMask & ~targetBufMask;
-    while (clearBufs) {
-        const unsigned i = (unsigned)__builtin_ctz(clearBufs);
-        clearBufs &= clearBufs - 1u;
-        unbindBuf(i);
-    }
-
-    uint32_t bm = targetBufMask;
-    while (bm) {
-        const unsigned i = (unsigned)__builtin_ctz(bm);
-        bm &= bm - 1u;
-        const NMV2MTL4BufBinding &b = table->_buffers[i];
-        NMV2Buffer *buf = b.cachedBuf;
-        if (!buf) {
-            if (cache->bufMask & (1u << i)) unbindBuf(i);
-            continue;
-        }
-        if ((cache->bufMask & (1u << i)) &&
-            cache->bufAddr[i] == b.gpuAddress && cache->bufStride[i] == b.attributeStride) {
-            continue;
-        }
-        const NSUInteger prevStride = cache->bufStride[i];
-        cache->bufAddr[i] = b.gpuAddress;
-        cache->bufStride[i] = b.attributeStride;
-        cache->bufMask |= (1u << i);
-        if (slots && i < kNMV2MaxComputeBufferSlots && b.offset <= buf->_length) {
-            const uint32_t bit = 1u << i;
-            const uint64_t newSize = (uint64_t)(buf->_length - b.offset);
-            if (isFrag) {
-                slots->fragmentTransientBuffers[i] = nil;
-                slots->fragmentBuffers[i] = buf;
-                slots->fragmentOffsets[i] = (uint64_t)b.offset;
-                slots->fragmentSizes[i] = newSize;
-                re->_fsBufMask |= bit;
-                re->_fsDirtyBufMask |= bit;
-                re->_fsDirectUboDirtyBufMask |= bit;
-            } else {
-                slots->vertexTransientBuffers[i] = nil;
-                slots->vertexBuffers[i] = buf;
-                slots->vertexOffsets[i] = (uint64_t)b.offset;
-                slots->vertexSizes[i] = newSize;
-                slots->vertexAttributeStrides[i] = (uint32_t)b.attributeStride;
-                re->_vsBufMask |= bit;
-                re->_vsDirtyVbSlotMask |= bit;
-                re->_vsDirtyBufMask |= bit;
-                re->_vsDirectUboDirtyBufMask |= bit;
-            }
-            nm_v2_cb_retain_fast(ucb, buf);
-        } else if (isFrag) {
-            [_enc setFragmentBuffer:buf offset:b.offset atIndex:i];
-        } else if (b.attributeStride > 0u || prevStride > 0u) {
-            [_enc setVertexBuffer:buf
-                           offset:b.offset
-                  attributeStride:(b.attributeStride > 0u ? b.attributeStride : MTLAttributeStrideStatic)
-                          atIndex:i];
-        } else {
-            [_enc setVertexBuffer:buf offset:b.offset atIndex:i];
-        }
-    }
-
-    auto unbindTex = [&](unsigned i) {
-        const unsigned w = i >> 6;
-        const uint64_t bit = 1ULL << (i & 63u);
-        cache->texRid[i] = 0ULL;
-        cache->texMask[w] &= ~bit;
-        if (slots && i < kNMV2MaxTextureSlots) {
-            if (isFrag) {
-                slots->fragmentTextures[i] = nil;
-                if (i < 64u) re->_fsTexMaskLo &= ~bit;
-                else re->_fsTexMaskHi &= ~bit;
-                re->_fsBindlessDirty = YES;
-            } else {
-                slots->vertexTextures[i] = nil;
-                if (i < 64u) re->_vsTexMaskLo &= ~bit;
-                else re->_vsTexMaskHi &= ~bit;
-                re->_vsBindlessDirty = YES;
-            }
-        } else if (isFrag) {
-            [_enc setFragmentTexture:nil atIndex:i];
-        } else {
-            [_enc setVertexTexture:nil atIndex:i];
-        }
-    };
-
-    for (unsigned w = 0u; w < 2u; ++w) {
-        const uint64_t targetTexMask = table ? table->_texMask[w] : 0ULL;
-        uint64_t clearTexs = cache->texMask[w] & ~targetTexMask;
-        while (clearTexs) {
-            const unsigned bit = (unsigned)__builtin_ctzll(clearTexs);
-            clearTexs &= clearTexs - 1ULL;
-            unbindTex((w << 6) | bit);
-        }
-        uint64_t tm = targetTexMask;
-        while (tm) {
-            const unsigned bit = (unsigned)__builtin_ctzll(tm);
-            tm &= tm - 1ULL;
-            const unsigned i = (w << 6) | bit;
-            const uint64_t maskBit = 1ULL << bit;
-            const NMV2MTL4TexBinding &t = table->_textures[i];
-            NMV2Texture *tex = t.cachedTex;
-            if (!tex) {
-                if (cache->texMask[w] & maskBit) unbindTex(i);
-                continue;
-            }
-            if ((cache->texMask[w] & maskBit) && cache->texRid[i] == t.rid) continue;
-            cache->texRid[i] = t.rid;
-            cache->texMask[w] |= maskBit;
-            if (slots && i < kNMV2MaxTextureSlots) {
-                if (__builtin_expect(tex->_hasIosurfaceBacking, 0) && ucb) {
-                    [ucb _recordLinearAnchorUse:tex];
-                }
-                if (__builtin_expect(tex->_ycbcrSourceTex != nil, 0)) {
-                    nm_v2_refresh_ycbcr_rgb_texture(tex, ucb);
-                }
-                if (isFrag) {
-                    slots->fragmentTextures[i] = tex;
-                    if (i < 64u) re->_fsTexMaskLo |= maskBit;
-                    else re->_fsTexMaskHi |= maskBit;
-                    re->_fsBindlessDirty = YES;
-                } else {
-                    slots->vertexTextures[i] = tex;
-                    if (i < 64u) re->_vsTexMaskLo |= maskBit;
-                    else re->_vsTexMaskHi |= maskBit;
-                    re->_vsBindlessDirty = YES;
-                }
-                nm_v2_cb_retain_fast(ucb, tex);
-            } else if (isFrag) {
-                [_enc setFragmentTexture:tex atIndex:i];
-            } else {
-                [_enc setVertexTexture:tex atIndex:i];
-            }
-        }
-    }
-
-    auto unbindSmp = [&](unsigned i) {
-        cache->smpRid[i] = 0ULL;
-        cache->smpMask &= ~(1u << i);
-        if (slots && i < kNMV2MaxSamplerSlots) {
-            const uint16_t sbit = (uint16_t)(1u << i);
-            if (isFrag) {
-                slots->fragmentSamplers[i] = nil;
-                re->_fsSampMask &= (uint16_t)~sbit;
-                re->_fsBindlessDirty = YES;
-            } else {
-                slots->vertexSamplers[i] = nil;
-                re->_vsSampMask &= (uint16_t)~sbit;
-                re->_vsBindlessDirty = YES;
-            }
-        } else if (isFrag) {
-            [_enc setFragmentSamplerState:nil atIndex:i];
-        } else {
-            [_enc setVertexSamplerState:nil atIndex:i];
-        }
-    };
-
-    const uint32_t targetSmpMask = table ? table->_smpMask : 0u;
-    uint32_t clearSmps = cache->smpMask & ~targetSmpMask;
-    while (clearSmps) {
-        const unsigned i = (unsigned)__builtin_ctz(clearSmps);
-        clearSmps &= clearSmps - 1u;
-        unbindSmp(i);
-    }
-
-    uint32_t sm = targetSmpMask;
-    while (sm) {
-        const unsigned i = (unsigned)__builtin_ctz(sm);
-        sm &= sm - 1u;
-        const NMV2MTL4SmpBinding &s = table->_samplers[i];
-        NMV2SamplerState *smp = s.cachedSmp;
-        if (!smp) {
-            if (cache->smpMask & (1u << i)) unbindSmp(i);
-            continue;
-        }
-        if ((cache->smpMask & (1u << i)) && cache->smpRid[i] == s.rid) continue;
-        cache->smpRid[i] = s.rid;
-        cache->smpMask |= (1u << i);
-        if (slots && i < kNMV2MaxSamplerSlots) {
-            const uint16_t sbit = (uint16_t)(1u << i);
-            if (isFrag) {
-                slots->fragmentSamplers[i] = smp;
-                re->_fsSampMask |= sbit;
-                re->_fsBindlessDirty = YES;
-            } else {
-                slots->vertexSamplers[i] = smp;
-                re->_vsSampMask |= sbit;
-                re->_vsBindlessDirty = YES;
-            }
-            nm_v2_cb_retain_fast(ucb, smp);
-        } else if (isFrag) {
-            [_enc setFragmentSamplerState:smp atIndex:i];
-        } else {
-            [_enc setVertexSamplerState:smp atIndex:i];
-        }
-    }
-}
-
 - (void)_flushArgumentTables {
-    [self _bindTable:_vt cache:&_vCache isFragment:NO];
-    [self _bindTable:_ft cache:&_fCache isFragment:YES];
-    _drewSinceBarrier = YES;
+    nm_v2_mtl4_flush_render_tables(self);
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable atStages:(MTLRenderStages)stages {
@@ -905,7 +959,7 @@ struct NMV2MTL4StageCache {
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount {
     if (vertexCount == 0u) return;
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     [_enc drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount];
 }
 
@@ -914,7 +968,7 @@ struct NMV2MTL4StageCache {
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount {
     if (vertexCount == 0u || instanceCount == 0u) return;
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     [_enc drawPrimitives:primitiveType
              vertexStart:vertexStart
              vertexCount:vertexCount
@@ -927,7 +981,7 @@ struct NMV2MTL4StageCache {
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
     if (vertexCount == 0u || instanceCount == 0u) return;
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     [_enc drawPrimitives:primitiveType
              vertexStart:vertexStart
              vertexCount:vertexCount
@@ -936,7 +990,7 @@ struct NMV2MTL4StageCache {
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(MTLGPUAddress)indirectBuffer {
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indirectBuffer outOffset:&off];
     if (buf) {
@@ -951,7 +1005,7 @@ struct NMV2MTL4StageCache {
             indexBufferLength:(NSUInteger)indexBufferLength {
     (void)indexBufferLength;
     if (indexCount == 0u) return;
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
     if (buf) {
@@ -971,7 +1025,7 @@ struct NMV2MTL4StageCache {
                 instanceCount:(NSUInteger)instanceCount {
     (void)indexBufferLength;
     if (indexCount == 0u || instanceCount == 0u) return;
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
     if (buf) {
@@ -994,7 +1048,7 @@ struct NMV2MTL4StageCache {
                  baseInstance:(NSUInteger)baseInstance {
     (void)indexBufferLength;
     if (indexCount == 0u || instanceCount == 0u) return;
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
     if (buf) {
@@ -1015,7 +1069,7 @@ struct NMV2MTL4StageCache {
             indexBufferLength:(NSUInteger)indexBufferLength
                indirectBuffer:(MTLGPUAddress)indirectBuffer {
     (void)indexBufferLength;
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger idxOff = 0u, indOff = 0u;
     NMV2Buffer *idxBuf = [self _resolveDrawBuf:indexBuffer outOffset:&idxOff];
     NMV2Buffer *indBuf = [self _resolveDrawBuf:indirectBuffer outOffset:&indOff];
@@ -1166,6 +1220,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                  commandBuffer:(NMV2MTL4CommandBuffer *)cmdBuf
                   underlyingCB:(id<MTLCommandBuffer>)underlyingCB;
+- (void)_resetForCommandBuffer:(NMV2MTL4CommandBuffer *)cmdBuf
+                  underlyingCB:(id<MTLCommandBuffer>)underlyingCB;
 @end
 
 @implementation NMV2MTL4ComputeCommandEncoder
@@ -1175,9 +1231,23 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     self = [super init];
     if (!self) return nil;
     _device = device;
+    [self _resetForCommandBuffer:cmdBuf underlyingCB:underlyingCB];
+    return self;
+}
+
+- (void)_resetForCommandBuffer:(NMV2MTL4CommandBuffer *)cmdBuf
+                  underlyingCB:(id<MTLCommandBuffer>)underlyingCB {
     _cmdBuf = cmdBuf;
     _underlyingCB = underlyingCB;
-    return self;
+    _computeEnc = nil;
+    _rawComputeEnc = nil;
+    _blitEnc = nil;
+    _pso = nil;
+    _argTable = nil;
+    _label = nil;
+    _tgMem.clear();
+    _cCache.reset();
+    _ended = NO;
 }
 
 - (NSString *)label { return _label; }
@@ -2034,6 +2104,8 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     __strong NMV2MTL4CommandAllocator *_allocator;
     __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
     __strong MTLRenderPassDescriptor *_reusedRpd;
+    __strong NMV2MTL4RenderCommandEncoder *_reusedRenderEnc;
+    __strong NMV2MTL4ComputeCommandEncoder *_reusedComputeEnc;
     uint8_t _reusedColorMask;
     BOOL _reusedDepth;
     BOOL _reusedStencil;
@@ -2113,14 +2185,30 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil, &_reusedSamplePositions);
     id<MTLRenderCommandEncoder> enc = [_underlyingCB renderCommandEncoderWithDescriptor:_reusedRpd];
     if (!enc) return nil;
-    return [[NMV2MTL4RenderCommandEncoder alloc] initWithDevice:_device commandBuffer:self underlying:enc];
+    if (_reusedRenderEnc && _reusedRenderEnc->_ended &&
+        CFGetRetainCount((__bridge CFTypeRef)_reusedRenderEnc) == 1) {
+        [_reusedRenderEnc _resetForCommandBuffer:self underlying:enc];
+        return _reusedRenderEnc;
+    }
+    NMV2MTL4RenderCommandEncoder *re4 = [[NMV2MTL4RenderCommandEncoder alloc] initWithDevice:_device
+                                                                               commandBuffer:self
+                                                                                  underlying:enc];
+    _reusedRenderEnc = re4;
+    return re4;
 }
 
 - (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
-    return [[NMV2MTL4ComputeCommandEncoder alloc] initWithDevice:_device
-                                                   commandBuffer:self
-                                                    underlyingCB:_underlyingCB];
+    if (_reusedComputeEnc && _reusedComputeEnc->_ended &&
+        CFGetRetainCount((__bridge CFTypeRef)_reusedComputeEnc) == 1) {
+        [_reusedComputeEnc _resetForCommandBuffer:self underlyingCB:_underlyingCB];
+        return _reusedComputeEnc;
+    }
+    NMV2MTL4ComputeCommandEncoder *ce4 = [[NMV2MTL4ComputeCommandEncoder alloc] initWithDevice:_device
+                                                                                 commandBuffer:self
+                                                                                  underlyingCB:_underlyingCB];
+    _reusedComputeEnc = ce4;
+    return ce4;
 }
 
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
