@@ -10529,7 +10529,7 @@ static bool half_tiny_product(const nir_alu_instr *a) {
     return false;
 }
 
-static nir_def *half_grid(nir_builder *b, nir_def *x, bool encode) {
+static nir_def *half_grid(nir_builder *b, nir_def *x, nir_def **encoded = nullptr) {
     const auto saved = b->fp_math_ctrl;
     b->fp_math_ctrl = 0;
     nir_def *abs_x = nir_fabs(b, x);
@@ -10538,14 +10538,12 @@ static nir_def *half_grid(nir_builder *b, nir_def *x, bool encode) {
     nir_def *safe = nir_bcsel(b, tiny, abs_x, nir_imm_float(b, 0.0f));
     nir_def *units = nir_fround_even(b, nir_fmul_imm(b, safe, 0x1p24f));
     nir_def *sign = nir_iand_imm(b, x, 0x80000000u);
-    nir_def *result;
-    if (encode) {
+    if (encoded) {
         nir_def *bits = nir_ior(b, nir_ushr_imm(b, sign, 16), nir_f2u32(b, units));
-        result = nir_bcsel(b, tiny, nir_u2u16(b, bits), nir_f2f16(b, x));
-    } else {
-        nir_def *rounded = nir_ior(b, sign, nir_fmul_imm(b, units, 0x1p-24f));
-        result = nir_bcsel(b, tiny, rounded, x);
+        *encoded = nir_bcsel(b, tiny, nir_u2u16(b, bits), nir_f2f16(b, x));
     }
+    nir_def *rounded = nir_ior(b, sign, nir_fmul_imm(b, units, 0x1p-24f));
+    nir_def *result = nir_bcsel(b, tiny, rounded, x);
     b->fp_math_ctrl = saved;
     return result;
 }
@@ -10694,7 +10692,7 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
                         }
                         b.fp_math_ctrl = saved;
                         if (r) {
-                            if (half_tiny_product(a)) r = half_grid(&b, r, false);
+                            if (half_tiny_product(a)) r = half_grid(&b, r);
                             blk_cache[def] = r;
                             return r;
                         }
@@ -10992,7 +10990,7 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
         if (non_const_cnt == 0u) continue;
 
         nir_builder b = nir_builder_create(impl);
-        std::unordered_map<nir_def *, nir_def *> f32_map;
+        std::unordered_map<nir_def *, nir_def *> f32_map, encoded_products;
         std::vector<nir_phi_instr *> promoted_phis;
 
         auto convert_to_f32 = [&](nir_builder &cb, nir_def *src) -> nir_def * {
@@ -11067,7 +11065,7 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
                 }
                 nir_builder_instr_insert(&b, &nalu->instr);
                 f32_map[&alu->def] = half_tiny_product(alu)
-                    ? half_grid(&b, &nalu->def, false) : &nalu->def;
+                    ? half_grid(&b, &nalu->def, &encoded_products[&alu->def]) : &nalu->def;
             }
         }
 
@@ -11136,16 +11134,16 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
             nir_instr *oins = nir_def_instr(old_def);
             if (oins->type == nir_instr_type_load_const) continue;
             nir_def *f32_def = f32_map[old_def];
-            nir_def *back = nullptr;
+            // Reuse the same rounded units for float and integer consumers.
+            const auto raw = encoded_products.find(old_def);
+            nir_def *back = raw == encoded_products.end() ? nullptr : raw->second;
             auto get_back = [&]() -> nir_def * {
                 if (!back) {
                     nir_instr *fins = nir_def_instr(f32_def);
                     b.cursor = (fins->type == nir_instr_type_phi)
                                    ? nir_after_phis(fins->block)
                                    : nir_after_instr(fins);
-                    // A bitcast or store must see the original half encoding.
-                    back = oins->type == nir_instr_type_alu && half_tiny_product(nir_instr_as_alu(oins))
-                        ? half_grid(&b, f32_def, true) : nir_f2f16(&b, f32_def);
+                    back = nir_f2f16(&b, f32_def);
                 }
                 return back;
             };
