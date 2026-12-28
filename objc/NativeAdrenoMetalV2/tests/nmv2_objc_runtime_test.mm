@@ -86,6 +86,8 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
                                                    uint32_t *outBufMask,
                                                    uint64_t *outTexMaskLo,
                                                    uint32_t *outSmpMask);
+extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj);
+extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj);
 #endif
 extern "C" BOOL nm_v2_test_pack_tex_mip_descriptor(id texObj, uint32_t mipLevel,
                                                     uint64_t expectedGen, BOOL checkGen,
@@ -8848,6 +8850,46 @@ static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) 
     [cb4 endCommandBuffer];
     printf("PASS: Metal 4 argument table unbinding, stride reset, and compute slot cache\n");
 }
+
+static void test_metal4_compute_and_counter_fences(id<MTLDevice> dev) {
+    NSError *err = nil;
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    id<MTLFence> fCompute = [dev newFence];
+    id<MTLFence> fBlit = [dev newFence];
+    id<MTLFence> fCounter = [dev newFence];
+    assert(alloc && cb4 && fCompute && fBlit && fCounter);
+
+    // 1. Wait + update on a fresh compute encoder (neither _computeEnc nor _blitEnc active yet).
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    assert(!nm_v2_test_mtl4_cb_has_gpu_commands(cb4));
+    id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+    assert(ce != nil);
+    [ce waitForFence:fCompute beforeEncoderStages:MTLStageDispatch];
+    assert(nm_v2_test_mtl4_cb_has_gpu_commands(cb4));
+    [ce updateFence:fCompute afterEncoderStages:MTLStageDispatch];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fCompute) != 0u);
+    [ce updateFence:fBlit afterEncoderStages:MTLStageBlit];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fBlit) != 0u);
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fBlit) != nm_v2_test_mtl4_fence_last_signal_stages(fCompute));
+    [ce endEncoding];
+
+    // 2. CounterHeap resolve with waitFence and updateFence.
+    MTL4CounterHeapDescriptor *chd = [[MTL4CounterHeapDescriptor alloc] init];
+    chd.type = MTL4CounterHeapTypeTimestamp;
+    chd.count = 4;
+    id<MTL4CounterHeap> ch = [dev newCounterHeapWithDescriptor:chd error:&err];
+    assert(ch != nil && err == nil);
+    [cb4 writeTimestampIntoHeap:ch atIndex:0];
+    id<MTLBuffer> outBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    assert(outBuf != nil);
+    MTL4BufferRange outRange = { outBuf.gpuAddress, sizeof(MTL4TimestampHeapEntry) };
+    [cb4 resolveCounterHeap:ch withRange:NSMakeRange(0, 1) intoBuffer:outRange waitFence:fBlit updateFence:fCounter];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fCounter) == nm_v2_test_mtl4_fence_last_signal_stages(fBlit));
+    [cb4 endCommandBuffer];
+
+    printf("PASS: Metal 4 compute encoder and counter-heap fence synchronization\n");
+}
 #endif
 
 
@@ -8863,6 +8905,7 @@ int main() {
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
+        NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);

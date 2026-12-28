@@ -1663,15 +1663,68 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                        visibility:visibilityOptions];
 }
 
+static inline uint32_t nm_v2_mtl4_to_nm_stage_mask(MTLStages stages, uint32_t defaultMask) {
+    uint32_t mask = 0u;
+    if (stages & MTLStageDispatch) mask |= NM_V2_STAGE_COMPUTE;
+    if (stages & MTLStageBlit) mask |= NM_V2_STAGE_BLIT;
+    if (stages & (MTLStageVertex | MTLStageObject | MTLStageMesh)) mask |= NM_V2_STAGE_VERTEX;
+    if (stages & (MTLStageFragment | MTLStageTile)) mask |= NM_V2_STAGE_FRAGMENT;
+    return mask ? mask : defaultMask;
+}
+
+static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
+                                              id<MTLFence> fence,
+                                              BOOL isUpdate,
+                                              MTLStages stages,
+                                              uint32_t defaultMask) {
+    if (![underlyingCB isKindOfClass:[NMV2CommandBuffer class]] ||
+        ![fence isKindOfClass:[NMV2Fence class]]) {
+        return NO;
+    }
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)underlyingCB;
+    if (!cb->_batch) return NO;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t stageMask = nm_v2_mtl4_to_nm_stage_mask(stages, defaultMask);
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
+    [cb->_retainedObjects addObject:fence];
+    if (isUpdate) {
+        f->_lastSignalStages.store(stageMask, std::memory_order_release);
+        const BOOL pureCompute = (stageMask == NM_V2_STAGE_COMPUTE);
+        const uint32_t hints = pureCompute ? (1u | 2u | 128u) : 0u;
+        nm_v2_batch_fence_sync_scoped(cb->_batch, 1u, stageMask,
+                                      pureCompute ? NM_V2_STAGE_COMPUTE : 0u, hints);
+    } else {
+        const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+        const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+        const uint32_t hints = (stageMask == NM_V2_STAGE_COMPUTE && src != 0u &&
+                                (src & ~spStages) == 0u) ? (1u | 2u | 128u) : 0u;
+        nm_v2_batch_fence_sync_scoped(cb->_batch, 0u, src, stageMask, hints);
+    }
+    cb->_hasGpuCommands = YES;
+    return YES;
+}
+
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
-    (void)stages;
+    if (_ended || !fence) return;
+    if (nm_v2_mtl4_emit_fence_sync(_underlyingCB, fence, YES, stages,
+                                   NM_V2_STAGE_COMPUTE | NM_V2_STAGE_BLIT)) {
+        return;
+    }
     if (_computeEnc) [_computeEnc updateFence:fence];
     else if (_blitEnc) [_blitEnc updateFence:fence];
+    else if ((stages & MTLStageBlit) && !(stages & MTLStageDispatch)) [[self _ensureBlit] updateFence:fence];
+    else [[self _ensureCompute] updateFence:fence];
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
-    (void)stages;
+    if (_ended || !fence) return;
+    if (nm_v2_mtl4_emit_fence_sync(_underlyingCB, fence, NO, stages,
+                                   NM_V2_STAGE_COMPUTE | NM_V2_STAGE_BLIT)) {
+        return;
+    }
     if (_computeEnc) [_computeEnc waitForFence:fence];
     else if (_blitEnc) [_blitEnc waitForFence:fence];
+    else if ((stages & MTLStageBlit) && !(stages & MTLStageDispatch)) [[self _ensureBlit] waitForFence:fence];
+    else [[self _ensureCompute] waitForFence:fence];
 }
 
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity
@@ -1937,20 +1990,27 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
                 intoBuffer:(MTL4BufferRange)bufferRange
                  waitFence:(nullable id<MTLFence>)fenceToWait
                updateFence:(nullable id<MTLFence>)fenceToUpdate {
-    (void)fenceToWait; (void)fenceToUpdate;
-    if (![counterHeap isKindOfClass:[NMV2MTL4CounterHeap class]]) return;
-    NSData *data = [(NMV2MTL4CounterHeap *)counterHeap resolveCounterRange:range];
-    if (!data || data.length == 0u) return;
-    NSUInteger off = 0u;
-    NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), bufferRange.bufferAddress, &off);
-    if (!buf) return;
-    void *ptr = [buf contents];
-    if (!ptr) return;
-    const size_t maxBytes = (bufferRange.length > 0u) ? (size_t)bufferRange.length : data.length;
-    const size_t avail = (buf.length > off) ? (size_t)(buf.length - off) : 0u;
-    const size_t n = std::min({data.length, maxBytes, avail});
-    if (n > 0u) {
-        memcpy((uint8_t *)ptr + off, data.bytes, n);
+    if (fenceToWait) {
+        nm_v2_mtl4_emit_fence_sync(_underlyingCB, fenceToWait, NO, MTLStageBlit, NM_V2_STAGE_BLIT);
+    }
+    if ([counterHeap isKindOfClass:[NMV2MTL4CounterHeap class]]) {
+        NSData *data = [(NMV2MTL4CounterHeap *)counterHeap resolveCounterRange:range];
+        if (data && data.length > 0u) {
+            NSUInteger off = 0u;
+            NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), bufferRange.bufferAddress, &off);
+            void *ptr = buf ? [buf contents] : nullptr;
+            if (buf && ptr) {
+                const size_t maxBytes = (bufferRange.length > 0u) ? (size_t)bufferRange.length : data.length;
+                const size_t avail = (buf.length > off) ? (size_t)(buf.length - off) : 0u;
+                const size_t n = std::min({data.length, maxBytes, avail});
+                if (n > 0u) {
+                    memcpy((uint8_t *)ptr + off, data.bytes, n);
+                }
+            }
+        }
+    }
+    if (fenceToUpdate) {
+        nm_v2_mtl4_emit_fence_sync(_underlyingCB, fenceToUpdate, YES, MTLStageBlit, NM_V2_STAGE_BLIT);
     }
 }
 @end
@@ -2562,6 +2622,18 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
     if (outTexMaskLo) *outTexMaskLo = ce4->_cCache.texMask[0];
     if (outSmpMask) *outSmpMask = ce4->_cCache.smpMask;
     return YES;
+}
+
+extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj) {
+    if (![fenceObj isKindOfClass:[NMV2Fence class]]) return 0u;
+    return ((NMV2Fence *)fenceObj)->_lastSignalStages.load(std::memory_order_acquire);
+}
+
+extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj) {
+    if (![cb4Obj isKindOfClass:[NMV2MTL4CommandBuffer class]]) return NO;
+    id<MTLCommandBuffer> ucb = ((NMV2MTL4CommandBuffer *)cb4Obj)->_underlyingCB;
+    if (![ucb isKindOfClass:[NMV2CommandBuffer class]]) return NO;
+    return ((NMV2CommandBuffer *)ucb)->_hasGpuCommands;
 }
 #endif
 
