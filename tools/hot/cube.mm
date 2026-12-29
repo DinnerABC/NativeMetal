@@ -36,7 +36,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     auto compiler=[d newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
     REQUIRE(q&&cb&&a&&rs&&cfg&&out&&tab&&lib&&compiler);
     auto fn=[&](NSString *name){auto f=[MTL4LibraryFunctionDescriptor new];f.library=lib;f.name=name;return f;};
-    auto pd=[MTL4RenderPipelineDescriptor new];pd.vertexFunctionDescriptor=fn(@"cubeVertex");
+    auto pd=[MTL4RenderPipelineDescriptor new];pd.inputPrimitiveTopology=MTLPrimitiveTopologyClassTriangle;pd.vertexFunctionDescriptor=fn(@"cubeVertex");
     pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA16Float;
     pd.fragmentFunctionDescriptor=fn(@"cubeImplicit");
     auto ps=[compiler newRenderPipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&err];REQUIRE(ps);
