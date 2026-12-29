@@ -109,12 +109,21 @@ static bool run_matmul_case(id<MTLDevice> dev,
     std::vector<float> hostA((size_t)M * K), hostB((size_t)K * N), refY((size_t)M * N, 0.0f);
     for (uint32_t i = 0; i < M * K; ++i) hostA[i] = (float)((int)(i % 7) - 3) * 0.25f;
     for (uint32_t i = 0; i < K * N; ++i) hostB[i] = (float)((int)((i * 3) % 5) - 2) * 0.25f;
+#ifdef NM_HVX_BENCH
+    {
+        uint32_t state = 1234567;
+        auto sample = [&]() {
+            state = state * 1664525u + 1013904223u;
+            return (float)((int)(state >> 27)-16) / 32.f;
+        };
+#else
     if (getenv("FP32_DATA")) {
         uint32_t state = 1234567;
         auto sample = [&]() {
             state = state * 1664525u + 1013904223u;
             return (float)(state >> 8) / 16777216.f - 0.5f;
         };
+#endif
         for (auto &v : hostA) v = sample();
         for (auto &v : hostB) v = sample();
     }
@@ -291,6 +300,12 @@ int main(int argc, char **argv) {
 
         // 2. Test Apple's official matrix-multiplication.mtlpackage across 6 sizes (small -> 512^3)
         struct Case { uint32_t M, K, N; int iters; };
+#ifdef NM_HVX_BENCH
+        Case cases[] = {
+            {17,31,13,2}, {64,64,256,3}, {68,128,320,3}, {128,128,128,3},
+            {128,192,256,3},{256,256,256,5},{256,512,512,3},{512,512,512,5},
+        };
+#else
         Case cases[] = {
             {3, 4, 2, 5},
             {17, 31, 13, 3}, {16, 16, 16, 5},
@@ -299,6 +314,7 @@ int main(int argc, char **argv) {
             {256, 256, 256, 5},
             {512, 512, 512, 3},
         };
+#endif
         for (const auto &c : cases) {
             float maxErr = 0.0f;
             double medUs = 0.0;
