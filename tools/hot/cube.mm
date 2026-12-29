@@ -8,7 +8,6 @@
 #include <cstdio>
 @interface NSObject (DeltaDevice)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
-- (void)_storeCachedSpecializedFunction:(id)fn forKey:(NSString *)key;
 @end
 #define REQUIRE(x) do { if (!(x)) { NSLog(@"failed %d %s %@", __LINE__, #x, err); return 2; } } while(0)
 int main(int argc, char **argv) { @autoreleasepool {
@@ -97,6 +96,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         auto p=[MTL4RenderPassDescriptor new];auto att=p.colorAttachments[0];att.texture=dst;
         att.loadAction=MTLLoadActionClear;att.storeAction=MTLStoreActionStore;
         auto e=[cb renderCommandEncoderWithDescriptor:p];REQUIRE(e);
+        if(k) [e barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
         [e setRenderPipelineState:k==24?chrome:ps];[e setArgumentTable:tab atStages:MTLRenderStageFragment];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
         auto b=[cb computeCommandEncoder];REQUIRE(b);
@@ -108,12 +108,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     for(int i=0;i<32;i++) [q waitForEvent:ev value:1];
     REQUIRE(finish(2));
     for(int k=0;k<25;k++){
-        float worst=0;auto v=(__fp16*)((char*)out.contents+k*1024);
+        auto v=(__fp16*)((char*)out.contents+k*1024);
+        printf("cube %d",k);
         for(int y=0;y<4;y++)for(int x=0;x<4;x++)for(int c=0;c<4;c++){
             float val=v[128*y+4*x+c];REQUIRE(std::isfinite(val));
-            worst=std::max(worst,fabsf(val-v[c]));
+            printf(" %.6f",val);
         }
-        printf("cube %d %.6f %.6f %.6f %.6f %.6f\n",k,(float)v[0],(float)v[1],(float)v[2],(float)v[3],worst);
+        printf("\n");
     }
     for(int j=0;j<8;j++){
         [a reset];[cb beginCommandBufferWithAllocator:a];
