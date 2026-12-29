@@ -10740,6 +10740,54 @@ static void test_metal4_sdpa_elem_and_attachment_map(id<MTLDevice> dev) {
                 [cb4 endCommandBuffer];
                 commitAndWait(cb4);
             }
+            // Non-identity MRT swap (logical 0 -> physical 1, logical 1 -> physical 0), reset via nil,
+            // and duplicate physical rejection.
+            {
+                id<MTLTexture> tex1 = [dev newTextureWithDescriptor:td];
+                assert(tex1 != nil);
+                MTL4RenderPassDescriptor *mrt = [MTL4RenderPassDescriptor new];
+                mrt.colorAttachments[0].texture = texture;
+                mrt.colorAttachments[0].loadAction = MTLLoadActionClear;
+                mrt.colorAttachments[0].storeAction = MTLStoreActionStore;
+                mrt.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 0.0, 0.0, 1.0);
+                mrt.colorAttachments[1].texture = tex1;
+                mrt.colorAttachments[1].loadAction = MTLLoadActionClear;
+                mrt.colorAttachments[1].storeAction = MTLStoreActionStore;
+                mrt.colorAttachments[1].clearColor = MTLClearColorMake(0.0, 1.0, 0.0, 1.0);
+
+                MTLLogicalToPhysicalColorAttachmentMap *swapMap = [MTLLogicalToPhysicalColorAttachmentMap new];
+                [swapMap setPhysicalIndex:1 forLogicalIndex:0];
+                [swapMap setPhysicalIndex:0 forLogicalIndex:1];
+
+                id<MTL4CommandAllocator> allocator = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                [cb4 beginCommandBufferWithAllocator:allocator];
+                id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:mrt];
+                assert(re != nil);
+                [re setColorAttachmentMap:swapMap];
+                [re setColorStoreAction:MTLStoreActionStore atIndex:0];
+                [re setColorStoreAction:MTLStoreActionStore atIndex:1];
+                [re endEncoding];
+                [cb4 endCommandBuffer];
+                commitAndWait(cb4);
+
+                // Reset to identity via nil and reject duplicate physical index.
+                MTLLogicalToPhysicalColorAttachmentMap *dupMap = [MTLLogicalToPhysicalColorAttachmentMap new];
+                [dupMap setPhysicalIndex:0 forLogicalIndex:0];
+                [dupMap setPhysicalIndex:0 forLogicalIndex:1];
+                [cb4 beginCommandBufferWithAllocator:allocator];
+                id<MTL4RenderCommandEncoder> re2 = [cb4 renderCommandEncoderWithDescriptor:mrt];
+                assert(re2 != nil);
+                [re2 setColorAttachmentMap:swapMap];
+                [re2 setColorAttachmentMap:nil];
+                [re2 setColorAttachmentMap:dupMap];
+                id ucb = [(id)cb4 valueForKey:@"_underlyingCB"];
+                NSError *ucbErr = ucb ? [ucb valueForKey:@"_error"] : nil;
+                assert(ucbErr != nil && ucbErr.code == NM_V2_ERR_INVALID_ARG);
+                [re2 endEncoding];
+                [cb4 endCommandBuffer];
+                commitAndWait(cb4);
+            }
         }
 
         // 2. ML sub, div, sigmoid, and non-square SDPA Attention (FP32 + FP16)
