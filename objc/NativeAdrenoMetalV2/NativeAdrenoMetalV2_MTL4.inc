@@ -954,8 +954,15 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
 
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
     if (!mapping) return;
-    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 setColorAttachmentMap: is not implemented");
+    for (NSUInteger i = 0; i < 8; ++i) {
+        if ([mapping getPhysicalIndexForLogicalIndex:i] != i) {
+            nm_v2_mtl4_report_cb_error(
+                _rawEnc ? _rawEnc->_cmdBuf : nil,
+                NM_V2_ERR_UNSUPPORTED,
+                @"MTL4 non-identity setColorAttachmentMap: is not implemented");
+            return;
+        }
+    }
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     [_enc setRenderPipelineState:pipelineState];
@@ -1940,44 +1947,114 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     [[self _ensureBlit] optimizeIndirectCommandBuffer:indirectCommandBuffer withRange:range];
 }
 
-// --- Acceleration Structure stubs: report explicit unsupported errors instead of silent no-ops ---
+// --- Acceleration Structure operations: backed by SoftRayTracing.inc when NM_V2_TEST_RAYTRACING=1 ---
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                      scratchBuffer:(MTL4BufferRange)scratchBuffer {
-    (void)accelerationStructure; (void)descriptor; (void)scratchBuffer;
-    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 buildAccelerationStructure: is not implemented"];
+    (void)scratchBuffer;
+    if (!nm_soft_rt_enabled()) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 buildAccelerationStructure: is not implemented"];
+        return;
+    }
+    if (![accelerationStructure isKindOfClass:[NMV2AccelerationStructure class]] ||
+        ![descriptor isKindOfClass:[MTLAccelerationStructureDescriptor class]]) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported MTL4 acceleration structure or descriptor"];
+        return;
+    }
+    nm_rt_build_as_from_descriptor((NMV2AccelerationStructure *)accelerationStructure,
+                                   (MTLAccelerationStructureDescriptor *)(id)descriptor);
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                        destination:(nullable id<MTLAccelerationStructure>)destinationAccelerationStructure
                      scratchBuffer:(MTL4BufferRange)scratchBuffer {
-    (void)sourceAccelerationStructure; (void)descriptor;
-    (void)destinationAccelerationStructure; (void)scratchBuffer;
-    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 refitAccelerationStructure: is not implemented"];
+    [self refitAccelerationStructure:sourceAccelerationStructure
+                          descriptor:descriptor
+                         destination:destinationAccelerationStructure
+                       scratchBuffer:scratchBuffer
+                             options:(MTLAccelerationStructureRefitOptions)0];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                        destination:(nullable id<MTLAccelerationStructure>)destinationAccelerationStructure
                      scratchBuffer:(MTL4BufferRange)scratchBuffer
                            options:(MTLAccelerationStructureRefitOptions)options {
-    (void)sourceAccelerationStructure; (void)descriptor;
-    (void)destinationAccelerationStructure; (void)scratchBuffer; (void)options;
-    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 refitAccelerationStructure:options: is not implemented"];
+    (void)scratchBuffer; (void)options;
+    if (!nm_soft_rt_enabled()) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 refitAccelerationStructure:options: is not implemented"];
+        return;
+    }
+    id<MTLAccelerationStructure> target = destinationAccelerationStructure ?: sourceAccelerationStructure;
+    if (![sourceAccelerationStructure isKindOfClass:[NMV2AccelerationStructure class]] ||
+        ![target isKindOfClass:[NMV2AccelerationStructure class]] ||
+        ![descriptor isKindOfClass:[MTLAccelerationStructureDescriptor class]]) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported MTL4 acceleration structure refit"];
+        return;
+    }
+    // Software refit performs a full rebuild.
+    nm_rt_build_as_from_descriptor((NMV2AccelerationStructure *)target,
+                                   (MTLAccelerationStructureDescriptor *)(id)descriptor);
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
           toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
-    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
-    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 copyAccelerationStructure: is not implemented"];
+    if (!nm_soft_rt_enabled()) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 copyAccelerationStructure: is not implemented"];
+        return;
+    }
+    if (![sourceAccelerationStructure isKindOfClass:[NMV2AccelerationStructure class]] ||
+        ![destinationAccelerationStructure isKindOfClass:[NMV2AccelerationStructure class]]) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported MTL4 acceleration structure copy"];
+        return;
+    }
+    auto *src = (NMV2AccelerationStructure *)sourceAccelerationStructure;
+    auto *dst = (NMV2AccelerationStructure *)destinationAccelerationStructure;
+    if (src == dst || src.device != dst.device || !src->_serializedBytes ||
+        src->_serializedBytes > dst->_storage.length) {
+        [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Invalid MTL4 acceleration structure copy range"];
+        return;
+    }
+    void *from = nm_rt_mapping(src->_storage);
+    void *to = nm_rt_mapping(dst->_storage);
+    if (!from || !to) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 acceleration structure storage is unmapped"];
+        return;
+    }
+    memmove(to, from, src->_serializedBytes);
+    dst->_serializedBytes = src->_serializedBytes;
+    dst->_isTlas = src->_isTlas;
+    dst->_blas = src->_blas;
+    dst->_tlas = src->_tlas;
+    dst->_retainedBlas = src->_retainedBlas;
 }
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure
                                        toBuffer:(MTL4BufferRange)buffer {
-    (void)accelerationStructure; (void)buffer;
-    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 writeCompactedAccelerationStructureSize: is not implemented"];
+    if (!nm_soft_rt_enabled()) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 writeCompactedAccelerationStructureSize: is not implemented"];
+        return;
+    }
+    if (![accelerationStructure isKindOfClass:[NMV2AccelerationStructure class]] ||
+        !buffer.bufferAddress || buffer.length < sizeof(uint64_t)) {
+        [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Invalid MTL4 compacted size destination"];
+        return;
+    }
+    NSUInteger offset = 0u;
+    NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), buffer.bufferAddress, &offset);
+    if (!buf || offset > buf.length || buf.length - offset < sizeof(uint64_t)) {
+        [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Unresolved MTL4 compacted size buffer"];
+        return;
+    }
+    void *mapping = nm_rt_mapping(buf);
+    if (!mapping) {
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 compacted size buffer is unmapped"];
+        return;
+    }
+    uint64_t sz = (uint64_t)accelerationStructure.size;
+    memcpy((uint8_t *)mapping + offset, &sz, sizeof(sz));
 }
 - (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                     toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
-    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
-    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"MTL4 copyAndCompactAccelerationStructure: is not implemented"];
+    [self copyAccelerationStructure:sourceAccelerationStructure
+            toAccelerationStructure:destinationAccelerationStructure];
 }
 
 // --- Barriers, fences, timestamps ---

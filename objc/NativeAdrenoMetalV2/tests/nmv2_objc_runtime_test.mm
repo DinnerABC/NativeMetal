@@ -9499,7 +9499,7 @@ static void test_metal4_ml_pipeline_and_encoder_e2e(id<MTLDevice> dev) {
     assert([plist writeToFile:[mpsDir stringByAppendingPathComponent:@"manifest.plist"]
                    atomically:YES encoding:NSUTF8StringEncoding error:&err]);
     NSString *mpsBody = @"MLIR20.0.0git mps builtin module func matmul return mps.arg0 inputA mps.arg1 inputB mps.output0 output main";
-    for (NSString *invalid in @[@"func matmul relu return", @"func my_address return", @"func matmul_bias return"]) {
+    for (NSString *invalid in @[@"func matmul matmul return", @"func matmul add return", @"func my_address return", @"func matmul_bias return"]) {
         assert([invalid writeToFile:[mpsDir stringByAppendingPathComponent:@"model_0.mpsgraph"]
                          atomically:YES encoding:NSUTF8StringEncoding error:&err]);
         NSError *bad = nil;
@@ -10015,6 +10015,1051 @@ static void test_metal4_soft_rt_bvh_instancing_motion_and_curves(id<MTLDevice> d
     else unsetenv("NM_V2_TEST_RAYTRACING");
     printf("PASS: Metal 4 soft-RT BVH2 prototype (44 instanced triangles, 47 motion blur, 48 Catmull-Rom curves + IFT)\n");
 }
+
+static void test_metal4_as_encoder_ops(id<MTLDevice> dev) {
+    const char *oldEnv = getenv("NM_V2_TEST_RAYTRACING");
+    char *savedEnv = oldEnv ? strdup(oldEnv) : nullptr;
+    assert(!oldEnv || savedEnv);
+
+    unsetenv("NM_V2_TEST_RAYTRACING");
+
+    @autoreleasepool {
+        assert(!dev.supportsRaytracing);
+
+        id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        assert(alloc && cb4);
+
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        assert(ce);
+
+        MTLPrimitiveAccelerationStructureDescriptor *primDesc =
+            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        id<MTLAccelerationStructure> nullAS = nil;
+        const MTL4BufferRange noScratch = {};
+
+        [ce buildAccelerationStructure:nullAS
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                         scratchBuffer:noScratch];
+
+        id<MTLBuffer> buf =
+            [dev newBufferWithLength:sizeof(uint64_t)
+                             options:MTLResourceStorageModeShared];
+        assert(buf && buf.contents);
+        memset(buf.contents, 0xAA, sizeof(uint64_t));
+
+        id<MTLAccelerationStructure> dummy =
+            [dev newAccelerationStructureWithSize:4096];
+        if (dummy) {
+            const MTL4BufferRange range = {buf.gpuAddress, sizeof(uint64_t)};
+            [ce writeCompactedAccelerationStructureSize:dummy toBuffer:range];
+            assert(*(const uint64_t *)buf.contents == UINT64_C(0xAAAAAAAAAAAAAAAA));
+        }
+
+        [ce endEncoding];
+        [cb4 endCommandBuffer];
+    }
+
+    setenv("NM_V2_TEST_RAYTRACING", "1", 1);
+
+    @autoreleasepool {
+        assert(dev.supportsRaytracing);
+
+        id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+        id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        assert(q4 && alloc && cb4);
+
+        const float vertices[] = {
+            0.0f, 0.0f, 0.0f,
+            2.0f, 0.0f, 0.0f,
+            0.0f, 2.0f, 0.0f
+        };
+
+        id<MTLBuffer> vertexBuf =
+            [dev newBufferWithBytes:vertices
+                             length:sizeof(vertices)
+                            options:MTLResourceStorageModeShared];
+        assert(vertexBuf && vertexBuf.contents);
+
+        MTLAccelerationStructureTriangleGeometryDescriptor *triDesc =
+            [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        triDesc.vertexBuffer = vertexBuf;
+        triDesc.vertexBufferOffset = 0;
+        triDesc.vertexStride = 3 * sizeof(float);
+        triDesc.vertexFormat = MTLAttributeFormatFloat3;
+        triDesc.triangleCount = 1;
+        triDesc.opaque = YES;
+
+        MTLPrimitiveAccelerationStructureDescriptor *primDesc =
+            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        primDesc.geometryDescriptors = @[ triDesc ];
+        primDesc.usage = MTLAccelerationStructureUsageRefit;
+
+        const MTLAccelerationStructureSizes blasSizes =
+            [dev accelerationStructureSizesWithDescriptor:primDesc];
+        assert(blasSizes.accelerationStructureSize > 0);
+
+        id<MTLAccelerationStructure> blas =
+            [dev newAccelerationStructureWithSize:blasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> blas2 =
+            [dev newAccelerationStructureWithSize:blasSizes.accelerationStructureSize];
+        assert(blas && blas2);
+
+        MTLAccelerationStructureInstanceDescriptor instance = {};
+        instance.transformationMatrix.columns[0].x = 1.0f;
+        instance.transformationMatrix.columns[1].y = 1.0f;
+        instance.transformationMatrix.columns[2].z = 1.0f;
+        instance.transformationMatrix.columns[3].z = -5.0f;
+        instance.options = MTLAccelerationStructureInstanceOptionNone;
+        instance.mask = 0xFF;
+        instance.intersectionFunctionTableOffset = 0;
+        instance.accelerationStructureIndex = 0;
+
+        id<MTLBuffer> instanceBuf =
+            [dev newBufferWithBytes:&instance
+                             length:sizeof(instance)
+                            options:MTLResourceStorageModeShared];
+        assert(instanceBuf);
+
+        MTLInstanceAccelerationStructureDescriptor *instDesc =
+            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        instDesc.instancedAccelerationStructures = @[ blas ];
+        instDesc.instanceDescriptorBuffer = instanceBuf;
+        instDesc.instanceDescriptorBufferOffset = 0;
+        instDesc.instanceDescriptorStride = sizeof(instance);
+        instDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+        instDesc.instanceCount = 1;
+
+        MTLInstanceAccelerationStructureDescriptor *instDesc2 =
+            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        instDesc2.instancedAccelerationStructures = @[ blas2 ];
+        instDesc2.instanceDescriptorBuffer = instanceBuf;
+        instDesc2.instanceDescriptorBufferOffset = 0;
+        instDesc2.instanceDescriptorStride = sizeof(instance);
+        instDesc2.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+        instDesc2.instanceCount = 1;
+
+        const MTLAccelerationStructureSizes tlasSizes =
+            [dev accelerationStructureSizesWithDescriptor:instDesc];
+        assert(tlasSizes.accelerationStructureSize > 0);
+
+        id<MTLAccelerationStructure> tlas =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> tlas2 =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> tlasCopy =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> tlasCompact =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        assert(tlas && tlas2 && tlasCopy && tlasCompact);
+
+        NSUInteger scratchSize = blasSizes.buildScratchBufferSize;
+        if (scratchSize < blasSizes.refitScratchBufferSize)
+            scratchSize = blasSizes.refitScratchBufferSize;
+        if (scratchSize < tlasSizes.buildScratchBufferSize)
+            scratchSize = tlasSizes.buildScratchBufferSize;
+        if (scratchSize == 0)
+            scratchSize = 256;
+
+        id<MTLBuffer> scratchBuf =
+            [dev newBufferWithLength:scratchSize
+                             options:MTLResourceStorageModeShared];
+        assert(scratchBuf);
+        const MTL4BufferRange scratch = {scratchBuf.gpuAddress, scratchSize};
+
+        id<MTLBuffer> szBuf =
+            [dev newBufferWithLength:sizeof(uint64_t)
+                             options:MTLResourceStorageModeShared];
+        assert(szBuf && szBuf.contents);
+        *(uint64_t *)szBuf.contents = 0;
+
+        const nm::rt::Ray ray = {
+            {0.5f, 0.5f, 0.0f},
+            {0.0f, 0.0f, -1.0f},
+            0.001f, 100.0f, 0.0f, 0xFF, false
+        };
+
+        auto checkHit = [&](id<MTLAccelerationStructure> as, float expectedDistance) {
+            nm::rt::Hit hit = {};
+            const bool found =
+                nm_v2_soft_rt_trace_tlas(as, &ray, &hit, nullptr, nullptr);
+            assert(found);
+            assert(hit.type == nm::rt::HitType::Triangle);
+            assert(fabsf(hit.distance - expectedDistance) < 1e-4f);
+            (void)found;
+            (void)expectedDistance;
+        };
+
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        assert(ce);
+
+        [ce buildAccelerationStructure:blas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                         scratchBuffer:scratch];
+        [ce buildAccelerationStructure:tlas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)instDesc
+                         scratchBuffer:scratch];
+        checkHit(tlas, 5.0f);
+
+        float *v = (float *)vertexBuf.contents;
+        v[2] = v[5] = v[8] = -2.0f;
+
+        [ce refitAccelerationStructure:blas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                           destination:nil
+                         scratchBuffer:scratch];
+        [ce buildAccelerationStructure:tlas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)instDesc
+                         scratchBuffer:scratch];
+        checkHit(tlas, 7.0f);
+
+        v[2] = v[5] = v[8] = -4.0f;
+
+        [ce refitAccelerationStructure:blas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                           destination:blas2
+                         scratchBuffer:scratch
+                               options:MTLAccelerationStructureRefitOptionVertexData];
+        [ce buildAccelerationStructure:tlas2
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)instDesc2
+                         scratchBuffer:scratch];
+        checkHit(tlas2, 9.0f);
+
+        [ce copyAccelerationStructure:tlas2
+              toAccelerationStructure:tlasCopy];
+        checkHit(tlasCopy, 9.0f);
+
+        const MTL4BufferRange szRange = {szBuf.gpuAddress, sizeof(uint64_t)};
+        [ce writeCompactedAccelerationStructureSize:blas2 toBuffer:szRange];
+        assert(*(const uint64_t *)szBuf.contents == blas2.size);
+        assert(*(const uint64_t *)szBuf.contents > 0);
+
+        [ce copyAndCompactAccelerationStructure:tlas2
+                        toAccelerationStructure:tlasCompact];
+        checkHit(tlasCompact, 9.0f);
+
+        [ce endEncoding];
+        [cb4 endCommandBuffer];
+
+        id<MTL4CommandBuffer> __unsafe_unretained commandBuffers[] = {cb4};
+        [q4 commit:commandBuffers count:1];
+    }
+
+    if (savedEnv) {
+        setenv("NM_V2_TEST_RAYTRACING", savedEnv, 1);
+        free(savedEnv);
+    } else {
+        unsetenv("NM_V2_TEST_RAYTRACING");
+    }
+
+    printf("PASS: Metal 4 acceleration structure encoder ops (build/refit/copy/compact)\n");
+}
+
+extern "C" void nm_v2_mtl4_ml_get_stats(uint64_t *outHtpDispatches,
+                                        uint64_t *outFallbackDispatches,
+                                        uint32_t *outHtpArch,
+                                        uint32_t *outHtpWorkers);
+
+static void test_metal4_ml_activation_and_norm_ops(id<MTLDevice> dev) {
+    @autoreleasepool {
+        const NSUInteger cols = 4;
+        const NSUInteger rows = 2;
+        const NSUInteger count = cols * rows;
+        const float input[count] = {
+            -2.0f, -0.5f, 0.5f, 2.0f,
+             1.0f,  2.0f, 3.0f, 4.0f
+        };
+        const float eps = 1.0e-5f;
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *tmpRoot = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+
+        NSString *manifestJSON =
+            @"{\"mtlpackage\":{\"version\":{\"major\":1,\"minor\":0,\"patch\":0},"
+             "\"pkgtype\":\"MLLibrary\",\"content\":{\"mpspkgname\":"
+             "\"library.mpsgraphpackage\"}}}";
+
+        NSDictionary *manifestPlist = @{
+            @"Package Version": @{
+                @"6.0.10": @{
+                    @"Original": @"model_0.mpsgraph"
+                }
+            }
+        };
+
+        NSArray<NSString *> *ops = @[
+            @"gelu", @"silu", @"tanh", @"softmax",
+            @"layer_norm", @"rms_norm", @"layernorm", @"rmsnorm"
+        ];
+
+        NSError *error = nil;
+        id<MTL4CommandQueue> queue = [dev newMTL4CommandQueue];
+        id<MTL4CommandAllocator> allocator = [dev newCommandAllocator];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        assert(queue != nil && allocator != nil && event != nil);
+
+        id<MTL4Compiler> compiler =
+            [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+        assert(compiler != nil && error == nil);
+
+        const NSInteger orig[2] = {0, 0};
+        const NSInteger dims[2] = {(NSInteger)cols, (NSInteger)rows};
+        const NSInteger strides[2] = {1, (NSInteger)cols};
+        MTLTensorExtents *origin = [[MTLTensorExtents alloc] initWithRank:2 values:orig];
+        MTLTensorExtents *dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dims];
+        MTLTensorExtents *tensorStrides = [[MTLTensorExtents alloc] initWithRank:2 values:strides];
+
+        uint64_t eventValue = 0;
+
+        @try {
+            for (NSUInteger precision = 0; precision < 2; ++precision) {
+                const bool fp16 = precision != 0;
+                const float tol = fp16 ? 5.0e-3f : 1.0e-4f;
+                const NSUInteger bytes = count * (fp16 ? sizeof(__fp16) : sizeof(float));
+
+                for (NSString *op in ops) {
+                    @autoreleasepool {
+                        NSString *pkgName = [NSString stringWithFormat:
+                            @"%@_%@.mtlpackage", op, fp16 ? @"fp16" : @"fp32"];
+                        NSString *pkgPath = [tmpRoot stringByAppendingPathComponent:pkgName];
+                        NSString *graphPath = [pkgPath
+                            stringByAppendingPathComponent:@"library.mpsgraphpackage"];
+
+                        error = nil;
+                        assert([fm createDirectoryAtPath:graphPath
+                               withIntermediateDirectories:YES
+                                                attributes:nil
+                                                     error:&error] && error == nil);
+                        assert([manifestJSON writeToFile:
+                                [pkgPath stringByAppendingPathComponent:@"manifest.json"]
+                                              atomically:YES
+                                                encoding:NSUTF8StringEncoding
+                                                   error:&error] && error == nil);
+                        assert([manifestPlist writeToFile:
+                                [graphPath stringByAppendingPathComponent:@"manifest.plist"]
+                                                atomically:YES]);
+
+                        NSString *model = [NSString stringWithFormat:
+                            @"MLIR20.0.0git %@mps builtin module func %@ return "
+                             "mps.arg0 inputA mps.output0 output main",
+                            fp16 ? @"f16 " : @"", op];
+                        assert([model writeToFile:
+                                [graphPath stringByAppendingPathComponent:@"model_0.mpsgraph"]
+                                       atomically:YES
+                                         encoding:NSUTF8StringEncoding
+                                            error:&error] && error == nil);
+
+                        id<MTLLibrary> library = [dev
+                            newLibraryWithURL:[NSURL fileURLWithPath:pkgPath isDirectory:YES]
+                                        error:&error];
+                        assert(library != nil && error == nil);
+
+                        MTL4LibraryFunctionDescriptor *functionDesc = [MTL4LibraryFunctionDescriptor new];
+                        functionDesc.library = library;
+                        functionDesc.name = @"main";
+
+                        MTL4MachineLearningPipelineDescriptor *pipelineDesc =
+                            [MTL4MachineLearningPipelineDescriptor new];
+                        pipelineDesc.machineLearningFunctionDescriptor = functionDesc;
+                        [pipelineDesc setInputDimensions:dimensions atBufferIndex:0];
+
+                        error = nil;
+                        id<MTL4MachineLearningPipelineState> pipeline = [compiler
+                            newMachineLearningPipelineStateWithDescriptor:pipelineDesc
+                                                                    error:&error];
+                        assert(pipeline != nil && error == nil);
+
+                        if ([op isEqualToString:@"layernorm"] ||
+                            [op isEqualToString:@"rmsnorm"]) {
+                            continue;
+                        }
+
+                        MTLTensorDescriptor *tensorDesc = [MTLTensorDescriptor new];
+                        tensorDesc.dimensions = dimensions;
+                        tensorDesc.dataType = fp16 ? MTLTensorDataTypeFloat16
+                                                   : MTLTensorDataTypeFloat32;
+                        tensorDesc.usage = MTLTensorUsageMachineLearning;
+                        tensorDesc.resourceOptions = MTLResourceStorageModeShared;
+
+                        error = nil;
+                        id<MTLTensor> inputTensor = [dev newTensorWithDescriptor:tensorDesc error:&error];
+                        assert(inputTensor != nil && error == nil);
+                        id<MTLTensor> outputTensor = [dev newTensorWithDescriptor:tensorDesc error:&error];
+                        assert(outputTensor != nil && error == nil);
+
+                        if (fp16) {
+                            __fp16 in16[count];
+                            for (NSUInteger i = 0; i < count; ++i) in16[i] = (__fp16)input[i];
+                            [inputTensor replaceSliceOrigin:origin sliceDimensions:dimensions
+                                                  withBytes:in16 strides:tensorStrides];
+                        } else {
+                            [inputTensor replaceSliceOrigin:origin sliceDimensions:dimensions
+                                                  withBytes:input strides:tensorStrides];
+                        }
+
+                        MTL4ArgumentTableDescriptor *tableDesc = [MTL4ArgumentTableDescriptor new];
+                        tableDesc.maxBufferBindCount = 2;
+                        error = nil;
+                        id<MTL4ArgumentTable> table = [dev newArgumentTableWithDescriptor:tableDesc error:&error];
+                        assert(table != nil && error == nil);
+                        [table setResource:inputTensor.gpuResourceID atBufferIndex:0];
+                        [table setResource:outputTensor.gpuResourceID atBufferIndex:1];
+
+                        MTLHeapDescriptor *heapDesc = [MTLHeapDescriptor new];
+                        heapDesc.size = pipeline.intermediatesHeapSize;
+                        heapDesc.storageMode = MTLStorageModePrivate;
+                        id<MTLHeap> intermediatesHeap = [dev newHeapWithDescriptor:heapDesc];
+                        assert(intermediatesHeap != nil);
+
+                        uint64_t htpBefore = 0, fbBefore = 0, htpAfter = 0, fbAfter = 0;
+                        nm_v2_mtl4_ml_get_stats(&htpBefore, &fbBefore, nullptr, nullptr);
+
+                        id<MTL4CommandBuffer> commandBuffer = [dev newCommandBuffer];
+                        [commandBuffer beginCommandBufferWithAllocator:allocator];
+                        id<MTL4MachineLearningCommandEncoder> encoder =
+                            [commandBuffer machineLearningCommandEncoder];
+                        [encoder setPipelineState:pipeline];
+                        [encoder setArgumentTable:table];
+                        [encoder dispatchNetworkWithIntermediatesHeap:intermediatesHeap];
+                        [encoder endEncoding];
+                        [commandBuffer endCommandBuffer];
+
+                        id<MTL4CommandBuffer> __unsafe_unretained buffers[] = { commandBuffer };
+                        [queue commit:buffers count:1];
+                        ++eventValue;
+                        [queue signalEvent:event value:eventValue];
+                        assert([event waitUntilSignaledValue:eventValue timeoutMS:10000]);
+
+                        nm_v2_mtl4_ml_get_stats(&htpAfter, &fbAfter, nullptr, nullptr);
+                        assert(htpAfter == htpBefore);
+                        assert(fbAfter == fbBefore + 1);
+
+                        float output[count] = {0};
+                        if (fp16) {
+                            __fp16 out16[count] = {0};
+                            [outputTensor getBytes:out16 strides:tensorStrides
+                                   fromSliceOrigin:origin sliceDimensions:dimensions];
+                            for (NSUInteger i = 0; i < count; ++i) output[i] = (float)out16[i];
+                        } else {
+                            [outputTensor getBytes:output strides:tensorStrides
+                                   fromSliceOrigin:origin sliceDimensions:dimensions];
+                        }
+                        (void)bytes;
+
+                        const bool isGelu = [op isEqualToString:@"gelu"];
+                        const bool isSilu = [op isEqualToString:@"silu"];
+                        const bool isTanh = [op isEqualToString:@"tanh"];
+                        const bool isSoftmax = [op isEqualToString:@"softmax"];
+                        const bool isLayerNorm = [op isEqualToString:@"layer_norm"];
+                        const bool isRmsNorm = [op isEqualToString:@"rms_norm"];
+
+                        for (NSUInteger r = 0; r < rows; ++r) {
+                            const NSUInteger base = r * cols;
+                            float rowMax = input[base], mean = 0.0f, meanSq = 0.0f;
+                            for (NSUInteger c = 0; c < cols; ++c) {
+                                const float x = input[base + c];
+                                rowMax = fmaxf(rowMax, x);
+                                mean += x;
+                                meanSq += x * x;
+                            }
+                            mean /= (float)cols;
+                            meanSq /= (float)cols;
+
+                            float variance = 0.0f, expSum = 0.0f;
+                            for (NSUInteger c = 0; c < cols; ++c) {
+                                const float x = input[base + c];
+                                const float d = x - mean;
+                                variance += d * d;
+                                expSum += expf(x - rowMax);
+                            }
+                            variance /= (float)cols;
+
+                            float outSum = 0.0f, outSumSq = 0.0f;
+                            for (NSUInteger c = 0; c < cols; ++c) {
+                                const NSUInteger i = base + c;
+                                const float x = input[i];
+                                const float actual = output[i];
+                                float expected = 0.0f;
+                                if (isGelu) expected = 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+                                else if (isSilu) expected = x / (1.0f + expf(-x));
+                                else if (isTanh) expected = tanhf(x);
+                                else if (isSoftmax) expected = expf(x - rowMax) / expSum;
+                                else if (isLayerNorm) expected = (x - mean) / sqrtf(variance + eps);
+                                else if (isRmsNorm) expected = x / sqrtf(meanSq + eps);
+                                else assert(false);
+                                assert(fabsf(actual - expected) <= tol);
+                                outSum += actual;
+                                outSumSq += actual * actual;
+                            }
+                            const float outMean = outSum / (float)cols;
+                            const float outMeanSq = outSumSq / (float)cols;
+                            const float outVariance = outMeanSq - outMean * outMean;
+                            if (isSoftmax) assert(fabsf(outSum - 1.0f) <= tol);
+                            else if (isLayerNorm) {
+                                assert(fabsf(outMean) <= tol);
+                                assert(fabsf(outVariance - 1.0f) <= tol);
+                            } else if (isRmsNorm) {
+                                assert(fabsf(outMeanSq - 1.0f) <= tol);
+                            }
+                        }
+                        [allocator reset];
+                    }
+                }
+            }
+        } @finally {
+            [fm removeItemAtPath:tmpRoot error:nil];
+        }
+
+        printf("PASS: Metal 4 ML activation/norm ops (gelu/silu/tanh/softmax/layer_norm/rms_norm FP32+FP16)\n");
+    }
+}
+
+static void test_metal4_sdpa_elem_and_attachment_map(id<MTLDevice> dev) {
+    @autoreleasepool {
+        NSError *error = nil;
+        id<MTL4CommandQueue> queue = [dev newMTL4CommandQueue];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        assert(queue != nil && event != nil);
+
+        uint64_t eventValue = event.signaledValue;
+        auto commitAndWait = [&](id<MTL4CommandBuffer> cb) {
+            id<MTL4CommandBuffer> __unsafe_unretained bufs[] = { cb };
+            const uint64_t value = ++eventValue;
+            [queue commit:bufs count:1];
+            [queue signalEvent:event value:value];
+            assert([event waitUntilSignaledValue:value timeoutMS:10000]);
+        };
+
+        // 1. MTLLogicalToPhysicalColorAttachmentMap: identity passes cleanly, non-identity reports unsupported safely.
+        {
+            MTLTextureDescriptor *td =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                  width:16 height:16 mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> texture = [dev newTextureWithDescriptor:td];
+            assert(texture != nil);
+
+            MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+            rp.colorAttachments[0].texture = texture;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+
+            MTLLogicalToPhysicalColorAttachmentMap *idMap = [MTLLogicalToPhysicalColorAttachmentMap new];
+            assert(idMap != nil);
+            for (NSUInteger i = 0; i < 8; ++i) {
+                assert([idMap getPhysicalIndexForLogicalIndex:i] == i);
+            }
+            {
+                id<MTL4CommandAllocator> allocator = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                [cb4 beginCommandBufferWithAllocator:allocator];
+                id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp];
+                assert(re != nil);
+                [re setColorAttachmentMap:idMap];
+                [re endEncoding];
+                [cb4 endCommandBuffer];
+                commitAndWait(cb4);
+            }
+            {
+                MTLLogicalToPhysicalColorAttachmentMap *badMap = [MTLLogicalToPhysicalColorAttachmentMap new];
+                [badMap setPhysicalIndex:1 forLogicalIndex:0];
+                assert([badMap getPhysicalIndexForLogicalIndex:0] == 1);
+                id<MTL4CommandAllocator> allocator = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                [cb4 beginCommandBufferWithAllocator:allocator];
+                id<MTL4RenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp];
+                assert(re != nil);
+                [re setColorAttachmentMap:badMap];
+                [re endEncoding];
+                [cb4 endCommandBuffer];
+                commitAndWait(cb4);
+            }
+        }
+
+        // 2. ML sub, div, sigmoid, and non-square SDPA Attention (FP32 + FP16)
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *tmpRoot = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+        NSString *manifestJSON =
+            @"{\"mtlpackage\":{\"version\":{\"major\":1,\"minor\":0,\"patch\":0},"
+             "\"pkgtype\":\"MLLibrary\",\"content\":{\"mpspkgname\":"
+             "\"library.mpsgraphpackage\"}}}";
+        NSDictionary *manifestPlist = @{
+            @"Package Version": @{
+                @"6.0.10": @{
+                    @"Original": @"model_0.mpsgraph"
+                }
+            }
+        };
+
+        auto makeExtents = [](NSInteger cols, NSInteger rows) {
+            const NSInteger dims[] = { cols, rows };
+            return [[MTLTensorExtents alloc] initWithRank:2 values:dims];
+        };
+
+        const float A[8] = { 10, 20, 30, 40, -2, -4, 6, 8 };
+        const float B[8] = { 2, 4, 5, 8, 2, -2, 3, -4 };
+        const float Q[12] = { 1.0f, 0.5f, -1.0f, 0.0f,  -0.5f, 1.0f, 0.0f, 1.5f,  0.0f, -1.0f, 0.5f, 1.0f };
+        const float K[16] = { 1.0f, 0.0f, 0.5f, -0.5f,   0.0f, 1.0f, -1.0f, 0.5f, -1.0f, 0.5f, 1.0f, 0.0f,  0.5f, -0.5f, 0.0f, 1.0f };
+        const float V[8]  = { 1.0f, 2.0f, -1.0f, 0.5f,   3.0f, -2.0f, 0.5f, 1.5f };
+
+        double attentionRef[6] = {};
+        for (NSUInteger q = 0; q < 3; ++q) {
+            double scores[4] = {};
+            for (NSUInteger k = 0; k < 4; ++k) {
+                double dot = 0.0;
+                for (NSUInteger d = 0; d < 4; ++d)
+                    dot += (double)Q[q * 4 + d] * (double)K[k * 4 + d];
+                scores[k] = dot / sqrt(4.0);
+            }
+            double maxScore = scores[0];
+            for (NSUInteger k = 1; k < 4; ++k) maxScore = fmax(maxScore, scores[k]);
+            double denom = 0.0;
+            for (NSUInteger k = 0; k < 4; ++k) {
+                scores[k] = exp(scores[k] - maxScore);
+                denom += scores[k];
+            }
+            for (NSUInteger d = 0; d < 2; ++d) {
+                double sum = 0.0;
+                for (NSUInteger k = 0; k < 4; ++k)
+                    sum += (scores[k] / denom) * (double)V[k * 2 + d];
+                attentionRef[q * 2 + d] = sum;
+            }
+        }
+
+        id<MTL4Compiler> compiler =
+            [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+        assert(compiler != nil && error == nil);
+
+        @try {
+            for (NSUInteger precision = 0; precision < 2; ++precision) {
+                const bool fp16 = precision != 0;
+                const MTLTensorDataType dataType =
+                    fp16 ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32;
+                const float tol = fp16 ? 5e-3f : 1e-4f;
+
+                auto makeTensor = [&](NSInteger cols, NSInteger rows, const float *vals) -> id<MTLTensor> {
+                    MTLTensorDescriptor *desc = [MTLTensorDescriptor new];
+                    desc.dimensions = makeExtents(cols, rows);
+                    desc.dataType = dataType;
+                    desc.usage = MTLTensorUsageMachineLearning;
+                    desc.resourceOptions = MTLResourceStorageModeShared;
+                    NSError *te = nil;
+                    id<MTLTensor> t = [dev newTensorWithDescriptor:desc error:&te];
+                    assert(t != nil && te == nil);
+                    if (vals) {
+                        MTLTensorExtents *o = makeExtents(0, 0), *d = makeExtents(cols, rows), *s = makeExtents(1, cols);
+                        if (fp16) {
+                            __fp16 h[16] = {};
+                            for (NSInteger i = 0; i < cols * rows; ++i) h[i] = (__fp16)vals[i];
+                            [t replaceSliceOrigin:o sliceDimensions:d withBytes:h strides:s];
+                        } else {
+                            [t replaceSliceOrigin:o sliceDimensions:d withBytes:vals strides:s];
+                        }
+                    }
+                    return t;
+                };
+
+                auto readTensor = [&](id<MTLTensor> t, NSInteger cols, NSInteger rows, float *outVals) {
+                    MTLTensorExtents *o = makeExtents(0, 0), *d = makeExtents(cols, rows), *s = makeExtents(1, cols);
+                    if (fp16) {
+                        __fp16 h[16] = {};
+                        [t getBytes:h strides:s fromSliceOrigin:o sliceDimensions:d];
+                        for (NSInteger i = 0; i < cols * rows; ++i) outVals[i] = (float)h[i];
+                    } else {
+                        [t getBytes:outVals strides:s fromSliceOrigin:o sliceDimensions:d];
+                    }
+                };
+
+                for (NSString *op in @[ @"sub", @"div", @"sigmoid", @"scaled_dot_product_attention" ]) {
+                    @autoreleasepool {
+                        const bool isSub = [op isEqualToString:@"sub"];
+                        const bool isDiv = [op isEqualToString:@"div"];
+                        const bool isSigmoid = [op isEqualToString:@"sigmoid"];
+                        const bool isAttn = [op isEqualToString:@"scaled_dot_product_attention"];
+                        const NSUInteger inputCount = isAttn ? 3u : (isSigmoid ? 1u : 2u);
+                        const NSInteger outCols = isAttn ? 2 : 4;
+                        const NSInteger outRows = isAttn ? 3 : 2;
+
+                        NSString *pkgPath = [tmpRoot stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"%@_%@.mtlpackage", op, fp16 ? @"f16" : @"f32"]];
+                        NSString *graphPath = [pkgPath stringByAppendingPathComponent:@"library.mpsgraphpackage"];
+                        NSError *pe = nil;
+                        assert([fm createDirectoryAtPath:graphPath withIntermediateDirectories:YES attributes:nil error:&pe] && pe == nil);
+                        assert([manifestJSON writeToFile:[pkgPath stringByAppendingPathComponent:@"manifest.json"]
+                                              atomically:YES encoding:NSUTF8StringEncoding error:&pe] && pe == nil);
+                        assert([manifestPlist writeToFile:[graphPath stringByAppendingPathComponent:@"manifest.plist"] atomically:YES]);
+                        NSString *args = isAttn ? @"mps.arg0 query mps.arg1 key mps.arg2 value"
+                                                : (isSigmoid ? @"mps.arg0 inputA" : @"mps.arg0 inputA mps.arg1 inputB");
+                        NSString *model = [NSString stringWithFormat:
+                            @"MLIR20.0.0git %@mps builtin module func %@ return %@ mps.output0 output main",
+                            fp16 ? @"f16 " : @"", op, args];
+                        assert([model writeToFile:[graphPath stringByAppendingPathComponent:@"model_0.mpsgraph"]
+                                       atomically:YES encoding:NSUTF8StringEncoding error:&pe] && pe == nil);
+
+                        id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:pkgPath isDirectory:YES] error:&pe];
+                        assert(lib != nil && pe == nil);
+
+                        MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
+                        fn.library = lib;
+                        fn.name = @"main";
+
+                        auto makePipeDesc = [&]() {
+                            MTL4MachineLearningPipelineDescriptor *d = [MTL4MachineLearningPipelineDescriptor new];
+                            d.machineLearningFunctionDescriptor = fn;
+                            if (isAttn) {
+                                [d setInputDimensions:makeExtents(4, 3) atBufferIndex:0];
+                                [d setInputDimensions:makeExtents(4, 4) atBufferIndex:1];
+                                [d setInputDimensions:makeExtents(2, 4) atBufferIndex:2];
+                            } else {
+                                [d setInputDimensions:makeExtents(4, 2) atBufferIndex:0];
+                                if (!isSigmoid) [d setInputDimensions:makeExtents(4, 2) atBufferIndex:1];
+                            }
+                            return d;
+                        };
+
+                        if (isAttn) {
+                            MTL4MachineLearningPipelineDescriptor *bad = makePipeDesc();
+                            [bad setInputDimensions:makeExtents(3, 4) atBufferIndex:1];
+                            NSError *be = nil;
+                            assert([compiler newMachineLearningPipelineStateWithDescriptor:bad error:&be] == nil && be != nil);
+                        }
+
+                        MTL4MachineLearningPipelineDescriptor *pd = makePipeDesc();
+                        id<MTL4MachineLearningPipelineState> pso =
+                            [compiler newMachineLearningPipelineStateWithDescriptor:pd error:&pe];
+                        assert(pso != nil && pe == nil);
+
+                        id<MTLTensorBinding> outB = (id<MTLTensorBinding>)pso.reflection.bindings[inputCount];
+                        assert(outB.type == MTLBindingTypeTensor);
+                        assert([outB.dimensions extentAtDimensionIndex:0] == outCols);
+                        assert([outB.dimensions extentAtDimensionIndex:1] == outRows);
+
+                        id<MTLTensor> t0 = isAttn ? makeTensor(4, 3, Q) : makeTensor(4, 2, A);
+                        id<MTLTensor> t1 = isAttn ? makeTensor(4, 4, K) : (isSigmoid ? nil : makeTensor(4, 2, B));
+                        id<MTLTensor> t2 = isAttn ? makeTensor(2, 4, V) : nil;
+                        id<MTLTensor> tOut = makeTensor(outCols, outRows, nullptr);
+
+                        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+                        atd.maxBufferBindCount = inputCount + 1;
+                        id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&pe];
+                        assert(at != nil && pe == nil);
+                        [at setResource:t0.gpuResourceID atBufferIndex:0];
+                        if (t1) [at setResource:t1.gpuResourceID atBufferIndex:1];
+                        if (t2) [at setResource:t2.gpuResourceID atBufferIndex:2];
+                        [at setResource:tOut.gpuResourceID atBufferIndex:inputCount];
+
+                        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                        hd.size = pso.intermediatesHeapSize;
+                        hd.storageMode = MTLStorageModePrivate;
+                        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+                        assert(heap != nil);
+
+                        uint64_t htpBefore = 0, fbBefore = 0, htpAfter = 0, fbAfter = 0;
+                        nm_v2_mtl4_ml_get_stats(&htpBefore, &fbBefore, nullptr, nullptr);
+
+                        id<MTL4CommandAllocator> allocator = [dev newCommandAllocator];
+                        id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+                        [cb beginCommandBufferWithAllocator:allocator];
+                        id<MTL4MachineLearningCommandEncoder> enc = [cb machineLearningCommandEncoder];
+                        [enc setPipelineState:pso];
+                        [enc setArgumentTable:at];
+                        [enc dispatchNetworkWithIntermediatesHeap:heap];
+                        [enc endEncoding];
+                        [cb endCommandBuffer];
+                        commitAndWait(cb);
+
+                        nm_v2_mtl4_ml_get_stats(&htpAfter, &fbAfter, nullptr, nullptr);
+                        assert(htpAfter == htpBefore);
+                        assert(fbAfter == fbBefore + 1);
+
+                        float got[8] = {};
+                        readTensor(tOut, outCols, outRows, got);
+                        const NSInteger n = outCols * outRows;
+                        for (NSInteger i = 0; i < n; ++i) {
+                            const float expected = isAttn ? (float)attentionRef[i]
+                                                 : isSub ? (A[i] - B[i])
+                                                 : isDiv ? (A[i] / B[i])
+                                                 : (1.0f / (1.0f + expf(-A[i])));
+                            assert(fabsf(got[i] - expected) <= tol);
+                        }
+                    }
+                }
+            }
+        } @finally {
+            [fm removeItemAtPath:tmpRoot error:nil];
+        }
+
+        printf("PASS: Metal 4 SDPA Attention, sub/div/sigmoid (FP32+FP16), and identity color attachment map\n");
+    }
+}
+
+static void test_metal4_ml_multi_op_chain_e2e(id<MTLDevice> dev) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *tmpRoot = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+        NSString *graphPath = [tmpRoot stringByAppendingPathComponent:@"library.mpsgraphpackage"];
+        NSError *err = nil;
+        @try {
+            assert([fm createDirectoryAtPath:graphPath withIntermediateDirectories:YES attributes:nil error:&err] && err == nil);
+            NSString *manifestJSON =
+                @"{\"mtlpackage\":{\"version\":{\"major\":1,\"minor\":0,\"patch\":0},"
+                 "\"pkgtype\":\"MLLibrary\",\"content\":{\"mpspkgname\":"
+                 "\"library.mpsgraphpackage\"}}}";
+            assert([manifestJSON writeToFile:[tmpRoot stringByAppendingPathComponent:@"manifest.json"]
+                                  atomically:YES encoding:NSUTF8StringEncoding error:&err] && err == nil);
+            NSDictionary *manifestPlist = @{@"Package Version": @{@"6.0.10": @{@"Original": @"model_0.mpsgraph"}}};
+            assert([manifestPlist writeToFile:[graphPath stringByAppendingPathComponent:@"manifest.plist"] atomically:YES]);
+
+            // 3-stage fused chain: matmul -> layer_norm -> relu on (2x2) * (2x2) -> (2x2)
+            NSString *model = @"MLIR20.0.0git mps builtin module func matmul layer_norm relu return mps.arg0 inputA mps.arg1 inputB mps.output0 output main";
+            assert([model writeToFile:[graphPath stringByAppendingPathComponent:@"model_0.mpsgraph"]
+                           atomically:YES encoding:NSUTF8StringEncoding error:&err] && err == nil);
+
+            id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:tmpRoot isDirectory:YES] error:&err];
+            assert(lib != nil && err == nil);
+            MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
+            fn.library = lib;
+            fn.name = @"main";
+
+            const NSInteger dims2x2[2] = {2, 2};
+            const NSInteger orig0[2] = {0, 0};
+            const NSInteger strides[2] = {1, 2};
+            MTLTensorExtents *ext = [[MTLTensorExtents alloc] initWithRank:2 values:dims2x2];
+            MTLTensorExtents *oExt = [[MTLTensorExtents alloc] initWithRank:2 values:orig0];
+            MTLTensorExtents *sExt = [[MTLTensorExtents alloc] initWithRank:2 values:strides];
+
+            MTL4MachineLearningPipelineDescriptor *pd = [MTL4MachineLearningPipelineDescriptor new];
+            pd.machineLearningFunctionDescriptor = fn;
+            [pd setInputDimensions:ext atBufferIndex:0];
+            [pd setInputDimensions:ext atBufferIndex:1];
+            id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+            assert(comp != nil && err == nil);
+            id<MTL4MachineLearningPipelineState> pso = [comp newMachineLearningPipelineStateWithDescriptor:pd error:&err];
+            assert(pso != nil && err == nil);
+
+            MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+            td.dimensions = ext;
+            td.dataType = MTLTensorDataTypeFloat32;
+            td.usage = MTLTensorUsageMachineLearning;
+            td.resourceOptions = MTLResourceStorageModeShared;
+            id<MTLTensor> tA = [dev newTensorWithDescriptor:td error:&err];
+            id<MTLTensor> tB = [dev newTensorWithDescriptor:td error:&err];
+            id<MTLTensor> tY = [dev newTensorWithDescriptor:td error:&err];
+            assert(tA && tB && tY);
+
+            // A * B = [[1, 3], [5, 2]] -> row0 mean=2 var=1 -> ln=[-1, 1] -> relu=[0, 1]
+            //                              row1 mean=3.5 var=2.25 -> ln=[-1, 1] (no, [1,-1]) -> relu=[1, 0]
+            const float matA[4] = {1, 0, 0, 1};
+            const float matB[4] = {1, 3, 5, 2};
+            [tA replaceSliceOrigin:oExt sliceDimensions:ext withBytes:matA strides:sExt];
+            [tB replaceSliceOrigin:oExt sliceDimensions:ext withBytes:matB strides:sExt];
+
+            MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+            atd.maxBufferBindCount = 3;
+            id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+            [at setResource:tA.gpuResourceID atBufferIndex:0];
+            [at setResource:tB.gpuResourceID atBufferIndex:1];
+            [at setResource:tY.gpuResourceID atBufferIndex:2];
+
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.size = pso.intermediatesHeapSize;
+            hd.storageMode = MTLStorageModePrivate;
+            id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+
+            id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+            id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+            id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+            [cb4 beginCommandBufferWithAllocator:alloc];
+            id<MTL4MachineLearningCommandEncoder> enc = [cb4 machineLearningCommandEncoder];
+            [enc setPipelineState:pso];
+            [enc setArgumentTable:at];
+            [enc dispatchNetworkWithIntermediatesHeap:heap];
+            [enc endEncoding];
+            [cb4 endCommandBuffer];
+
+            id<MTL4CommandBuffer> __unsafe_unretained bufs[] = { cb4 };
+            [q4 commit:bufs count:1];
+            id<MTLSharedEvent> ev = [dev newSharedEvent];
+            [q4 signalEvent:ev value:1];
+            assert([ev waitUntilSignaledValue:1 timeoutMS:2000]);
+
+            float got[4] = {0};
+            [tY getBytes:got strides:sExt fromSliceOrigin:oExt sliceDimensions:ext];
+            const float expected[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+            for (int i = 0; i < 4; ++i) {
+                assert(fabsf(got[i] - expected[i]) < 1e-4f);
+            }
+        } @finally {
+            [fm removeItemAtPath:tmpRoot error:nil];
+        }
+        printf("PASS: Metal 4 ML multi-op sequential chain (matmul -> layer_norm -> relu)\n");
+    }
+}
+
+static void test_metal4_ml_conv2d_e2e(id<MTLDevice> dev) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *tmpRoot = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+        NSString *graphPath = [tmpRoot stringByAppendingPathComponent:@"library.mpsgraphpackage"];
+        NSError *err = nil;
+        @try {
+            assert([fm createDirectoryAtPath:graphPath withIntermediateDirectories:YES attributes:nil error:&err] && err == nil);
+            NSString *manifestJSON =
+                @"{\"mtlpackage\":{\"version\":{\"major\":1,\"minor\":0,\"patch\":0},"
+                 "\"pkgtype\":\"MLLibrary\",\"content\":{\"mpspkgname\":"
+                 "\"library.mpsgraphpackage\"}}}";
+            assert([manifestJSON writeToFile:[tmpRoot stringByAppendingPathComponent:@"manifest.json"]
+                                  atomically:YES encoding:NSUTF8StringEncoding error:&err] && err == nil);
+            NSDictionary *manifestPlist = @{@"Package Version": @{@"6.0.10": @{@"Original": @"model_0.mpsgraph"}}};
+            assert([manifestPlist writeToFile:[graphPath stringByAppendingPathComponent:@"manifest.plist"] atomically:YES]);
+
+            auto makeExt4 = [](NSInteger d0, NSInteger d1, NSInteger d2, NSInteger d3) {
+                const NSInteger vals[4] = {d0, d1, d2, d3};
+                return [[MTLTensorExtents alloc] initWithRank:4 values:vals];
+            };
+
+            // Input [W=3, H=3, Cin=1, N=1]: values 1..9
+            // Weight [kW=2, kH=2, Cin=1, Cout=2]:
+            //   filter 0: [[1, 0], [0, -1]] -> [1-5, 2-6, 4-8, 5-9] = [-4, -4, -4, -4]
+            //   filter 1: [[1, 1], [1,  1]] -> [1+2+4+5, 2+3+5+6, 4+5+7+8, 5+6+8+9] = [12, 16, 24, 28]
+            const float xVals[9] = {1,2,3, 4,5,6, 7,8,9};
+            const float wVals[8] = {1,0, 0,-1,  1,1, 1,1};
+            const float expRaw[8]  = {-4,-4,-4,-4,  12,16,24,28};
+            const float expRelu[8] = { 0, 0, 0, 0,  12,16,24,28};
+
+            id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+            assert(comp != nil && err == nil);
+            id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+            id<MTLSharedEvent> ev = [dev newSharedEvent];
+            uint64_t evVal = ev.signaledValue;
+
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool fp16 = (mode == 1);
+                const bool fusedRelu = (mode == 2);
+                const float tol = fp16 ? 5e-3f : 1e-4f;
+                const MTLTensorDataType dt = fp16 ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32;
+
+                NSString *model = [NSString stringWithFormat:
+                    @"MLIR20.0.0git %@mps builtin module func conv2d%@ return mps.arg0 inputA mps.arg1 weight mps.output0 output main",
+                    fp16 ? @"f16 " : @"", fusedRelu ? @" relu" : @""];
+                assert([model writeToFile:[graphPath stringByAppendingPathComponent:@"model_0.mpsgraph"]
+                               atomically:YES encoding:NSUTF8StringEncoding error:&err] && err == nil);
+
+                id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:tmpRoot isDirectory:YES] error:&err];
+                assert(lib != nil && err == nil);
+                MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
+                fn.library = lib;
+                fn.name = @"main";
+
+                MTL4MachineLearningPipelineDescriptor *pd = [MTL4MachineLearningPipelineDescriptor new];
+                pd.machineLearningFunctionDescriptor = fn;
+                [pd setInputDimensions:makeExt4(3, 3, 1, 1) atBufferIndex:0];
+                [pd setInputDimensions:makeExt4(2, 2, 1, 2) atBufferIndex:1];
+                id<MTL4MachineLearningPipelineState> pso = [comp newMachineLearningPipelineStateWithDescriptor:pd error:&err];
+                assert(pso != nil && err == nil);
+
+                id<MTLTensorBinding> outB = (id<MTLTensorBinding>)pso.reflection.bindings[2];
+                assert([outB.dimensions extentAtDimensionIndex:0] == 2 &&
+                       [outB.dimensions extentAtDimensionIndex:1] == 2 &&
+                       [outB.dimensions extentAtDimensionIndex:2] == 2 &&
+                       [outB.dimensions extentAtDimensionIndex:3] == 1);
+
+                if (mode == 0) {
+                    MTL4MachineLearningPipelineDescriptor *bad = [MTL4MachineLearningPipelineDescriptor new];
+                    bad.machineLearningFunctionDescriptor = fn;
+                    [bad setInputDimensions:makeExt4(3, 3, 1, 1) atBufferIndex:0];
+                    [bad setInputDimensions:makeExt4(2, 2, 2, 2) atBufferIndex:1]; // Cin mismatch
+                    NSError *be = nil;
+                    assert([comp newMachineLearningPipelineStateWithDescriptor:bad error:&be] == nil && be != nil);
+                }
+
+                auto makeT4 = [&](NSInteger w, NSInteger h, NSInteger c, NSInteger n, const float *vals) {
+                    MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+                    td.dimensions = makeExt4(w, h, c, n);
+                    td.dataType = dt;
+                    td.usage = MTLTensorUsageMachineLearning;
+                    td.resourceOptions = MTLResourceStorageModeShared;
+                    NSError *te = nil;
+                    id<MTLTensor> t = [dev newTensorWithDescriptor:td error:&te];
+                    assert(t != nil && te == nil);
+                    if (vals) {
+                        MTLTensorExtents *o = makeExt4(0,0,0,0), *d = makeExt4(w,h,c,n), *s = makeExt4(1, w, w*h, w*h*c);
+                        if (fp16) {
+                            __fp16 hVals[16] = {};
+                            for (NSInteger i = 0; i < w*h*c*n; ++i) hVals[i] = (__fp16)vals[i];
+                            [t replaceSliceOrigin:o sliceDimensions:d withBytes:hVals strides:s];
+                        } else {
+                            [t replaceSliceOrigin:o sliceDimensions:d withBytes:vals strides:s];
+                        }
+                    }
+                    return t;
+                };
+
+                id<MTLTensor> tX = makeT4(3, 3, 1, 1, xVals);
+                id<MTLTensor> tW = makeT4(2, 2, 1, 2, wVals);
+                id<MTLTensor> tY = makeT4(2, 2, 2, 1, nullptr);
+
+                MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+                atd.maxBufferBindCount = 3;
+                id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+                [at setResource:tX.gpuResourceID atBufferIndex:0];
+                [at setResource:tW.gpuResourceID atBufferIndex:1];
+                [at setResource:tY.gpuResourceID atBufferIndex:2];
+
+                MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                hd.size = pso.intermediatesHeapSize;
+                hd.storageMode = MTLStorageModePrivate;
+                id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+
+                uint64_t htp0 = 0, fb0 = 0, htp1 = 0, fb1 = 0;
+                nm_v2_mtl4_ml_get_stats(&htp0, &fb0, nullptr, nullptr);
+
+                id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+                [cb beginCommandBufferWithAllocator:alloc];
+                id<MTL4MachineLearningCommandEncoder> enc = [cb machineLearningCommandEncoder];
+                [enc setPipelineState:pso];
+                [enc setArgumentTable:at];
+                [enc dispatchNetworkWithIntermediatesHeap:heap];
+                [enc endEncoding];
+                [cb endCommandBuffer];
+
+                id<MTL4CommandBuffer> __unsafe_unretained bufs[] = { cb };
+                [q4 commit:bufs count:1];
+                [q4 signalEvent:ev value:++evVal];
+                assert([ev waitUntilSignaledValue:evVal timeoutMS:2000]);
+
+                nm_v2_mtl4_ml_get_stats(&htp1, &fb1, nullptr, nullptr);
+                assert(htp1 == htp0 && fb1 == fb0 + 1);
+
+                float got[8] = {};
+                MTLTensorExtents *o = makeExt4(0,0,0,0), *d = makeExt4(2,2,2,1), *s = makeExt4(1,2,4,8);
+                if (fp16) {
+                    __fp16 hOut[8] = {};
+                    [tY getBytes:hOut strides:s fromSliceOrigin:o sliceDimensions:d];
+                    for (int i = 0; i < 8; ++i) got[i] = (float)hOut[i];
+                } else {
+                    [tY getBytes:got strides:s fromSliceOrigin:o sliceDimensions:d];
+                }
+                const float *expVals = fusedRelu ? expRelu : expRaw;
+                for (int i = 0; i < 8; ++i) {
+                    assert(fabsf(got[i] - expVals[i]) <= tol);
+                }
+            }
+        } @finally {
+            [fm removeItemAtPath:tmpRoot error:nil];
+        }
+        printf("PASS: Metal 4 ML 4D Conv2D (FP32 + FP16 + fused conv2d->relu)\n");
+    }
+}
 #endif
 
 
@@ -10116,6 +11161,11 @@ int main() {
         NMV2_RUN_TEST(test_metal4_rate_map_invariants, dev);
         NMV2_RUN_TEST(test_metal4_ml_fp16_prewarm_and_fallback, dev);
         NMV2_RUN_TEST(test_metal4_soft_rt_bvh_instancing_motion_and_curves, dev);
+        NMV2_RUN_TEST(test_metal4_as_encoder_ops, dev);
+        NMV2_RUN_TEST(test_metal4_ml_activation_and_norm_ops, dev);
+        NMV2_RUN_TEST(test_metal4_sdpa_elem_and_attachment_map, dev);
+        NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
+        NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
