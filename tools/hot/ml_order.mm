@@ -109,6 +109,15 @@ static bool run_matmul_case(id<MTLDevice> dev,
     std::vector<float> hostA((size_t)M * K), hostB((size_t)K * N), refY((size_t)M * N, 0.0f);
     for (uint32_t i = 0; i < M * K; ++i) hostA[i] = (float)((int)(i % 7) - 3) * 0.25f;
     for (uint32_t i = 0; i < K * N; ++i) hostB[i] = (float)((int)((i * 3) % 5) - 2) * 0.25f;
+    if (getenv("FP32_DATA")) {
+        uint32_t state = 1234567;
+        auto sample = [&]() {
+            state = state * 1664525u + 1013904223u;
+            return (float)(state >> 8) / 16777216.f - 0.5f;
+        };
+        for (auto &v : hostA) v = sample();
+        for (auto &v : hostB) v = sample();
+    }
     for (uint32_t r = 0; r < M; ++r) {
         for (uint32_t c = 0; c < N; ++c) {
             float acc = 0.0f;
@@ -139,21 +148,32 @@ static bool run_matmul_case(id<MTLDevice> dev,
 
     bool mixed = getenv("MIXED") != nullptr;
     id<MTLTensor> output = mixed ? [dev newTensorWithDescriptor:td error:&err] : tY;
-    if (!output) return false;
+    td.dimensions = tA.dimensions;
+    id<MTLTensor> input = mixed ? [dev newTensorWithDescriptor:td error:&err] : tA;
+    if (!output || !input) return false;
+    [at setResource:input.gpuResourceID atBufferIndex:0];
     id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
     if (!rs || !heap) return false;
-    for (id<MTLAllocation> obj in @[tA,tB,tY,output,heap]) [rs addAllocation:obj];
+    for (id<MTLAllocation> obj in @[tA,tB,tY,output,input,heap]) [rs addAllocation:obj];
     [rs commit]; [q4 addResidencySet:rs];
     std::vector<double> timesUs;
     for (int it = 0; it < (mixed ? 1 : iters); ++it) {
         [alloc reset];
         uint64_t t0 = now_ns();
         [cb4 beginCommandBufferWithAllocator:alloc];
+        if (mixed) {
+            id<MTL4ComputeCommandEncoder> pre = [cb4 computeCommandEncoder];
+            [pre copyFromTensor:tA sourceOrigin:eOrig0 sourceDimensions:tA.dimensions
+                       toTensor:input destinationOrigin:eOrig0 destinationDimensions:input.dimensions];
+            [pre endEncoding];
+        }
         id<MTL4MachineLearningCommandEncoder> mlEnc = [cb4 machineLearningCommandEncoder];
         if (!mlEnc) {
             fprintf(stderr, "machineLearningCommandEncoder returned nil\n");
             return false;
         }
+        if (mixed) [mlEnc barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageMachineLearning
+                                  visibilityOptions:MTL4VisibilityOptionDevice];
         [mlEnc setPipelineState:pso];
         [mlEnc setArgumentTable:at];
         [mlEnc dispatchNetworkWithIntermediatesHeap:heap];

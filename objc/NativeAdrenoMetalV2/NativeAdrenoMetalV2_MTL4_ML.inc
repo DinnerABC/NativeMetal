@@ -681,6 +681,13 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             t->_dims[0] != spec.dims[0] || t->_dims[1] != spec.dims[1] ||
             t->_strides[0] != 1 || t->_strides[1] != t->_dims[0]) return false;
     }
+    NMV2Tensor *out = d.tensors[d.tensorCount - 1];
+    for (uint32_t i = 0; i + 1 < d.tensorCount; ++i) {
+        NMV2Tensor *in = d.tensors[i];
+        if (in->_backingBuffer == out->_backingBuffer &&
+            in->_bufferOffset < out->_bufferOffset + out->_byteSize &&
+            out->_bufferOffset < in->_bufferOffset + in->_byteSize) return false;
+    }
     auto &htp = nm_v2_mtl4_htp_runtime();
 
     if (pso->_opKind == NM_V2_ML_OP_MATMUL && d.tensorCount >= 3u &&
@@ -702,7 +709,18 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
         const bool isF32 = (tA->_dataType == MTLTensorDataTypeFloat32 && tY->_dataType == MTLTensorDataTypeFloat32);
         const bool isF16 = (tA->_dataType == MTLTensorDataTypeFloat16 && tY->_dataType == MTLTensorDataTypeFloat16);
         const uint64_t macs = (uint64_t)M * (uint64_t)K * (uint64_t)N;
-        const bool tryHtp = (isF32 || isF16) && (macs >= nm_v2_mtl4_ml_htp_min_macs());
+        // MM32 accumulates in FP32 but consumes FP16 inputs. Never silently
+        // narrow arbitrary FP32 operands, even when the threshold is forced.
+        auto lossless = [](const float *src, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                float v = src[i];
+                if (!__builtin_isfinite(v) || (float)(__fp16)v != v) return false;
+            }
+            return true;
+        };
+        const bool tryHtp = macs >= nm_v2_mtl4_ml_htp_min_macs() &&
+            (isF16 || (isF32 && lossless((const float *)pA, (size_t)M * K) &&
+                               lossless((const float *)pB, (size_t)K * N)));
 
         if (tryHtp) {
             // Pack A [M, K] and blocked-transpose B^T [N, K] into persistent FP16 scratch buffers.
@@ -784,11 +802,15 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             const float *fa = (const float *)pA;
             const float *fb = (const float *)pB;
             float *fy = (float *)pY;
-            for (uint32_t r = 0u; r < M; ++r) {
-                for (uint32_t c = 0u; c < N; ++c) {
-                    float acc = 0.0f;
-                    for (uint32_t k = 0u; k < K; ++k) acc += fa[(size_t)r * K + k] * fb[(size_t)k * N + c];
-                    fy[(size_t)r * N + c] = acc;
+            // Work across contiguous columns. Preserve each dot product's
+            // accumulation order and avoid the old K-strided reads of B.
+            for (uint32_t r = 0; r < M; ++r) {
+                float *row = fy + (size_t)r * N;
+                std::fill_n(row, N, 0.0f);
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float av = fa[(size_t)r * K + k];
+                    const float *rhs = fb + (size_t)k * N;
+                    for (uint32_t c = 0; c < N; ++c) row[c] += av * rhs[c];
                 }
             }
         } else if (isF16) {
