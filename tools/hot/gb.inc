@@ -101,6 +101,7 @@ if(mac||hot){
   }
   printf("MSAA samples=%d blend resolve bad=%d/64\n",samples,m);faults+=m;
  }
+#include "tier.inc"
  auto indirect=[d newBufferWithLength:256 options:MTLResourceStorageModeShared];CHECK(indirect);
  [rs addAllocation:indirect];[rs commit];
  MTLDispatchThreadgroupsIndirectArguments groups={{16,1,1}};

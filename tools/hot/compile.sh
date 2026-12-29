@@ -21,3 +21,6 @@ unzip -jo apple/rendering-a-scene-with-deferred-lighting-in-objective-c.zip 'Ren
 xcrun metal -std=metal4.0 -I sun gb.metal -o gb.metallib
 /opt/homebrew/opt/python@3.14/bin/python3.14 stress.py >stress.metal
 xcrun metal -std=metal4.0 stress.metal -o stress.metallib
+mkdir -p tier
+unzip -jo apple/managing-groups-of-resources-with-argument-buffers.zip 'Renderer/AAPLShaders.metal' 'Renderer/AAPLShaderTypes*.h' -d tier >/dev/null
+xcrun metal -std=metal4.0 -DUSE_METAL3=1 tier/AAPLShaders.metal -o tier.metallib
