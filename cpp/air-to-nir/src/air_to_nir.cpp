@@ -9636,24 +9636,22 @@ private:
             return true;
         }
         // 4. Subgroup votes, ballot, active_threads_mask, elect
-        if (op == "air.simd_all" && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
+        if ((op == "air.simd_all" || op == "air.simd_any") && a0()) {
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_all(&b_, 1, cond);
-            return true;
-        }
-        if (op == "air.simd_any" && a0()) {
+            const bool all = op == "air.simd_all";
             if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+                // Ballot only active invocations. Each word corresponds to one
+                // logical 32-lane group, even when the physical wave has 128 lanes.
+                auto *bits = _nir_build_ballot(&b_, 4, 32, all ? nir_inot(&b_,cond) : cond);
+                auto *group = nir_ushr_imm(&b_,nir_load_subgroup_invocation(&b_),5);
+                auto *word = nir_channel(&b_,bits,0);
+                for (unsigned i=1;i<4;++i)
+                    word=nir_bcsel(&b_,nir_ieq_imm(&b_,group,i),nir_channel(&b_,bits,i),word);
+                out.ssa = all ? nir_ieq_imm(&b_,word,0) : nir_ine_imm(&b_,word,0);
+            } else {
+                out.ssa = all ? _nir_build_vote_all(&b_,1,cond) : _nir_build_vote_any(&b_,1,cond);
             }
-            meta_.uses_subgroups = true;
-            nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_any(&b_, 1, cond);
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
