@@ -366,11 +366,12 @@ static inline void build_bvh2(const std::vector<Aabb> &primBounds,
 
         const uint32_t leftIdx = static_cast<uint32_t>(nodes.size());
         nodes.push_back(BvhNode{});
-        nodes.push_back(BvhNode{});
-        nodes[nodeIdx].leftOrFirst = leftIdx;
-        nodes[nodeIdx].primCount = 0u;
         self(self, leftIdx, start, mid - start);
-        self(self, leftIdx + 1u, mid, start + count - mid);
+        const uint32_t rightIdx = static_cast<uint32_t>(nodes.size());
+        nodes.push_back(BvhNode{});
+        self(self, rightIdx, mid, start + count - mid);
+        nodes[nodeIdx].leftOrFirst = static_cast<uint32_t>(nodes.size()); // DFS pre-order miss skip
+        nodes[nodeIdx].primCount = 0u;
     };
 
     buildNode(buildNode, 0u, 0u, static_cast<uint32_t>(primBounds.size()));
@@ -646,14 +647,15 @@ static inline void traverse_blas(const Blas &blas, const Vec3 &ro, const Vec3 &r
         fabsf(rd.z) > 1e-12f ? 1.f / rd.z : 1e12f,
     };
 
-    uint32_t stack[64];
-    int sp = 0;
-    float rootT = 0.f;
-    if (!intersect_aabb(blas.nodes[0], ro, invDir, tmin, best.distance, rootT)) return;
-    stack[sp++] = 0u;
-
-    while (sp > 0) {
-        const BvhNode &node = blas.nodes[stack[--sp]];
+    const uint32_t nodeCount = static_cast<uint32_t>(blas.nodes.size());
+    uint32_t idx = 0u;
+    while (idx < nodeCount) {
+        const BvhNode &node = blas.nodes[idx];
+        float boxT = 0.f;
+        if (!intersect_aabb(node, ro, invDir, tmin, best.distance, boxT)) {
+            idx = (node.primCount > 0u) ? (idx + 1u) : node.leftOrFirst;
+            continue;
+        }
         if (node.primCount > 0u) {
             for (uint32_t i = 0; i < node.primCount; ++i) {
                 const uint32_t pid = blas.primIndices[node.leftOrFirst + i];
@@ -714,26 +716,8 @@ static inline void traverse_blas(const Blas &blas, const Vec3 &ro, const Vec3 &r
                     if (acceptAnyHit) return;
                 }
             }
-        } else {
-            const uint32_t c0 = node.leftOrFirst;
-            const uint32_t c1 = c0 + 1u;
-            float t0 = 0.f, t1 = 0.f;
-            const bool h0 = intersect_aabb(blas.nodes[c0], ro, invDir, tmin, best.distance, t0);
-            const bool h1 = intersect_aabb(blas.nodes[c1], ro, invDir, tmin, best.distance, t1);
-            if (h0 && h1) {
-                if (t0 < t1) {
-                    if (sp < 64) stack[sp++] = c1;
-                    if (sp < 64) stack[sp++] = c0;
-                } else {
-                    if (sp < 64) stack[sp++] = c0;
-                    if (sp < 64) stack[sp++] = c1;
-                }
-            } else if (h0 && sp < 64) {
-                stack[sp++] = c0;
-            } else if (h1 && sp < 64) {
-                stack[sp++] = c1;
-            }
         }
+        ++idx;
     }
 }
 
@@ -748,15 +732,15 @@ static inline Hit trace_tlas(const Tlas &tlas, const Ray &ray, const IftCallback
         fabsf(ray.dir.z) > 1e-12f ? 1.f / ray.dir.z : 1e12f,
     };
 
-    uint32_t stack[64];
-    int sp = 0;
-    float rootT = 0.f;
-    if (!intersect_aabb(tlas.nodes[0], ray.origin, invDir, ray.tmin, best.distance, rootT))
-        return best;
-    stack[sp++] = 0u;
-
-    while (sp > 0) {
-        const BvhNode &node = tlas.nodes[stack[--sp]];
+    const uint32_t nodeCount = static_cast<uint32_t>(tlas.nodes.size());
+    uint32_t idx = 0u;
+    while (idx < nodeCount) {
+        const BvhNode &node = tlas.nodes[idx];
+        float boxT = 0.f;
+        if (!intersect_aabb(node, ray.origin, invDir, ray.tmin, best.distance, boxT)) {
+            idx = (node.primCount > 0u) ? (idx + 1u) : node.leftOrFirst;
+            continue;
+        }
         if (node.primCount > 0u) {
             for (uint32_t i = 0; i < node.primCount; ++i) {
                 const auto &inst = tlas.instances[tlas.instanceOrder[node.leftOrFirst + i]];
@@ -778,28 +762,140 @@ static inline Hit trace_tlas(const Tlas &tlas, const Ray &ray, const IftCallback
                               ray.acceptAnyHit, ift, best);
                 if (ray.acceptAnyHit && best.type != HitType::None) return best;
             }
-        } else {
-            const uint32_t c0 = node.leftOrFirst;
-            const uint32_t c1 = c0 + 1u;
-            float t0 = 0.f, t1 = 0.f;
-            const bool h0 = intersect_aabb(tlas.nodes[c0], ray.origin, invDir, ray.tmin, best.distance, t0);
-            const bool h1 = intersect_aabb(tlas.nodes[c1], ray.origin, invDir, ray.tmin, best.distance, t1);
-            if (h0 && h1) {
-                if (t0 < t1) {
-                    if (sp < 64) stack[sp++] = c1;
-                    if (sp < 64) stack[sp++] = c0;
-                } else {
-                    if (sp < 64) stack[sp++] = c0;
-                    if (sp < 64) stack[sp++] = c1;
-                }
-            } else if (h0 && sp < 64) {
-                stack[sp++] = c0;
-            } else if (h1 && sp < 64) {
-                stack[sp++] = c1;
-            }
         }
+        ++idx;
     }
     return best;
+}
+
+// ---------------------------------------------------------------------------
+// Flat GPU buffer serialization ABI (shared with air_to_nir.cpp BVH2 lowering)
+// ---------------------------------------------------------------------------
+// All offsets in bytes, 16-byte aligned. Primitives and instances are
+// pre-reordered by primIndices / instanceOrder so leaf traversal on GPU needs
+// zero indirection.
+
+static constexpr uint32_t kGpuBlasMagic = 0x53414C42u; // 'BLAS'
+static constexpr uint32_t kGpuTlasMagic = 0x53414C54u; // 'TLAS'
+
+struct alignas(16) GpuBlasHeader {
+    uint32_t magic = kGpuBlasMagic;
+    uint32_t nodeCount = 0;
+    uint32_t triCount = 0;
+    uint32_t nodesOffset = 64u;
+    uint32_t trisOffset = 64u;
+    uint32_t pad[11] = {0};
+};
+static_assert(sizeof(GpuBlasHeader) == 64, "GpuBlasHeader must be 64 bytes");
+
+// 64 bytes = 4 x vec4 for fast shift-6 indexing on GPU.
+struct alignas(16) GpuTri {
+    float v0x, v0y, v0z; uint32_t geomIndex;
+    float v1x, v1y, v1z; uint32_t primIndex;
+    float v2x, v2y, v2z; uint32_t opaque;
+    uint32_t pad[4];
+};
+static_assert(sizeof(GpuTri) == 64, "GpuTri must be 64 bytes");
+
+struct alignas(16) GpuTlasHeader {
+    uint32_t magic = kGpuTlasMagic;
+    uint32_t nodeCount = 0;
+    uint32_t instCount = 0;
+    uint32_t nodesOffset = 64u;
+    uint32_t instsOffset = 64u;
+    uint32_t pad[11] = {0};
+};
+static_assert(sizeof(GpuTlasHeader) == 64, "GpuTlasHeader must be 64 bytes");
+
+// 96 bytes = 6 x vec4. invRow0..2 are rows of the world->object 3x4 affine inverse.
+struct alignas(16) GpuInstance {
+    uint32_t blasVaLo;
+    uint32_t blasVaHi;
+    uint32_t instanceId;
+    uint32_t mask;
+    uint32_t userId;
+    uint32_t iftOffset;
+    uint32_t options;
+    uint32_t pad0;
+    float invRow0[4];
+    float invRow1[4];
+    float invRow2[4];
+    uint32_t pad1[4];
+};
+static_assert(sizeof(GpuInstance) == 96, "GpuInstance must be 96 bytes");
+
+static inline void serialize_triangle_blas_gpu(const Blas &blas, std::vector<uint8_t> &out) {
+    const uint32_t nodeCount = static_cast<uint32_t>(blas.nodes.size());
+    const uint32_t triCount = static_cast<uint32_t>(blas.primIndices.size());
+    const uint32_t nodesOff = sizeof(GpuBlasHeader);
+    const uint32_t trisOff = nodesOff + nodeCount * static_cast<uint32_t>(sizeof(BvhNode));
+    const size_t total = trisOff + static_cast<size_t>(triCount) * sizeof(GpuTri);
+    out.assign(total, 0u);
+
+    GpuBlasHeader hdr{};
+    hdr.magic = kGpuBlasMagic;
+    hdr.nodeCount = nodeCount;
+    hdr.triCount = triCount;
+    hdr.nodesOffset = nodesOff;
+    hdr.trisOffset = trisOff;
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    if (nodeCount > 0u) {
+        memcpy(out.data() + nodesOff, blas.nodes.data(), nodeCount * sizeof(BvhNode));
+    }
+    auto *dstTris = reinterpret_cast<GpuTri *>(out.data() + trisOff);
+    for (uint32_t i = 0; i < triCount; ++i) {
+        const auto &src = blas.triangles[blas.primIndices[i]];
+        GpuTri &gt = dstTris[i];
+        gt.v0x = src.v0.x; gt.v0y = src.v0.y; gt.v0z = src.v0.z; gt.geomIndex = src.geomIndex;
+        gt.v1x = src.v1.x; gt.v1y = src.v1.y; gt.v1z = src.v1.z; gt.primIndex = src.primIndex;
+        gt.v2x = src.v2.x; gt.v2y = src.v2.y; gt.v2z = src.v2.z; gt.opaque = src.opaque;
+    }
+}
+
+static inline void serialize_tlas_gpu(const Tlas &tlas,
+                                      const std::vector<uint64_t> &blasGpuVas,
+                                      std::vector<uint8_t> &out) {
+    const uint32_t nodeCount = static_cast<uint32_t>(tlas.nodes.size());
+    const uint32_t instCount = static_cast<uint32_t>(tlas.instanceOrder.size());
+    const uint32_t nodesOff = sizeof(GpuTlasHeader);
+    const uint32_t instsOff = nodesOff + nodeCount * static_cast<uint32_t>(sizeof(BvhNode));
+    const size_t total = instsOff + static_cast<size_t>(instCount) * sizeof(GpuInstance);
+    out.assign(total, 0u);
+
+    GpuTlasHeader hdr{};
+    hdr.magic = kGpuTlasMagic;
+    hdr.nodeCount = nodeCount;
+    hdr.instCount = instCount;
+    hdr.nodesOffset = nodesOff;
+    hdr.instsOffset = instsOff;
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    if (nodeCount > 0u) {
+        memcpy(out.data() + nodesOff, tlas.nodes.data(), nodeCount * sizeof(BvhNode));
+    }
+    auto *dstInsts = reinterpret_cast<GpuInstance *>(out.data() + instsOff);
+    for (uint32_t i = 0; i < instCount; ++i) {
+        const auto &src = tlas.instances[tlas.instanceOrder[i]];
+        GpuInstance &gi = dstInsts[i];
+        const uint64_t va = (src.blasIndex < blasGpuVas.size()) ? blasGpuVas[src.blasIndex] : 0ULL;
+        gi.blasVaLo = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+        gi.blasVaHi = static_cast<uint32_t>(va >> 32);
+        gi.instanceId = src.instanceId;
+        gi.mask = src.mask;
+        gi.userId = src.instanceId;
+        gi.iftOffset = src.iftOffset;
+        gi.options = src.options;
+        Mat4x3 inv{};
+        if (src.firstTransform < tlas.transforms.size() &&
+            invert_mat4x3(tlas.transforms[src.firstTransform], inv)) {
+            gi.invRow0[0] = inv.col[0][0]; gi.invRow0[1] = inv.col[1][0]; gi.invRow0[2] = inv.col[2][0]; gi.invRow0[3] = inv.col[3][0];
+            gi.invRow1[0] = inv.col[0][1]; gi.invRow1[1] = inv.col[1][1]; gi.invRow1[2] = inv.col[2][1]; gi.invRow1[3] = inv.col[3][1];
+            gi.invRow2[0] = inv.col[0][2]; gi.invRow2[1] = inv.col[1][2]; gi.invRow2[2] = inv.col[2][2]; gi.invRow2[3] = inv.col[3][2];
+        } else {
+            // Degenerate transform -> mark BLAS VA 0 so GPU skips it cleanly
+            gi.blasVaLo = 0u;
+            gi.blasVaHi = 0u;
+        }
+    }
 }
 
 } // namespace nm::rt

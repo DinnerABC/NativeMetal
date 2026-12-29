@@ -25495,8 +25495,11 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     }
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atIndex:(NSUInteger)index {
-    (void)accelerationStructure;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    uint64_t va = 0ULL;
+    if ([accelerationStructure isKindOfClass:[NMV2AccelerationStructure class]]) {
+        va = ((NMV2AccelerationStructure *)accelerationStructure).gpuAddress;
+    }
+    [self _writeHandle:va expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index {
     (void)visibleFunctionTable;
@@ -37774,6 +37777,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _computePipelineDirty = NO;
     _cmdBuf->_hasGpuCommands = YES;
     return YES;
+}
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                   atBufferIndex:(NSUInteger)bufferIndex {
+    if ([accelerationStructure isKindOfClass:[NMV2AccelerationStructure class]]) {
+        auto *as = (NMV2AccelerationStructure *)accelerationStructure;
+        [self setBuffer:as->_storage offset:0 atIndex:bufferIndex];
+        for (id<MTLAccelerationStructure> item in as->_retainedBlas) {
+            if ([item isKindOfClass:[NMV2AccelerationStructure class]]) {
+                auto *bas = (NMV2AccelerationStructure *)item;
+                if (bas->_storage) {
+                    [self useResource:bas->_storage usage:MTLResourceUsageRead];
+                }
+            }
+        }
+    } else {
+        [self setBuffer:nil offset:0 atIndex:bufferIndex];
+    }
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= kNMV2MaxComputeBufferSlots) return;

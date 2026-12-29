@@ -4053,13 +4053,19 @@ private:
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
                 break;
             }
-            case AirArgKind::AccelerationStructure:
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            "raytracing acceleration_structure argument arg " +
-                                std::to_string(arg.arg_index) + " (" + arg.arg_name + ")" +
-                                " loc=" + std::to_string(arg.location_index) +
-                                " type=" + arg.type_name +
-                                " (Adreno 740 RT traversal/intersection not yet implemented)");
+            case AirArgKind::AccelerationStructure: {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::DeviceBuffer;
+                av.ptr.metal_index = arg.location_index;
+                av.ptr.desc_slot = arg.location_index;
+                av.ptr.access = static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+                av.ptr.address_space = 1u;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                av.ptr.argbuf_name = arg.arg_name;
+                mark_compact_slot_used(arg.location_index);
+                record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
+                break;
+            }
             case AirArgKind::IntersectionFunctionTable:
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             "raytracing intersection_function_table argument arg " +
@@ -8380,6 +8386,316 @@ private:
             out.ptr.vft_location = args[0].ptr.vft_location;
             out.ptr.vft_index = vidx;
             out.ptr.byte_offset = vidx;
+            return true;
+        }
+
+        // Ray tracing helpers & software BVH2 traversal (Apple 44 instanced triangles)
+        if (name == "air.get_null_intersection_function_table") {
+            out.is_ptr = true;
+            out.ptr.kind = PtrKind::GlobalAddr;
+            out.ptr.global_va = nir_imm_int64(&b_, 0);
+            out.ptr.byte_offset = nir_imm_int(&b_, 0);
+            return true;
+        }
+        if (name == "air.is_null_instance_acceleration_structure") {
+            if (!args.empty() && args[0].is_ptr && can_materialize_buffer_va(args[0].ptr)) {
+                nir_def *va = materialize_buffer_va(args[0].ptr);
+                out.ssa = va ? nir_ieq_imm(&b_, va, 0) : nir_imm_true(&b_);
+            } else {
+                out.ssa = nir_imm_true(&b_);
+            }
+            return true;
+        }
+        if (name == "air.intersect.instancing.triangle_data") {
+            if (args.size() < 6 || !args[0].ssa || !args[1].ssa || !args[2].ssa ||
+                !args[3].ssa || !args[4].is_ptr || !args[5].ssa ||
+                !can_materialize_buffer_va(args[4].ptr)) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid operands");
+            }
+            nir_def *rayOrig = args[0].ssa;
+            nir_def *rayDir = args[1].ssa;
+            nir_def *tmin = args[2].ssa;
+            nir_def *tmax = args[3].ssa;
+            nir_def *tlasVa = materialize_buffer_va(args[4].ptr);
+            nir_def *rayMask = as_u32(args[5].ssa);
+            if (!tlasVa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " cannot materialize AS VA");
+
+            auto load_u4 = [&](nir_def *addr) -> nir_def * {
+                struct _nir_load_global_indices gidx{};
+                gidx.access = static_cast<enum gl_access_qualifier>(0);
+                gidx.align_mul = 16u;
+                gidx.align_offset = 0u;
+                return _nir_build_load_global(&b_, 4, 32, addr, gidx);
+            };
+            auto safe_rcp = [&](nir_def *v) -> nir_def * {
+                nir_def *small = nir_flt(&b_, nir_fabs(&b_, v), nir_imm_float(&b_, 1e-12f));
+                nir_def *denom = nir_bcsel(&b_, small, nir_imm_float(&b_, 1e-12f), v);
+                return nir_frcp(&b_, denom);
+            };
+            auto vec3_rcp = [&](nir_def *d) -> nir_def * {
+                return nir_vec3(&b_,
+                                safe_rcp(nir_channel(&b_, d, 0)),
+                                safe_rcp(nir_channel(&b_, d, 1)),
+                                safe_rcp(nir_channel(&b_, d, 2)));
+            };
+            auto dot3 = [&](nir_def *a, nir_def *b) -> nir_def * {
+                nir_def *p = nir_fmul(&b_, nir_channel(&b_, a, 0), nir_channel(&b_, b, 0));
+                p = nir_fadd(&b_, nir_fmul(&b_, nir_channel(&b_, a, 1), nir_channel(&b_, b, 1)), p);
+                return nir_fadd(&b_, nir_fmul(&b_, nir_channel(&b_, a, 2), nir_channel(&b_, b, 2)), p);
+            };
+            auto cross3 = [&](nir_def *a, nir_def *b) -> nir_def * {
+                nir_def *ax = nir_channel(&b_, a, 0), *ay = nir_channel(&b_, a, 1), *az = nir_channel(&b_, a, 2);
+                nir_def *bx = nir_channel(&b_, b, 0), *by = nir_channel(&b_, b, 1), *bz = nir_channel(&b_, b, 2);
+                return nir_vec3(&b_,
+                                nir_fsub(&b_, nir_fmul(&b_, ay, bz), nir_fmul(&b_, az, by)),
+                                nir_fsub(&b_, nir_fmul(&b_, az, bx), nir_fmul(&b_, ax, bz)),
+                                nir_fsub(&b_, nir_fmul(&b_, ax, by), nir_fmul(&b_, ay, bx)));
+            };
+            auto test_aabb = [&](nir_def *n0, nir_def *n1, nir_def *ro, nir_def *invD,
+                                 nir_def *tMin, nir_def *curMax) -> nir_def * {
+                nir_def *lo = nir_vec3(&b_, nir_channel(&b_, n0, 0), nir_channel(&b_, n0, 1), nir_channel(&b_, n0, 2));
+                nir_def *hi = nir_vec3(&b_, nir_channel(&b_, n1, 0), nir_channel(&b_, n1, 1), nir_channel(&b_, n1, 2));
+                nir_def *d0 = nir_fmul(&b_, nir_fsub(&b_, lo, ro), invD);
+                nir_def *d1 = nir_fmul(&b_, nir_fsub(&b_, hi, ro), invD);
+                nir_def *mn = nir_fmin(&b_, d0, d1);
+                nir_def *mx = nir_fmax(&b_, d0, d1);
+                nir_def *t0 = nir_fmax(&b_, tMin, nir_fmax(&b_, nir_channel(&b_, mn, 0),
+                                       nir_fmax(&b_, nir_channel(&b_, mn, 1), nir_channel(&b_, mn, 2))));
+                nir_def *t1 = nir_fmin(&b_, curMax, nir_fmin(&b_, nir_channel(&b_, mx, 0),
+                                       nir_fmin(&b_, nir_channel(&b_, mx, 1), nir_channel(&b_, mx, 2))));
+                return nir_fge(&b_, t1, t0);
+            };
+
+            nir_variable *vBestType  = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_type");
+            nir_variable *vBestDist  = nir_local_variable_create(b_.impl, glsl_float_type(), "rt_dist");
+            nir_variable *vBestPrim  = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_prim");
+            nir_variable *vBestGeom  = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_geom");
+            nir_variable *vBestInst  = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_inst");
+            nir_variable *vBestU     = nir_local_variable_create(b_.impl, glsl_float_type(), "rt_u");
+            nir_variable *vBestV     = nir_local_variable_create(b_.impl, glsl_float_type(), "rt_v");
+            nir_variable *vBestFront = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_front");
+            nir_variable *vTlasIdx   = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_tlas_idx");
+            nir_variable *vBlasIdx   = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_blas_idx");
+            nir_variable *vInstI     = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_inst_i");
+            nir_variable *vTriI      = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_tri_i");
+
+            nir_store_var(&b_, vBestType, nir_imm_int(&b_, 0), 1);
+            nir_store_var(&b_, vBestDist, tmax, 1);
+            nir_store_var(&b_, vBestPrim, nir_imm_int(&b_, 0), 1);
+            nir_store_var(&b_, vBestGeom, nir_imm_int(&b_, 0), 1);
+            nir_store_var(&b_, vBestInst, nir_imm_int(&b_, 0), 1);
+            nir_store_var(&b_, vBestU, nir_imm_float(&b_, 0.f), 1);
+            nir_store_var(&b_, vBestV, nir_imm_float(&b_, 0.f), 1);
+            nir_store_var(&b_, vBestFront, nir_imm_int(&b_, 1), 1);
+
+            nir_def *rayInvDir = vec3_rcp(rayDir);
+
+            nir_push_if(&b_, nir_ine_imm(&b_, tlasVa, 0));
+            {
+                nir_def *th0 = load_u4(tlasVa);
+                nir_def *th1 = load_u4(nir_iadd_imm(&b_, tlasVa, 16));
+                nir_def *tMagic = nir_channel(&b_, th0, 0);
+                nir_def *tNodeCnt = nir_channel(&b_, th0, 1);
+                nir_def *tNodesOff = nir_channel(&b_, th0, 3);
+                nir_def *tInstsOff = nir_channel(&b_, th1, 0);
+                nir_def *tValid = nir_iand(&b_, nir_ieq_imm(&b_, tMagic, 0x53414C54u),
+                                           nir_ugt_imm(&b_, tNodeCnt, 0));
+                nir_push_if(&b_, tValid);
+                {
+                    nir_def *tNodesVa = nir_iadd(&b_, tlasVa, nir_u2u64(&b_, tNodesOff));
+                    nir_def *tInstsVa = nir_iadd(&b_, tlasVa, nir_u2u64(&b_, tInstsOff));
+                    nir_store_var(&b_, vTlasIdx, nir_imm_int(&b_, 0), 1);
+
+                    // Stackless DFS pre-order TLAS loop (zero stack array registers!)
+                    nir_push_loop(&b_);
+                    {
+                        nir_def *tnIdx = nir_load_var(&b_, vTlasIdx);
+                        nir_push_if(&b_, nir_uge(&b_, tnIdx, tNodeCnt));
+                        nir_jump(&b_, nir_jump_break);
+                        nir_pop_if(&b_, nullptr);
+
+                        nir_def *tnVa = nir_iadd(&b_, tNodesVa, nir_u2u64(&b_, nir_ishl_imm(&b_, tnIdx, 5)));
+                        nir_def *tn0 = load_u4(tnVa);
+                        nir_def *tn1 = load_u4(nir_iadd_imm(&b_, tnVa, 16));
+                        nir_def *tLeft = nir_channel(&b_, tn0, 3);
+                        nir_def *tCnt = nir_channel(&b_, tn1, 3);
+                        nir_def *tNext = nir_iadd_imm(&b_, tnIdx, 1);
+
+                        nir_push_if(&b_, test_aabb(tn0, tn1, rayOrig, rayInvDir, tmin, nir_load_var(&b_, vBestDist)));
+                        {
+                            nir_push_if(&b_, nir_ugt_imm(&b_, tCnt, 0));
+                            {
+                                // TLAS leaf: iterate instances
+                                nir_store_var(&b_, vInstI, nir_imm_int(&b_, 0), 1);
+                                nir_push_loop(&b_);
+                                {
+                                    nir_def *ii = nir_load_var(&b_, vInstI);
+                                    nir_push_if(&b_, nir_uge(&b_, ii, tCnt));
+                                    nir_jump(&b_, nir_jump_break);
+                                    nir_pop_if(&b_, nullptr);
+                                    nir_store_var(&b_, vInstI, nir_iadd_imm(&b_, ii, 1), 1);
+
+                                    nir_def *instSlot = nir_iadd(&b_, tLeft, ii);
+                                    nir_def *instVa = nir_iadd(&b_, tInstsVa, nir_u2u64(&b_, nir_imul_imm(&b_, instSlot, 96)));
+                                    nir_def *ig0 = load_u4(instVa);
+                                    nir_def *blasVa = nir_pack_64_2x32_split(&b_, nir_channel(&b_, ig0, 0), nir_channel(&b_, ig0, 1));
+                                    nir_def *instId = nir_channel(&b_, ig0, 2);
+                                    nir_def *instMask = nir_channel(&b_, ig0, 3);
+                                    nir_def *instOk = nir_iand(&b_, nir_ine_imm(&b_, nir_iand(&b_, instMask, rayMask), 0),
+                                                               nir_ine_imm(&b_, blasVa, 0));
+                                    nir_push_if(&b_, instOk);
+                                    {
+                                        nir_def *row0 = load_u4(nir_iadd_imm(&b_, instVa, 32));
+                                        nir_def *row1 = load_u4(nir_iadd_imm(&b_, instVa, 48));
+                                        nir_def *row2 = load_u4(nir_iadd_imm(&b_, instVa, 64));
+                                        nir_def *r0v = nir_vec3(&b_, nir_channel(&b_, row0, 0), nir_channel(&b_, row0, 1), nir_channel(&b_, row0, 2));
+                                        nir_def *r1v = nir_vec3(&b_, nir_channel(&b_, row1, 0), nir_channel(&b_, row1, 1), nir_channel(&b_, row1, 2));
+                                        nir_def *r2v = nir_vec3(&b_, nir_channel(&b_, row2, 0), nir_channel(&b_, row2, 1), nir_channel(&b_, row2, 2));
+                                        nir_def *objOrig = nir_vec3(&b_,
+                                            nir_fadd(&b_, dot3(r0v, rayOrig), nir_channel(&b_, row0, 3)),
+                                            nir_fadd(&b_, dot3(r1v, rayOrig), nir_channel(&b_, row1, 3)),
+                                            nir_fadd(&b_, dot3(r2v, rayOrig), nir_channel(&b_, row2, 3)));
+                                        nir_def *objDir = nir_vec3(&b_, dot3(r0v, rayDir), dot3(r1v, rayDir), dot3(r2v, rayDir));
+                                        nir_def *objInvDir = vec3_rcp(objDir);
+
+                                        nir_def *bh0 = load_u4(blasVa);
+                                        nir_def *bh1 = load_u4(nir_iadd_imm(&b_, blasVa, 16));
+                                        nir_def *bMagic = nir_channel(&b_, bh0, 0);
+                                        nir_def *bNodeCnt = nir_channel(&b_, bh0, 1);
+                                        nir_def *bNodesOff = nir_channel(&b_, bh0, 3);
+                                        nir_def *bTrisOff = nir_channel(&b_, bh1, 0);
+                                        nir_def *bValid = nir_iand(&b_, nir_ieq_imm(&b_, bMagic, 0x53414C42u),
+                                                                   nir_ugt_imm(&b_, bNodeCnt, 0));
+                                        nir_push_if(&b_, bValid);
+                                        {
+                                            nir_def *bNodesVa = nir_iadd(&b_, blasVa, nir_u2u64(&b_, bNodesOff));
+                                            nir_def *bTrisVa = nir_iadd(&b_, blasVa, nir_u2u64(&b_, bTrisOff));
+                                            nir_store_var(&b_, vBlasIdx, nir_imm_int(&b_, 0), 1);
+
+                                            // Stackless DFS pre-order BLAS loop
+                                            nir_push_loop(&b_);
+                                            {
+                                                nir_def *bnIdx = nir_load_var(&b_, vBlasIdx);
+                                                nir_push_if(&b_, nir_uge(&b_, bnIdx, bNodeCnt));
+                                                nir_jump(&b_, nir_jump_break);
+                                                nir_pop_if(&b_, nullptr);
+
+                                                nir_def *bnVa = nir_iadd(&b_, bNodesVa, nir_u2u64(&b_, nir_ishl_imm(&b_, bnIdx, 5)));
+                                                nir_def *bn0 = load_u4(bnVa);
+                                                nir_def *bn1 = load_u4(nir_iadd_imm(&b_, bnVa, 16));
+                                                nir_def *bLeft = nir_channel(&b_, bn0, 3);
+                                                nir_def *bCnt = nir_channel(&b_, bn1, 3);
+                                                nir_def *bNext = nir_iadd_imm(&b_, bnIdx, 1);
+
+                                                nir_push_if(&b_, test_aabb(bn0, bn1, objOrig, objInvDir, tmin, nir_load_var(&b_, vBestDist)));
+                                                {
+                                                    nir_push_if(&b_, nir_ugt_imm(&b_, bCnt, 0));
+                                                    {
+                                                        // BLAS leaf: Möller–Trumbore ray-triangle
+                                                        nir_store_var(&b_, vTriI, nir_imm_int(&b_, 0), 1);
+                                                        nir_push_loop(&b_);
+                                                        {
+                                                            nir_def *ti = nir_load_var(&b_, vTriI);
+                                                            nir_push_if(&b_, nir_uge(&b_, ti, bCnt));
+                                                            nir_jump(&b_, nir_jump_break);
+                                                            nir_pop_if(&b_, nullptr);
+                                                            nir_store_var(&b_, vTriI, nir_iadd_imm(&b_, ti, 1), 1);
+
+                                                            nir_def *triSlot = nir_iadd(&b_, bLeft, ti);
+                                                            nir_def *triVa = nir_iadd(&b_, bTrisVa, nir_u2u64(&b_, nir_ishl_imm(&b_, triSlot, 6)));
+                                                            nir_def *tv0 = load_u4(triVa);
+                                                            nir_def *tv1 = load_u4(nir_iadd_imm(&b_, triVa, 16));
+                                                            nir_def *tv2 = load_u4(nir_iadd_imm(&b_, triVa, 32));
+                                                            nir_def *v0 = nir_vec3(&b_, nir_channel(&b_, tv0, 0), nir_channel(&b_, tv0, 1), nir_channel(&b_, tv0, 2));
+                                                            nir_def *v1 = nir_vec3(&b_, nir_channel(&b_, tv1, 0), nir_channel(&b_, tv1, 1), nir_channel(&b_, tv1, 2));
+                                                            nir_def *v2 = nir_vec3(&b_, nir_channel(&b_, tv2, 0), nir_channel(&b_, tv2, 1), nir_channel(&b_, tv2, 2));
+
+                                                            nir_def *e1 = nir_fsub(&b_, v1, v0);
+                                                            nir_def *e2 = nir_fsub(&b_, v2, v0);
+                                                            nir_def *pvec = cross3(objDir, e2);
+                                                            nir_def *det = dot3(e1, pvec);
+                                                            nir_push_if(&b_, nir_fge(&b_, nir_fabs(&b_, det), nir_imm_float(&b_, 1e-12f)));
+                                                            {
+                                                                nir_def *invDet = nir_frcp(&b_, det);
+                                                                nir_def *tvec = nir_fsub(&b_, objOrig, v0);
+                                                                nir_def *u = nir_fmul(&b_, dot3(tvec, pvec), invDet);
+                                                                nir_def *qvec = cross3(tvec, e1);
+                                                                nir_def *v = nir_fmul(&b_, dot3(objDir, qvec), invDet);
+                                                                nir_def *t = nir_fmul(&b_, dot3(e2, qvec), invDet);
+                                                                nir_def *uvOk = nir_iand(&b_,
+                                                                    nir_iand(&b_, nir_fge(&b_, u, nir_imm_float(&b_, 0.f)),
+                                                                                  nir_fge(&b_, v, nir_imm_float(&b_, 0.f))),
+                                                                    nir_fge(&b_, nir_imm_float(&b_, 1.f), nir_fadd(&b_, u, v)));
+                                                                nir_def *tOk = nir_iand(&b_, nir_fge(&b_, t, tmin),
+                                                                                             nir_flt(&b_, t, nir_load_var(&b_, vBestDist)));
+                                                                nir_push_if(&b_, nir_iand(&b_, uvOk, tOk));
+                                                                {
+                                                                    nir_store_var(&b_, vBestType, nir_imm_int(&b_, 1), 1);
+                                                                    nir_store_var(&b_, vBestDist, t, 1);
+                                                                    nir_store_var(&b_, vBestGeom, nir_channel(&b_, tv0, 3), 1);
+                                                                    nir_store_var(&b_, vBestPrim, nir_channel(&b_, tv1, 3), 1);
+                                                                    nir_store_var(&b_, vBestInst, instId, 1);
+                                                                    nir_store_var(&b_, vBestU, u, 1);
+                                                                    nir_store_var(&b_, vBestV, v, 1);
+                                                                    nir_store_var(&b_, vBestFront,
+                                                                        nir_bcsel(&b_, nir_flt(&b_, nir_imm_float(&b_, 0.f), det),
+                                                                                  nir_imm_int(&b_, 1), nir_imm_int(&b_, 0)), 1);
+                                                                }
+                                                                nir_pop_if(&b_, nullptr);
+                                                            }
+                                                            nir_pop_if(&b_, nullptr);
+                                                        }
+                                                        nir_pop_loop(&b_, nullptr);
+                                                    }
+                                                    nir_pop_if(&b_, nullptr);
+                                                    nir_store_var(&b_, vBlasIdx, bNext, 1);
+                                                }
+                                                nir_push_else(&b_, nullptr);
+                                                {
+                                                    nir_store_var(&b_, vBlasIdx,
+                                                        nir_bcsel(&b_, nir_ugt_imm(&b_, bCnt, 0), bNext, bLeft), 1);
+                                                }
+                                                nir_pop_if(&b_, nullptr);
+                                            }
+                                            nir_pop_loop(&b_, nullptr);
+                                        }
+                                        nir_pop_if(&b_, nullptr);
+                                    }
+                                    nir_pop_if(&b_, nullptr);
+                                }
+                                nir_pop_loop(&b_, nullptr);
+                            }
+                            nir_pop_if(&b_, nullptr);
+                            nir_store_var(&b_, vTlasIdx, tNext, 1);
+                        }
+                        nir_push_else(&b_, nullptr);
+                        {
+                            nir_store_var(&b_, vTlasIdx,
+                                nir_bcsel(&b_, nir_ugt_imm(&b_, tCnt, 0), tNext, tLeft), 1);
+                        }
+                        nir_pop_if(&b_, nullptr);
+                    }
+                    nir_pop_loop(&b_, nullptr);
+                }
+                nir_pop_if(&b_, nullptr);
+            }
+            nir_pop_if(&b_, nullptr);
+
+            // Build 9-field intersection_result<triangle_data, instancing> aggregate
+            out.is_agg = true;
+            out.agg.resize(9);
+            out.agg[0].ssa = nir_load_var(&b_, vBestType);
+            out.agg[1].ssa = nir_load_var(&b_, vBestDist);
+            out.agg[2].ssa = nir_load_var(&b_, vBestPrim);
+            out.agg[3].ssa = nir_load_var(&b_, vBestGeom);
+            out.agg[4].is_ptr = true;
+            out.agg[4].ptr.kind = PtrKind::GlobalAddr;
+            out.agg[4].ptr.global_va = nir_imm_int64(&b_, 0);
+            out.agg[4].ptr.byte_offset = nir_imm_int(&b_, 0);
+            out.agg[5].ssa = nir_load_var(&b_, vBestInst);
+            out.agg[6].ssa = nir_load_var(&b_, vBestInst);
+            out.agg[7].ssa = nir_vec2(&b_, nir_load_var(&b_, vBestU), nir_load_var(&b_, vBestV));
+            out.agg[8].ssa = nir_ine_imm(&b_, nir_load_var(&b_, vBestFront), 0);
             return true;
         }
 

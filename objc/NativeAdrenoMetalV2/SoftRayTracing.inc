@@ -254,9 +254,23 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
                 }
             }
         }
-        if (sawCurve) nm::rt::build_curve_blas(as->_blas);
-        else if (sawMotion) nm::rt::build_motion_triangle_blas(as->_blas);
-        else nm::rt::build_triangle_blas(as->_blas);
+        if (sawCurve) {
+            nm::rt::build_curve_blas(as->_blas);
+        } else if (sawMotion) {
+            nm::rt::build_motion_triangle_blas(as->_blas);
+        } else {
+            nm::rt::build_triangle_blas(as->_blas);
+            std::vector<uint8_t> gpuBytes;
+            nm::rt::serialize_triangle_blas_gpu(as->_blas, gpuBytes);
+            if (gpuBytes.size() > as->_storage.length && as->_device) {
+                id<MTLBuffer> bigger = [as->_device newBufferWithLength:gpuBytes.size()
+                                                                options:MTLResourceStorageModeShared];
+                if (bigger) { as->_storage = bigger; as->_size = gpuBytes.size(); }
+            }
+            if (as->_storage.contents && gpuBytes.size() <= as->_storage.length) {
+                memcpy(as->_storage.contents, gpuBytes.data(), gpuBytes.size());
+            }
+        }
         return true;
     }
 
@@ -319,6 +333,26 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
             as->_tlas.instances.push_back(ie);
         }
         nm::rt::build_tlas(as->_tlas);
+        std::vector<uint64_t> blasVas;
+        blasVas.reserve(as->_retainedBlas.count);
+        for (id<MTLAccelerationStructure> item in as->_retainedBlas) {
+            if ([item isKindOfClass:[NMV2AccelerationStructure class]]) {
+                auto *bas = (NMV2AccelerationStructure *)item;
+                blasVas.push_back(bas->_storage ? bas->_storage.gpuAddress : 0ULL);
+            } else {
+                blasVas.push_back(0ULL);
+            }
+        }
+        std::vector<uint8_t> gpuBytes;
+        nm::rt::serialize_tlas_gpu(as->_tlas, blasVas, gpuBytes);
+        if (gpuBytes.size() > as->_storage.length && as->_device) {
+            id<MTLBuffer> bigger = [as->_device newBufferWithLength:gpuBytes.size()
+                                                            options:MTLResourceStorageModeShared];
+            if (bigger) { as->_storage = bigger; as->_size = gpuBytes.size(); }
+        }
+        if (as->_storage.contents && gpuBytes.size() <= as->_storage.length) {
+            memcpy(as->_storage.contents, gpuBytes.data(), gpuBytes.size());
+        }
         return true;
     }
     return false;
@@ -339,7 +373,7 @@ static MTLAccelerationStructureSizes nm_rt_compute_sizes(MTLAccelerationStructur
     } else if ([descriptor isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]]) {
         prims += ((MTLInstanceAccelerationStructureDescriptor *)descriptor).instanceCount * 2u;
     }
-    const NSUInteger asBytes = std::max<NSUInteger>(4096u, ((prims * 128u) + 255u) & ~(NSUInteger)255u);
+    const NSUInteger asBytes = std::max<NSUInteger>(4096u, ((prims * 192u) + 255u) & ~(NSUInteger)255u);
     return MTLAccelerationStructureSizes{asBytes, asBytes, asBytes / 2u};
 }
 
