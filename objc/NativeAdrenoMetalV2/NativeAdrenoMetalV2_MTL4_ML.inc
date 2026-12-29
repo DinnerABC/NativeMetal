@@ -71,6 +71,7 @@ struct NMV2HtpRuntime {
     FnRpcDeinit rpcDeinit = nullptr;
     uint64_t skelHandle = 0ULL;
     uint32_t caps[8] = {0};
+    uint32_t features = 0;
     bool triedLoad = false;
     bool live = false;
 
@@ -160,6 +161,12 @@ struct NMV2HtpRuntime {
             skelHandle = 0ULL;
             if (rpcDeinit) rpcDeinit();
             return false;
+        }
+        features = 0;
+        if (caps[1] == 73 && caps[3] == 4) {
+            NMV2HtpRemoteArg featureArg = {};
+            featureArg.buf = {&features, sizeof(features)};
+            if (invoke64(skelHandle, 0x05000100u, &featureArg)) features = 0;
         }
         live = true;
         if (getenv("NM_MTL4_ML_LOG")) {
@@ -755,7 +762,11 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             }
             return true;
         };
-        const bool tryHtp = macs >= nm_v2_mtl4_ml_htp_min_macs(isF32) &&
+        // Only select the measured four-worker panel geometry automatically.
+        const auto threshold = nm_v2_mtl4_ml_htp_min_macs(isF32);
+        const bool panel = isF32 && threshold == UINT64_MAX && M >= 256 && !(M % 4) &&
+            N >= 512 && !(N % 256) && K >= 256 && K <= 1024 && !(K % 64);
+        const bool tryHtp = (panel || macs >= threshold) &&
             (isF16 || (isF32 && lossless((const float *)pA, (size_t)M * K) &&
                                lossless((const float *)pB, (size_t)K * N)));
 
@@ -764,7 +775,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             os_unfair_lock_lock(&htp.lock);
             // Serialize packing and RPC together. Large operands are written
             // directly into the mapped pool, avoiding two staging copies.
-            const bool htpReady = htp.ensureOpenLocked();
+            const bool htpReady = htp.ensureOpenLocked() && (!panel || (htp.features & 16u));
             auto packBuffer = [&](NMV2HtpDmaBuf &slot, std::vector<uint16_t> &scratch, size_t count) -> uint16_t * {
                 if (!htpReady) return nullptr;
                 if (count > 32768u && htp.rpcAlloc)

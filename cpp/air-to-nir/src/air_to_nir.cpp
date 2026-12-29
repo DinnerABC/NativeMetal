@@ -2744,6 +2744,27 @@ private:
         return nir_ishl_imm(&b_, u, 16);
     }
 
+    bool uses_tensor_args() const {
+        for (const auto &a: entry_.inputs)
+            if (a.type_name.rfind("tensor<", 0) == 0) return true;
+        return false;
+    }
+
+    // Adreno conversion truncates. Round normal significands to nearest
+    // even explicitly. Adding 0.5f rounds subnormals at a 2^-24 spacing.
+    nir_def *tensor_half_rne(nir_def *v) {
+        auto *sign = nir_iand_imm(&b_,nir_ushr_imm(&b_,v,16),0x8000);
+        auto *mag = nir_iand_imm(&b_,v,0x7fffffff);
+        auto *tie = nir_iand_imm(&b_,nir_ushr_imm(&b_,mag,13),1);
+        auto *rounded = nir_iadd(&b_,nir_iadd_imm(&b_,mag,0xfff),tie);
+        auto *normal = nir_iadd_imm(&b_,nir_ushr_imm(&b_,rounded,13),-0x1c000);
+        auto *tiny = nir_iadd_imm(&b_,nir_fadd_imm(&b_,mag,0.5f),-0x3f000000);
+        auto *mant = nir_bcsel(&b_,nir_ult_imm(&b_,mag,0x38800000),tiny,normal);
+        mant = nir_bcsel(&b_,nir_uge_imm(&b_,mag,0x477ff000),nir_imm_int(&b_,0x7c00),mant);
+        mant = nir_bcsel(&b_,nir_uge_imm(&b_,mag,0x7f800001),nir_imm_int(&b_,0x7e00),mant);
+        return nir_u2u16(&b_,nir_ior(&b_,sign,mant));
+    }
+
     nir_def *f32_to_bf16(nir_def *f32) {
         nir_def *v = (f32->bit_size == 32) ? f32 : nir_f2f32(&b_, f32);
         nir_def *lsb = nir_iand_imm(&b_, nir_ushr_imm(&b_, v, 16), 1);
@@ -6083,7 +6104,7 @@ private:
                                    cur_mod_->types[cur_mod_->types[val.type_id].elem_type].kind == TypeKind::Half));
         nir_def *sv = val.ssa;
         if (is_half_mem && !opts_.allow_fp16 && bs == 32) {
-            sv = nir_f2f16(&b_, sv);
+            sv = uses_tensor_args() ? tensor_half_rne(sv) : nir_f2f16(&b_, sv);
             bs = 16;
         } else if (bs == 1) {
             sv = nir_b2i8(&b_, sv);
@@ -6394,6 +6415,7 @@ private:
             case 7: { // FPTrunc
                 if (dst_is_bf16) out.ssa = src_is_bf16 ? s : f32_to_bf16(s);
                 else if (src_is_bf16) { nir_def *f32 = bf16_to_f32(s); out.ssa = (dbs == 32u) ? f32 : nir_f2fN(&b_, f32, dbs); }
+                else if (dbs == 16 && sbs == 32 && uses_tensor_args()) out.ssa = tensor_half_rne(s);
                 else out.ssa = nir_f2fN(&b_, s, dbs);
                 return true;
             }
