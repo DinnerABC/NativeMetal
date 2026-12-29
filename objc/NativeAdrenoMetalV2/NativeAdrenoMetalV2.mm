@@ -14544,6 +14544,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _hasDirectCaptureWrite;
     BOOL _hasExternalIosurfaceWrite;
     BOOL _hasEventWaits;
+    BOOL _mtl4InternalEventOnly; // Driver-created queue marker, never exposed to app encoders.
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
     uint32_t _diagDispatchCount;
@@ -27323,8 +27324,12 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
     NSArray<NMV2ResidencySet *> *queueSets = nil;
-    NMV2_LOCK(self) {
-        if (_residencySets.count > 0) queueSets = [_residencySets copy];
+    // A queue-owned event marker has no shader, attachment or blit. It must
+    // still retire in order, but cannot reference a queue residency allocation.
+    if (!cb->_mtl4InternalEventOnly) {
+        NMV2_LOCK(self) {
+            if (_residencySets.count > 0) queueSets = [_residencySets copy];
+        }
     }
     for (NMV2ResidencySet *rs in queueSets) {
         [cb useResidencySet:rs];

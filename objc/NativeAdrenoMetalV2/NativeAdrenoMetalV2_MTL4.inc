@@ -2544,6 +2544,7 @@ struct NMV2MTL4PendingWait {
     } else if (_hasPendingWaits.load(std::memory_order_acquire) || fbDispatch) {
         // Empty commits with feedback must retire in queue order too.
         first = single = [_underlyingQueue commandBuffer];
+        if (first) ((NMV2CommandBuffer *)first)->_mtl4InternalEventOnly = YES;
         [self _drainPendingWaitsIntoCB:first];
     }
 
@@ -2645,6 +2646,7 @@ struct NMV2MTL4PendingWait {
         os_unfair_lock_lock(&_lock); ++_handoffEpoch; _preparedCB = nil; os_unfair_lock_unlock(&_lock);
     }
     id<MTLCommandBuffer> cb = [_underlyingQueue commandBuffer];
+    if (cb) ((NMV2CommandBuffer *)cb)->_mtl4InternalEventOnly = YES;
     [self _drainPendingWaitsIntoCB:cb];
     [cb encodeSignalEvent:event value:value];
     [cb commit];

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <pthread/qos.h>
 @interface NSObject (DeltaDevice)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
@@ -82,8 +83,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         [opt addFeedbackHandler:^(id<MTL4CommitFeedback> f){
             handler=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);begin=llround(f.GPUStartTime*1e9);retired=llround(f.GPUEndTime*1e9);failure=f.error;dispatch_semaphore_signal(sem);
         }];
-        auto start=now();[q commit:&cb count:1 options:opt];auto ret=now();
-        [q signalEvent:ev value:serial];auto sig=now();
+        auto threadStart=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        auto start=now();[q commit:&cb count:1 options:opt];auto ret=now(); auto committed=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        [q signalEvent:ev value:serial];auto sig=now(); auto sent=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         if(dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,5000000000LL))||failure){NSLog(@"%@",failure);return false;}
         auto wake=now();if(![ev waitUntilSignaledValue:serial timeoutMS:5000])return false;
         auto end=now();
@@ -91,6 +93,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             if(!(begin>=start && retired>=begin && retired<=handler+1))return false;
             printf("driver %d %llu %llu %llu\n",kind,begin-start,retired-begin,handler>=retired?handler-retired:0);
         }
+        printf("work %d %llu %llu\n",kind,committed-threadStart,sent-committed);
         printf("lat %d %llu %llu %llu %llu %llu %llu\n",kind,start,ret,sig,handler,wake,end);
         return true;
     };
@@ -114,7 +117,14 @@ int main(int argc, char **argv) { @autoreleasepool {
         printf("\n");
     }
     auto control=dispatch_queue_create("nm.pbr.control",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
-    for(int k=0;k<16;k++)@autoreleasepool{
+    // Change only the probe caller, never the driver, system or game policy.
+    auto initial=qos_class_self();
+    for(int k=0;k<32;k++)@autoreleasepool{
+        if(k%8==0){
+            auto requested=(k==8||k==16)?QOS_CLASS_USER_INTERACTIVE:initial;
+            int rc=pthread_set_qos_class_self_np(requested,0);
+            printf("qos %d %u %u %d\n",k,(unsigned)requested,(unsigned)qos_class_self(),rc);
+        }
         auto sem=dispatch_semaphore_create(0);__block uint64_t enter=0;
         auto start=now();dispatch_async(control,^{enter=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);dispatch_semaphore_signal(sem);});
         REQUIRE(!dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,5000000000LL)));
