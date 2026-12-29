@@ -92,11 +92,15 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         !constant(6,0) || !constant(7,0))) return unsupported();
     // 64x64 destination, four SIMD groups. Distribute flattened outputs
     // cyclically, with space for up to 32 half values per invocation.
-    if (name==prefix+"data_size_v3") {
+    auto fp16_layout=[&](unsigned index) {
+        return constant(index,268435472) && constant(index+1,268435472) &&
+               constant(index+2,268435472);
+    };
+    if (name==prefix+"data_size_v3" && a.size()==13 && fp16_layout(8)) {
         out.ssa=nir_imm_int64(&b_,64);
         return true;
     }
-    if (name==prefix+"get_element_pointer_v3" && a.size()==14 && a[8].is_ptr && a[9].ssa) {
+    if (name==prefix+"get_element_pointer_v3" && a.size()==14 && fp16_layout(10) && a[8].is_ptr && a[9].ssa) {
         out.is_ptr=true;
         auto *i=nir_u2u32(&b_,a[9].ssa);
         out.ptr=field(a[8].ptr,nir_bcsel(&b_,nir_ieq_imm(&b_,i,65535),
@@ -109,18 +113,21 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
     auto *lane=nir_load_local_invocation_index(&b_);
     threads=nir_umax(&b_,threads,nir_imm_int(&b_,128));
     auto *count=nir_udiv(&b_,nir_isub(&b_,nir_iadd_imm(&b_,threads,4095),lane),threads);
-    if (name==prefix+"num_elements_v3") {
+    if (name==prefix+"num_elements_v3" && a.size()==13 && a[8].is_ptr &&
+        constant(9,268435472) && constant(10,268435472)) {
         out.ssa=nir_u2u16(&b_,count);
         return true;
     }
-    if (name==prefix+"init_v3" && a.size()==14 && a[8].is_ptr) {
+    if (name==prefix+"init_v3" && a.size()==14 && fp16_layout(9) && a[8].is_ptr) {
         for (unsigned i=0;i<64;i+=4) if (!write(a[8].ptr,i,nir_imm_int(&b_,0))) return false;
         return true;
     }
     if (!device || !half || !opts_.allow_fp16 ||
         !(run ? a.size()==18 && a[1].is_ptr && a[8].is_ptr && a[15].is_ptr &&
-            constant(2,1) && constant(9,1) && constant(7,64) && constant(13,64) :
-            store && a.size()==16 && a[8].is_ptr && a[9].is_ptr && constant(10,1))) return unsupported();
+            constant(2,1) && constant(3,0) && constant(4,0) && constant(5,0) &&
+            constant(9,1) && constant(10,0) && constant(11,0) && constant(12,0) &&
+            constant(7,64) && constant(13,64) :
+            store && a.size()==16 && fp16_layout(11) && a[8].is_ptr && a[9].is_ptr && constant(10,1))) return unsupported();
     struct View { nir_def *base,*x,*y,*sx,*sy,*w,*h; };
     auto view=[&](PointerRef p, View &v) {
         AirVal desc{};
