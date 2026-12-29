@@ -2826,7 +2826,8 @@ private:
                     if (ins.kind != InstKind::Call) continue;
                     const AirFunction *callee = cur_mod_->lookup_function(ins.callee_val_id);
                     if (!callee) continue;
-                    if (starts_with(callee->name, "air.simdgroup_matrix_") ||
+                    if (starts_with(callee->name, "__tensorops_impl_matmul2d_op_run_cooperative_") ||
+                        starts_with(callee->name, "air.simdgroup_matrix_") ||
                         starts_with(callee->name, "air.simdgroup_async_copy_")) {
                         func_uses_sgm_ = true;
                         return;

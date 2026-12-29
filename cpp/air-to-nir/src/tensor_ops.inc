@@ -86,6 +86,7 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         out.ssa=nir_imm_int64(&b_,64);
         return true;
     }
+#include "tensor_simd.inc"
     if (!run && (!starts_with(name,prefix.c_str()) || !constant(0,2) || !constant(1,64) ||
         !constant(2,64) || !constant(3,2147483647) || !constant(4,0) || !constant(5,0) ||
         !constant(6,0) || !constant(7,0))) return unsupported();
