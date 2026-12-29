@@ -46,6 +46,11 @@ struct NMV2HtpUnsignedCfg {
     int enable;
 };
 
+struct NMV2HtpDmaBuf {
+    void *ptr = nullptr;
+    size_t cap = 0u;
+};
+
 struct NMV2HtpRuntime {
     using FnSessCtrl = int (*)(uint32_t, void *, uint32_t);
     using FnOpen64   = int (*)(const char *, uint64_t *);
@@ -69,8 +74,46 @@ struct NMV2HtpRuntime {
     bool triedLoad = false;
     bool live = false;
 
+    // Persistent SMMU DMA pool + reusable pack scratch (eliminates per-dispatch mmap/unmap & heap churn)
+    NMV2HtpDmaBuf dmaX;
+    NMV2HtpDmaBuf dmaW;
+    NMV2HtpDmaBuf dmaY;
+    std::vector<uint16_t> scratchA16;
+    std::vector<uint16_t> scratchBt16;
+
     std::atomic<uint64_t> htpDispatches{0};
     std::atomic<uint64_t> fallbackDispatches{0};
+    std::atomic<uint64_t> dmaAllocs{0};
+    std::atomic<uint64_t> dmaReuses{0};
+
+    void *ensureDmaLocked(NMV2HtpDmaBuf &slot, size_t need) {
+        if (!rpcAlloc) return nullptr;
+        const size_t aligned = (need + 4095u) & ~(size_t)4095u;
+        if (slot.ptr && slot.cap >= aligned) {
+            dmaReuses.fetch_add(1ULL, std::memory_order_relaxed);
+            return slot.ptr;
+        }
+        if (slot.ptr && rpcFree) {
+            rpcFree(slot.ptr);
+            slot.ptr = nullptr;
+            slot.cap = 0u;
+        }
+        void *p = rpcAlloc(25, 1u, (int)aligned);
+        if (!p) return nullptr;
+        slot.ptr = p;
+        slot.cap = aligned;
+        dmaAllocs.fetch_add(1ULL, std::memory_order_relaxed);
+        return p;
+    }
+
+    void freeDmaLocked() {
+        if (dmaX.ptr && rpcFree) rpcFree(dmaX.ptr);
+        if (dmaW.ptr && rpcFree) rpcFree(dmaW.ptr);
+        if (dmaY.ptr && rpcFree) rpcFree(dmaY.ptr);
+        dmaX = {};
+        dmaW = {};
+        dmaY = {};
+    }
 
     bool ensureOpenLocked() {
         if (live) return true;
@@ -144,32 +187,21 @@ struct NMV2HtpRuntime {
         size_t effNw = (w && nw > 0u) ? nw : sizeof(dummyW);
         void *py = y;
 
-        void *dmaX = nullptr, *dmaW = nullptr, *dmaY = nullptr;
+        bool usedDmaY = false;
         if (needDmaX && rpcAlloc) {
-            dmaX = rpcAlloc(25, 1u, (int)nx);
-            if (!dmaX) { os_unfair_lock_unlock(&lock); return -2; }
-            memcpy(dmaX, x, nx);
-            px = dmaX;
+            px = ensureDmaLocked(dmaX, nx);
+            if (!px) { os_unfair_lock_unlock(&lock); return -2; }
+            memcpy(px, x, nx);
         }
         if (needDmaW && rpcAlloc) {
-            dmaW = rpcAlloc(25, 1u, (int)effNw);
-            if (!dmaW) {
-                if (dmaX && rpcFree) rpcFree(dmaX);
-                os_unfair_lock_unlock(&lock);
-                return -2;
-            }
-            memcpy(dmaW, pw, effNw);
-            pw = dmaW;
+            pw = ensureDmaLocked(dmaW, effNw);
+            if (!pw) { os_unfair_lock_unlock(&lock); return -2; }
+            memcpy(pw, (w && nw > 0u) ? w : dummyW, effNw);
         }
         if (needDmaY && rpcAlloc) {
-            dmaY = rpcAlloc(25, 1u, (int)ny);
-            if (!dmaY) {
-                if (dmaX && rpcFree) rpcFree(dmaX);
-                if (dmaW && rpcFree) rpcFree(dmaW);
-                os_unfair_lock_unlock(&lock);
-                return -2;
-            }
-            py = dmaY;
+            py = ensureDmaLocked(dmaY, ny);
+            if (!py) { os_unfair_lock_unlock(&lock); return -2; }
+            usedDmaY = true;
         }
 
         NMV2HtpOp opCopy = op;
@@ -179,16 +211,14 @@ struct NMV2HtpRuntime {
         a[2].buf = { pw, effNw };
         a[3].buf = { py, ny };
         const int rc = invoke64(skelHandle, 0x03030100u, a);
-        if (rc == 0 && dmaY) memcpy(y, dmaY, ny);
-        if (dmaX && rpcFree) rpcFree(dmaX);
-        if (dmaW && rpcFree) rpcFree(dmaW);
-        if (dmaY && rpcFree) rpcFree(dmaY);
+        if (rc == 0 && usedDmaY) memcpy(y, py, ny);
         os_unfair_lock_unlock(&lock);
         return rc;
     }
 
     void release() {
         os_unfair_lock_lock(&lock);
+        freeDmaLocked();
         if (live && close64 && skelHandle) {
             close64(skelHandle);
         }
@@ -619,6 +649,15 @@ struct NMV2MTL4MLDispatch {
     uint32_t tensorCount = 0u;
 };
 
+static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(void) {
+    const char *force = getenv("NM_MTL4_ML_FORCE_HTP");
+    if (force && force[0] != '\0' && force[0] != '0') return 0ULL;
+    const char *thr = getenv("NM_MTL4_ML_HTP_MIN_MACS");
+    if (thr && thr[0] != '\0') return strtoull(thr, nullptr, 10);
+    // Default crossover: >= 128*128*128 (2,097,152 MACs) amortizes ~500us FastRPC RTT cleanly.
+    return 2097152ULL;
+}
+
 static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
     if (!d.pso || d.tensorCount < 2u) return;
     NMV2MTL4MachineLearningPipelineState *pso = d.pso;
@@ -640,43 +679,74 @@ static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
         pB += tB->_bufferOffset;
         pY += tY->_bufferOffset;
 
-        // Pack A [M, K] and B^T [N, K] into FP16 for Hexagon v73 HTP MM / MM32.
         const bool isF32 = (tA->_dataType == MTLTensorDataTypeFloat32 && tY->_dataType == MTLTensorDataTypeFloat32);
         const bool isF16 = (tA->_dataType == MTLTensorDataTypeFloat16 && tY->_dataType == MTLTensorDataTypeFloat16);
-        if (isF32 || isF16) {
-            std::vector<uint16_t> a16((size_t)M * K);
-            std::vector<uint16_t> bt16((size_t)N * K);
-            if (isF32) {
-                const float *fa = (const float *)pA;
-                const float *fb = (const float *)pB;
-                for (uint32_t i = 0u; i < M * K; ++i) a16[i] = nm_v2_f32_to_f16(fa[i]);
-                for (uint32_t r = 0u; r < K; ++r)
-                    for (uint32_t c = 0u; c < N; ++c)
-                        bt16[(size_t)c * K + r] = nm_v2_f32_to_f16(fb[(size_t)r * N + c]);
-            } else {
-                const uint16_t *ha = (const uint16_t *)pA;
-                const uint16_t *hb = (const uint16_t *)pB;
-                memcpy(a16.data(), ha, (size_t)M * K * sizeof(uint16_t));
-                for (uint32_t r = 0u; r < K; ++r)
-                    for (uint32_t c = 0u; c < N; ++c)
-                        bt16[(size_t)c * K + r] = hb[(size_t)r * N + c];
-            }
+        const uint64_t macs = (uint64_t)M * (uint64_t)K * (uint64_t)N;
+        const bool tryHtp = (isF32 || isF16) && (macs >= nm_v2_mtl4_ml_htp_min_macs());
 
-            NMV2HtpOp op = {};
-            op.op = isF32 ? NM_V2_HTP_OP_MM32 : NM_V2_HTP_OP_MM;
-            op.m = M; op.n = N; op.k = K;
-            const size_t ny = (size_t)M * N * (isF32 ? sizeof(float) : sizeof(uint16_t));
-            const int rc = htp.execSingleOp(op,
-                                            a16.data(), a16.size() * sizeof(uint16_t),
-                                            bt16.data(), bt16.size() * sizeof(uint16_t),
-                                            pY, ny);
-            if (rc == 0) {
-                htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
-                if (getenv("NM_MTL4_ML_LOG")) {
-                    fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) executed on Hexagon HTP v%u\n",
-                            M, K, N, isF32 ? "MM32" : "MM16", htp.caps[1]);
+        if (tryHtp) {
+            // Pack A [M, K] and blocked-transpose B^T [N, K] into persistent FP16 scratch buffers.
+            os_unfair_lock_lock(&htp.lock);
+            const bool htpReady = htp.ensureOpenLocked();
+            os_unfair_lock_unlock(&htp.lock);
+            if (htpReady) {
+                htp.scratchA16.resize((size_t)M * K);
+                htp.scratchBt16.resize((size_t)N * K);
+                uint16_t *a16 = htp.scratchA16.data();
+                uint16_t *bt16 = htp.scratchBt16.data();
+                if (isF32) {
+                    const float *fa = (const float *)pA;
+                    const float *fb = (const float *)pB;
+                    const size_t nA = (size_t)M * K;
+                    for (size_t i = 0u; i < nA; ++i) a16[i] = nm_v2_f32_to_f16(fa[i]);
+                    constexpr uint32_t BLK = 16u;
+                    for (uint32_t r0 = 0u; r0 < K; r0 += BLK) {
+                        const uint32_t rEnd = std::min(r0 + BLK, K);
+                        for (uint32_t c0 = 0u; c0 < N; c0 += BLK) {
+                            const uint32_t cEnd = std::min(c0 + BLK, N);
+                            for (uint32_t r = r0; r < rEnd; ++r) {
+                                const float *srcRow = fb + (size_t)r * N;
+                                for (uint32_t c = c0; c < cEnd; ++c) {
+                                    bt16[(size_t)c * K + r] = nm_v2_f32_to_f16(srcRow[c]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const uint16_t *ha = (const uint16_t *)pA;
+                    const uint16_t *hb = (const uint16_t *)pB;
+                    memcpy(a16, ha, (size_t)M * K * sizeof(uint16_t));
+                    constexpr uint32_t BLK = 16u;
+                    for (uint32_t r0 = 0u; r0 < K; r0 += BLK) {
+                        const uint32_t rEnd = std::min(r0 + BLK, K);
+                        for (uint32_t c0 = 0u; c0 < N; c0 += BLK) {
+                            const uint32_t cEnd = std::min(c0 + BLK, N);
+                            for (uint32_t r = r0; r < rEnd; ++r) {
+                                const uint16_t *srcRow = hb + (size_t)r * N;
+                                for (uint32_t c = c0; c < cEnd; ++c) {
+                                    bt16[(size_t)c * K + r] = srcRow[c];
+                                }
+                            }
+                        }
+                    }
                 }
-                return;
+
+                NMV2HtpOp op = {};
+                op.op = isF32 ? NM_V2_HTP_OP_MM32 : NM_V2_HTP_OP_MM;
+                op.m = M; op.n = N; op.k = K;
+                const size_t ny = (size_t)M * N * (isF32 ? sizeof(float) : sizeof(uint16_t));
+                const int rc = htp.execSingleOp(op,
+                                                a16, (size_t)M * K * sizeof(uint16_t),
+                                                bt16, (size_t)N * K * sizeof(uint16_t),
+                                                pY, ny);
+                if (rc == 0) {
+                    htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                    if (getenv("NM_MTL4_ML_LOG")) {
+                        fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) executed on Hexagon HTP v%u\n",
+                                M, K, N, isF32 ? "MM32" : "MM16", htp.caps[1]);
+                    }
+                    return;
+                }
             }
         }
 
@@ -855,6 +925,13 @@ extern "C" void nm_v2_mtl4_ml_get_stats(uint64_t *outHtpDispatches,
     if (outFallbackDispatches) *outFallbackDispatches = htp.fallbackDispatches.load(std::memory_order_relaxed);
     if (outHtpArch) *outHtpArch = htp.caps[1];
     if (outHtpWorkers) *outHtpWorkers = htp.caps[3];
+}
+
+extern "C" void nm_v2_mtl4_ml_get_dma_stats(uint64_t *outDmaAllocs,
+                                            uint64_t *outDmaReuses) {
+    auto &htp = nm_v2_mtl4_htp_runtime();
+    if (outDmaAllocs) *outDmaAllocs = htp.dmaAllocs.load(std::memory_order_relaxed);
+    if (outDmaReuses) *outDmaReuses = htp.dmaReuses.load(std::memory_order_relaxed);
 }
 
 #endif // defined(__MAC_26_0) || defined(__IPHONE_26_0)
