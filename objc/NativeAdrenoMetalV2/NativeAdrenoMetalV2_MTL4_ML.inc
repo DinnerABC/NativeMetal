@@ -174,10 +174,15 @@ struct NMV2HtpRuntime {
                      const void *w, size_t nw,
                      void *y, size_t ny) {
         os_unfair_lock_lock(&lock);
-        if (!ensureOpenLocked()) {
-            os_unfair_lock_unlock(&lock);
-            return -1;
-        }
+        int rc = ensureOpenLocked() ? execLocked(op, x, nx, w, nw, y, ny) : -1;
+        os_unfair_lock_unlock(&lock);
+        return rc;
+    }
+
+    int execLocked(const NMV2HtpOp &op,
+                     const void *x, size_t nx,
+                     const void *w, size_t nw,
+                     void *y, size_t ny) {
         static uint8_t dummyW[128] = {0};
         const bool needDmaX = (nx > 65536u);
         const bool needDmaW = (nw > 65536u);
@@ -188,19 +193,19 @@ struct NMV2HtpRuntime {
         void *py = y;
 
         bool usedDmaY = false;
-        if (needDmaX && rpcAlloc) {
+        if (needDmaX && rpcAlloc && x != dmaX.ptr) {
             px = ensureDmaLocked(dmaX, nx);
-            if (!px) { os_unfair_lock_unlock(&lock); return -2; }
+            if (!px) { return -2; }
             memcpy(px, x, nx);
         }
-        if (needDmaW && rpcAlloc) {
+        if (needDmaW && rpcAlloc && w != dmaW.ptr) {
             pw = ensureDmaLocked(dmaW, effNw);
-            if (!pw) { os_unfair_lock_unlock(&lock); return -2; }
+            if (!pw) { return -2; }
             memcpy(pw, (w && nw > 0u) ? w : dummyW, effNw);
         }
         if (needDmaY && rpcAlloc) {
             py = ensureDmaLocked(dmaY, ny);
-            if (!py) { os_unfair_lock_unlock(&lock); return -2; }
+            if (!py) { return -2; }
             usedDmaY = true;
         }
 
@@ -212,7 +217,6 @@ struct NMV2HtpRuntime {
         a[3].buf = { py, ny };
         const int rc = invoke64(skelHandle, 0x03030100u, a);
         if (rc == 0 && usedDmaY) memcpy(y, py, ny);
-        os_unfair_lock_unlock(&lock);
         return rc;
     }
 
@@ -703,13 +707,19 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
         if (tryHtp) {
             // Pack A [M, K] and blocked-transpose B^T [N, K] into persistent FP16 scratch buffers.
             os_unfair_lock_lock(&htp.lock);
+            // Serialize packing and RPC together. Large operands are written
+            // directly into the mapped pool, avoiding two staging copies.
             const bool htpReady = htp.ensureOpenLocked();
-            os_unfair_lock_unlock(&htp.lock);
-            if (htpReady) {
-                htp.scratchA16.resize((size_t)M * K);
-                htp.scratchBt16.resize((size_t)N * K);
-                uint16_t *a16 = htp.scratchA16.data();
-                uint16_t *bt16 = htp.scratchBt16.data();
+            auto packBuffer = [&](NMV2HtpDmaBuf &slot, std::vector<uint16_t> &scratch, size_t count) -> uint16_t * {
+                if (!htpReady) return nullptr;
+                if (count > 32768u && htp.rpcAlloc)
+                    return static_cast<uint16_t *>(htp.ensureDmaLocked(slot, count * sizeof(uint16_t)));
+                scratch.resize(count);
+                return scratch.data();
+            };
+            uint16_t *a16 = packBuffer(htp.dmaX, htp.scratchA16, (size_t)M * K);
+            uint16_t *bt16 = packBuffer(htp.dmaW, htp.scratchBt16, (size_t)N * K);
+            if (a16 && bt16) {
                 if (isF32) {
                     const float *fa = (const float *)pA;
                     const float *fb = (const float *)pB;
@@ -751,7 +761,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                 op.op = isF32 ? NM_V2_HTP_OP_MM32 : NM_V2_HTP_OP_MM;
                 op.m = M; op.n = N; op.k = K;
                 const size_t ny = (size_t)M * N * (isF32 ? sizeof(float) : sizeof(uint16_t));
-                const int rc = htp.execSingleOp(op,
+                const int rc = htp.execLocked(op,
                                                 a16, (size_t)M * K * sizeof(uint16_t),
                                                 bt16, (size_t)N * K * sizeof(uint16_t),
                                                 pY, ny);
@@ -761,9 +771,11 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                         fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) executed on Hexagon HTP v%u\n",
                                 M, K, N, isF32 ? "MM32" : "MM16", htp.caps[1]);
                     }
+                    os_unfair_lock_unlock(&htp.lock);
                     return true;
                 }
             }
+            os_unfair_lock_unlock(&htp.lock);
         }
 
         // Reference CPU fallback (when libcdsprpc.dylib is absent or HTP busy)
