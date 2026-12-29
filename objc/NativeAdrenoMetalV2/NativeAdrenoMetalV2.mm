@@ -14926,8 +14926,7 @@ static inline NMV2Texture *nm_v2_as_texture(__unsafe_unretained id obj) {
 
 static inline NMV2SamplerState *nm_v2_as_sampler(__unsafe_unretained id obj) {
     if (!obj) return nil;
-    static Class sCls = nil;
-    if (__builtin_expect(!sCls, 0)) sCls = [NMV2SamplerState class];
+    static Class const sCls = [NMV2SamplerState class];
     if (__builtin_expect(object_getClass(obj) == sCls, 1)) return (NMV2SamplerState *)obj;
     return [obj isKindOfClass:sCls] ? (NMV2SamplerState *)obj : nil;
 }

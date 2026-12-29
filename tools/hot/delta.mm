@@ -8,6 +8,7 @@
 #include <cstdio>
 @interface NSObject (DeltaDevice)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
+- (void)_storeCachedSpecializedFunction:(id)fn forKey:(NSString *)key;
 @end
 #define REQUIRE(x) do { if (!(x)) { NSLog(@"failed %d %s %@", __LINE__, #x, err); return 2; } } while(0)
 int main(int argc, char **argv) { @autoreleasepool {
@@ -75,17 +76,38 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     if(argc==1)return 0;
     sd.lodBias=.5f;auto sm=[d newSamplerStateWithDescriptor:sd];REQUIRE(sm);
-    for(int count:{1,4,6,8,10}) @autoreleasepool {
+    // Rotate order between passes to spread clock changes across all working sets.
+    const int sizes[]={1,4,6,8,10};
+    double ns[5][13];
+    for(int r=-2;r<13;r++) @autoreleasepool {
         auto cb=[q commandBuffer];auto e=[cb renderCommandEncoderWithDescriptor:pass];REQUIRE(e);
-        double ns[11];
-        for(int r=-1;r<11;r++) @autoreleasepool {
+        for(int j=0;j<5;j++){
+            int k=(j+5+r)%5, count=sizes[k];
             auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            for(int i=0;i<12000;i++)
+            for(int i=0;i<1200;i++)
                 [e setFragmentSamplerState:sm lodMinClamp:(i%count)*.25f lodMaxClamp:4 atIndex:0];
-            if(r>=0)ns[r]=(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/12000.;
+            if(r>=0)ns[k][r]=(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1200.;
         }
         [e endEncoding];[cb commit];[cb waitUntilCompleted];REQUIRE(cb.status==MTLCommandBufferStatusCompleted);
-        std::sort(ns,ns+11);printf("bind %d %.2f %.2f\n",count,ns[5],ns[10]);
     }
+    for(int k=0;k<5;k++){
+        std::sort(ns[k],ns[k]+13);printf("bind %d %.2f %.2f\n",sizes[k],ns[k][6],ns[k][12]);
+    }
+    // Isolated NativeMetal probe only. Fill a fresh cache with synthetic keys referencing
+    // a real compiled stage. Never pass these keys to pipeline creation.
+    pd.rasterSampleCount=4;
+    REQUIRE([d newRenderPipelineStateWithDescriptor:pd error:&err]);
+    Ivar iv=class_getInstanceVariable(object_getClass(lib),"_specializedFuncCache");
+    REQUIRE(iv && [lib respondsToSelector:@selector(_storeCachedSpecializedFunction:forKey:)]);
+    NSDictionary *before=object_getIvar(lib,iv);
+    REQUIRE(before.count==2);
+    id stage=before.allValues.firstObject;
+    for(int i=0;i<511;i++)
+        [(id)lib _storeCachedSpecializedFunction:stage forKey:[NSString stringWithFormat:@"probe/%d",i]];
+    NSDictionary *after=object_getIvar(lib,iv);
+    REQUIRE(after[@"probe/510"]==stage);
+    int survived=0;
+    for(int i=0;i<510;i++) survived+=after[[NSString stringWithFormat:@"probe/%d",i]]==stage;
+    printf("overflow %lu %d\n",(unsigned long)after.count,survived);
     return 0;
 }}
