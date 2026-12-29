@@ -10015,6 +10015,248 @@ static void test_metal4_soft_rt_bvh_instancing_motion_and_curves(id<MTLDevice> d
     else unsetenv("NM_V2_TEST_RAYTRACING");
     printf("PASS: Metal 4 soft-RT BVH2 prototype (44 instanced triangles, 47 motion blur, 48 Catmull-Rom curves + IFT)\n");
 }
+
+static void test_metal4_as_encoder_ops(id<MTLDevice> dev) {
+    const char *oldEnv = getenv("NM_V2_TEST_RAYTRACING");
+    char *savedEnv = oldEnv ? strdup(oldEnv) : nullptr;
+    assert(!oldEnv || savedEnv);
+
+    unsetenv("NM_V2_TEST_RAYTRACING");
+
+    @autoreleasepool {
+        assert(!dev.supportsRaytracing);
+
+        id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        assert(alloc && cb4);
+
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        assert(ce);
+
+        MTLPrimitiveAccelerationStructureDescriptor *primDesc =
+            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        id<MTLAccelerationStructure> nullAS = nil;
+        const MTL4BufferRange noScratch = {};
+
+        [ce buildAccelerationStructure:nullAS
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                         scratchBuffer:noScratch];
+
+        id<MTLBuffer> buf =
+            [dev newBufferWithLength:sizeof(uint64_t)
+                             options:MTLResourceStorageModeShared];
+        assert(buf && buf.contents);
+        memset(buf.contents, 0xAA, sizeof(uint64_t));
+
+        id<MTLAccelerationStructure> dummy =
+            [dev newAccelerationStructureWithSize:4096];
+        if (dummy) {
+            const MTL4BufferRange range = {buf.gpuAddress, sizeof(uint64_t)};
+            [ce writeCompactedAccelerationStructureSize:dummy toBuffer:range];
+            assert(*(const uint64_t *)buf.contents == UINT64_C(0xAAAAAAAAAAAAAAAA));
+        }
+
+        [ce endEncoding];
+        [cb4 endCommandBuffer];
+    }
+
+    setenv("NM_V2_TEST_RAYTRACING", "1", 1);
+
+    @autoreleasepool {
+        assert(dev.supportsRaytracing);
+
+        id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+        id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        assert(q4 && alloc && cb4);
+
+        const float vertices[] = {
+            0.0f, 0.0f, 0.0f,
+            2.0f, 0.0f, 0.0f,
+            0.0f, 2.0f, 0.0f
+        };
+
+        id<MTLBuffer> vertexBuf =
+            [dev newBufferWithBytes:vertices
+                             length:sizeof(vertices)
+                            options:MTLResourceStorageModeShared];
+        assert(vertexBuf && vertexBuf.contents);
+
+        MTLAccelerationStructureTriangleGeometryDescriptor *triDesc =
+            [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        triDesc.vertexBuffer = vertexBuf;
+        triDesc.vertexBufferOffset = 0;
+        triDesc.vertexStride = 3 * sizeof(float);
+        triDesc.vertexFormat = MTLAttributeFormatFloat3;
+        triDesc.triangleCount = 1;
+        triDesc.opaque = YES;
+
+        MTLPrimitiveAccelerationStructureDescriptor *primDesc =
+            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        primDesc.geometryDescriptors = @[ triDesc ];
+        primDesc.usage = MTLAccelerationStructureUsageRefit;
+
+        const MTLAccelerationStructureSizes blasSizes =
+            [dev accelerationStructureSizesWithDescriptor:primDesc];
+        assert(blasSizes.accelerationStructureSize > 0);
+
+        id<MTLAccelerationStructure> blas =
+            [dev newAccelerationStructureWithSize:blasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> blas2 =
+            [dev newAccelerationStructureWithSize:blasSizes.accelerationStructureSize];
+        assert(blas && blas2);
+
+        MTLAccelerationStructureInstanceDescriptor instance = {};
+        instance.transformationMatrix.columns[0].x = 1.0f;
+        instance.transformationMatrix.columns[1].y = 1.0f;
+        instance.transformationMatrix.columns[2].z = 1.0f;
+        instance.transformationMatrix.columns[3].z = -5.0f;
+        instance.options = MTLAccelerationStructureInstanceOptionNone;
+        instance.mask = 0xFF;
+        instance.intersectionFunctionTableOffset = 0;
+        instance.accelerationStructureIndex = 0;
+
+        id<MTLBuffer> instanceBuf =
+            [dev newBufferWithBytes:&instance
+                             length:sizeof(instance)
+                            options:MTLResourceStorageModeShared];
+        assert(instanceBuf);
+
+        MTLInstanceAccelerationStructureDescriptor *instDesc =
+            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        instDesc.instancedAccelerationStructures = @[ blas ];
+        instDesc.instanceDescriptorBuffer = instanceBuf;
+        instDesc.instanceDescriptorBufferOffset = 0;
+        instDesc.instanceDescriptorStride = sizeof(instance);
+        instDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+        instDesc.instanceCount = 1;
+
+        MTLInstanceAccelerationStructureDescriptor *instDesc2 =
+            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        instDesc2.instancedAccelerationStructures = @[ blas2 ];
+        instDesc2.instanceDescriptorBuffer = instanceBuf;
+        instDesc2.instanceDescriptorBufferOffset = 0;
+        instDesc2.instanceDescriptorStride = sizeof(instance);
+        instDesc2.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+        instDesc2.instanceCount = 1;
+
+        const MTLAccelerationStructureSizes tlasSizes =
+            [dev accelerationStructureSizesWithDescriptor:instDesc];
+        assert(tlasSizes.accelerationStructureSize > 0);
+
+        id<MTLAccelerationStructure> tlas =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> tlas2 =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> tlasCopy =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        id<MTLAccelerationStructure> tlasCompact =
+            [dev newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+        assert(tlas && tlas2 && tlasCopy && tlasCompact);
+
+        NSUInteger scratchSize = blasSizes.buildScratchBufferSize;
+        if (scratchSize < blasSizes.refitScratchBufferSize)
+            scratchSize = blasSizes.refitScratchBufferSize;
+        if (scratchSize < tlasSizes.buildScratchBufferSize)
+            scratchSize = tlasSizes.buildScratchBufferSize;
+        if (scratchSize == 0)
+            scratchSize = 256;
+
+        id<MTLBuffer> scratchBuf =
+            [dev newBufferWithLength:scratchSize
+                             options:MTLResourceStorageModeShared];
+        assert(scratchBuf);
+        const MTL4BufferRange scratch = {scratchBuf.gpuAddress, scratchSize};
+
+        id<MTLBuffer> szBuf =
+            [dev newBufferWithLength:sizeof(uint64_t)
+                             options:MTLResourceStorageModeShared];
+        assert(szBuf && szBuf.contents);
+        *(uint64_t *)szBuf.contents = 0;
+
+        const nm::rt::Ray ray = {
+            {0.5f, 0.5f, 0.0f},
+            {0.0f, 0.0f, -1.0f},
+            0.001f, 100.0f, 0.0f, 0xFF, false
+        };
+
+        auto checkHit = [&](id<MTLAccelerationStructure> as, float expectedDistance) {
+            nm::rt::Hit hit = {};
+            const bool found =
+                nm_v2_soft_rt_trace_tlas(as, &ray, &hit, nullptr, nullptr);
+            assert(found);
+            assert(hit.type == nm::rt::HitType::Triangle);
+            assert(fabsf(hit.distance - expectedDistance) < 1e-4f);
+            (void)found;
+            (void)expectedDistance;
+        };
+
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        assert(ce);
+
+        [ce buildAccelerationStructure:blas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                         scratchBuffer:scratch];
+        [ce buildAccelerationStructure:tlas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)instDesc
+                         scratchBuffer:scratch];
+        checkHit(tlas, 5.0f);
+
+        float *v = (float *)vertexBuf.contents;
+        v[2] = v[5] = v[8] = -2.0f;
+
+        [ce refitAccelerationStructure:blas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                           destination:nil
+                         scratchBuffer:scratch];
+        [ce buildAccelerationStructure:tlas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)instDesc
+                         scratchBuffer:scratch];
+        checkHit(tlas, 7.0f);
+
+        v[2] = v[5] = v[8] = -4.0f;
+
+        [ce refitAccelerationStructure:blas
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)primDesc
+                           destination:blas2
+                         scratchBuffer:scratch
+                               options:MTLAccelerationStructureRefitOptionVertexData];
+        [ce buildAccelerationStructure:tlas2
+                            descriptor:(MTL4AccelerationStructureDescriptor *)(id)instDesc2
+                         scratchBuffer:scratch];
+        checkHit(tlas2, 9.0f);
+
+        [ce copyAccelerationStructure:tlas2
+              toAccelerationStructure:tlasCopy];
+        checkHit(tlasCopy, 9.0f);
+
+        const MTL4BufferRange szRange = {szBuf.gpuAddress, sizeof(uint64_t)};
+        [ce writeCompactedAccelerationStructureSize:blas2 toBuffer:szRange];
+        assert(*(const uint64_t *)szBuf.contents == blas2.size);
+        assert(*(const uint64_t *)szBuf.contents > 0);
+
+        [ce copyAndCompactAccelerationStructure:tlas2
+                        toAccelerationStructure:tlasCompact];
+        checkHit(tlasCompact, 9.0f);
+
+        [ce endEncoding];
+        [cb4 endCommandBuffer];
+
+        id<MTL4CommandBuffer> __unsafe_unretained commandBuffers[] = {cb4};
+        [q4 commit:commandBuffers count:1];
+    }
+
+    if (savedEnv) {
+        setenv("NM_V2_TEST_RAYTRACING", savedEnv, 1);
+        free(savedEnv);
+    } else {
+        unsetenv("NM_V2_TEST_RAYTRACING");
+    }
+
+    printf("PASS: Metal 4 acceleration structure encoder ops (build/refit/copy/compact)\n");
+}
 #endif
 
 
@@ -10043,6 +10285,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_rate_map_invariants, dev);
         NMV2_RUN_TEST(test_metal4_ml_fp16_prewarm_and_fallback, dev);
         NMV2_RUN_TEST(test_metal4_soft_rt_bvh_instancing_motion_and_curves, dev);
+        NMV2_RUN_TEST(test_metal4_as_encoder_ops, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
