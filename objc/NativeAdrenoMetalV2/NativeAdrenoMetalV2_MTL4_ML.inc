@@ -380,11 +380,17 @@ static inline float nm_v2_f16_to_f32(uint16_t bits) {
 // ---------------------------------------------------------------------------
 
 enum NMV2MLOpKind : uint32_t {
-    NM_V2_ML_OP_UNKNOWN = 0u,
-    NM_V2_ML_OP_MATMUL  = 1u,
-    NM_V2_ML_OP_ADD     = 2u,
-    NM_V2_ML_OP_MUL     = 3u,
-    NM_V2_ML_OP_RELU    = 4u,
+    NM_V2_ML_OP_UNKNOWN   = 0u,
+    NM_V2_ML_OP_MATMUL    = 1u,
+    NM_V2_ML_OP_ADD       = 2u,
+    NM_V2_ML_OP_MUL       = 3u,
+    NM_V2_ML_OP_RELU      = 4u,
+    NM_V2_ML_OP_GELU      = 5u,
+    NM_V2_ML_OP_SILU      = 6u,
+    NM_V2_ML_OP_TANH      = 7u,
+    NM_V2_ML_OP_SOFTMAX   = 8u,
+    NM_V2_ML_OP_LAYERNORM = 9u,
+    NM_V2_ML_OP_RMSNORM   = 10u,
 };
 
 struct NMV2MLBindingSpec {
@@ -546,6 +552,12 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         };
         if (matches("matmul")) opKind = NM_V2_ML_OP_MATMUL;
         else if (matches("relu")) opKind = NM_V2_ML_OP_RELU;
+        else if (matches("gelu")) opKind = NM_V2_ML_OP_GELU;
+        else if (matches("silu")) opKind = NM_V2_ML_OP_SILU;
+        else if (matches("tanh")) opKind = NM_V2_ML_OP_TANH;
+        else if (matches("softmax")) opKind = NM_V2_ML_OP_SOFTMAX;
+        else if (matches("layer_norm") || matches("layernorm")) opKind = NM_V2_ML_OP_LAYERNORM;
+        else if (matches("rms_norm") || matches("rmsnorm")) opKind = NM_V2_ML_OP_RMSNORM;
         else if (matches("add")) opKind = NM_V2_ML_OP_ADD;
         else if (matches("mul")) opKind = NM_V2_ML_OP_MUL;
         else continue;
@@ -569,7 +581,13 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         specs.push_back({n0, 0u, NO,  dt, 2u});
         specs.push_back({n1, 1u, NO,  dt, 2u});
         specs.push_back({n2, 2u, YES, dt, 2u});
-    } else if (opKind == NM_V2_ML_OP_RELU) {
+    } else if (opKind == NM_V2_ML_OP_RELU ||
+               opKind == NM_V2_ML_OP_GELU ||
+               opKind == NM_V2_ML_OP_SILU ||
+               opKind == NM_V2_ML_OP_TANH ||
+               opKind == NM_V2_ML_OP_SOFTMAX ||
+               opKind == NM_V2_ML_OP_LAYERNORM ||
+               opKind == NM_V2_ML_OP_RMSNORM) {
         std::string n0 = nm_v2_bytes_contains(modelData, "inputA") ? "inputA" : "input0";
         std::string n1 = nm_v2_bytes_contains(modelData, "output") ? "output" : "output0";
         specs.push_back({n0, 0u, NO,  dt, 2u});
@@ -698,7 +716,14 @@ struct NMV2MLConcreteBinding {
         out.dims[0] = a.dims[0];
         out.dims[1] = a.dims[1];
         _intermediatesHeapSize = 4096u;
-    } else if (_opKind == NM_V2_ML_OP_RELU && _bindings.size() == 2u) {
+    } else if ((_opKind == NM_V2_ML_OP_RELU ||
+                _opKind == NM_V2_ML_OP_GELU ||
+                _opKind == NM_V2_ML_OP_SILU ||
+                _opKind == NM_V2_ML_OP_TANH ||
+                _opKind == NM_V2_ML_OP_SOFTMAX ||
+                _opKind == NM_V2_ML_OP_LAYERNORM ||
+                _opKind == NM_V2_ML_OP_RMSNORM) &&
+               _bindings.size() == 2u) {
         _bindings[1].dims[0] = _bindings[0].dims[0];
         _bindings[1].dims[1] = _bindings[0].dims[1];
         _intermediatesHeapSize = 4096u;
@@ -994,6 +1019,157 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                         : (pso->_opKind == NM_V2_ML_OP_MUL) ? (vx * nm_v2_f16_to_f32(hw[i]))
                         : (vx > 0.0f ? vx : 0.0f);
                 hy[i] = nm_v2_f32_to_f16(r);
+            }
+        }
+        return true;
+    }
+    if (pso->_opKind == NM_V2_ML_OP_GELU ||
+        pso->_opKind == NM_V2_ML_OP_SILU ||
+        pso->_opKind == NM_V2_ML_OP_TANH ||
+        pso->_opKind == NM_V2_ML_OP_SOFTMAX ||
+        pso->_opKind == NM_V2_ML_OP_LAYERNORM ||
+        pso->_opKind == NM_V2_ML_OP_RMSNORM) {
+        if (d.tensorCount < 2u || pso->_bindings[0].dims[0] <= 0 || pso->_bindings[0].dims[1] <= 0)
+            return false;
+        NMV2Tensor *tX = d.tensors[0];
+        NMV2Tensor *tY = d.tensors[1];
+        const size_t cols = static_cast<size_t>(pso->_bindings[0].dims[0]);
+        const size_t rows = static_cast<size_t>(pso->_bindings[0].dims[1]);
+        if (!tX || !tY || !tX->_backingBuffer || !tY->_backingBuffer)
+            return false;
+        if (tX->_dataType != tY->_dataType)
+            return false;
+
+        const bool fp16 = tX->_dataType == MTLTensorDataTypeFloat16;
+        if (!fp16 && tX->_dataType != MTLTensorDataTypeFloat32)
+            return false;
+
+        const size_t elemSize = fp16 ? sizeof(uint16_t) : sizeof(float);
+        const size_t xLength = [tX->_backingBuffer length];
+        const size_t yLength = [tY->_backingBuffer length];
+        if (tX->_bufferOffset > xLength || tY->_bufferOffset > yLength)
+            return false;
+        if (rows > (xLength - tX->_bufferOffset) / elemSize / cols ||
+            rows > (yLength - tY->_bufferOffset) / elemSize / cols)
+            return false;
+
+        const uint8_t *xBase =
+            static_cast<const uint8_t *>([tX->_backingBuffer contents]);
+        uint8_t *yBase =
+            static_cast<uint8_t *>([tY->_backingBuffer contents]);
+        if (!xBase || !yBase)
+            return false;
+
+        xBase += tX->_bufferOffset;
+        yBase += tY->_bufferOffset;
+
+        const auto loadX = [=](size_t i) -> float {
+            if (fp16)
+                return nm_v2_f16_to_f32(
+                    reinterpret_cast<const uint16_t *>(xBase)[i]);
+            return reinterpret_cast<const float *>(xBase)[i];
+        };
+
+        const auto storeY = [=](size_t i, float v) {
+            if (fp16)
+                reinterpret_cast<uint16_t *>(yBase)[i] =
+                    nm_v2_f32_to_f16(v);
+            else
+                reinterpret_cast<float *>(yBase)[i] = v;
+        };
+
+        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+
+        for (size_t r = 0; r < rows; ++r) {
+            const size_t base = r * cols;
+
+            switch (pso->_opKind) {
+                case NM_V2_ML_OP_GELU: {
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float x = loadX(base + c);
+                        storeY(base + c, 0.5f * x *
+                            (1.0f + erff(x * 0.70710678118654752440f)));
+                    }
+                    break;
+                }
+
+                case NM_V2_ML_OP_SILU: {
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float x = loadX(base + c);
+                        storeY(base + c, x / (1.0f + expf(-x)));
+                    }
+                    break;
+                }
+
+                case NM_V2_ML_OP_TANH: {
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float x = loadX(base + c);
+                        storeY(base + c, tanhf(x));
+                    }
+                    break;
+                }
+
+                case NM_V2_ML_OP_SOFTMAX: {
+                    float maxVal = loadX(base);
+                    for (size_t c = 1; c < cols; ++c) {
+                        const float x = loadX(base + c);
+                        if (x > maxVal)
+                            maxVal = x;
+                    }
+
+                    double sum = 0.0;
+                    for (size_t c = 0; c < cols; ++c)
+                        sum += expf(loadX(base + c) - maxVal);
+
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float e = expf(loadX(base + c) - maxVal);
+                        storeY(base + c, static_cast<float>(e / sum));
+                    }
+                    break;
+                }
+
+                case NM_V2_ML_OP_LAYERNORM: {
+                    double sum = 0.0;
+                    for (size_t c = 0; c < cols; ++c)
+                        sum += loadX(base + c);
+
+                    const double mean = sum / static_cast<double>(cols);
+                    double sumSq = 0.0;
+                    for (size_t c = 0; c < cols; ++c) {
+                        const double diff = loadX(base + c) - mean;
+                        sumSq += diff * diff;
+                    }
+
+                    const float var = static_cast<float>(
+                        sumSq / static_cast<double>(cols));
+                    const float denom = sqrtf(var + 1e-5f);
+
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float diff = static_cast<float>(
+                            loadX(base + c) - mean);
+                        storeY(base + c, diff / denom);
+                    }
+                    break;
+                }
+
+                case NM_V2_ML_OP_RMSNORM: {
+                    double sumSq = 0.0;
+                    for (size_t c = 0; c < cols; ++c) {
+                        const double x = loadX(base + c);
+                        sumSq += x * x;
+                    }
+
+                    const float meanSq = static_cast<float>(
+                        sumSq / static_cast<double>(cols));
+                    const float denom = sqrtf(meanSq + 1e-5f);
+
+                    for (size_t c = 0; c < cols; ++c)
+                        storeY(base + c, loadX(base + c) / denom);
+                    break;
+                }
+
+                default:
+                    return false;
             }
         }
         return true;
