@@ -26434,8 +26434,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 #endif
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
     (MTLIntersectionFunctionTableDescriptor *)descriptor {
-    (void)descriptor;
-    return nil;
+    if (!nm_soft_rt_enabled() || !descriptor.functionCount) return nil;
+    return [[NMV2IntersectionFunctionTable alloc] initWithDevice:_device count:descriptor.functionCount];
 }
 // Binary functions cannot be linked into an existing pipeline (supportsFunctionPointers == NO).
 - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
@@ -37779,6 +37779,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if ([intersectionFunctionTable isKindOfClass:[NMV2IntersectionFunctionTable class]]) {
         auto *ift = (NMV2IntersectionFunctionTable *)intersectionFunctionTable;
         [self setBuffer:ift->_storage offset:0 atIndex:bufferIndex];
+        for (id<MTLBuffer> resource : ift->_buffers)
+            if (resource) [self useResource:resource usage:MTLResourceUsageRead];
     } else {
         [self setBuffer:nil offset:0 atIndex:bufferIndex];
     }

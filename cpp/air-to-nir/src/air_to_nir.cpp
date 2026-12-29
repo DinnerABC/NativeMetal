@@ -8543,6 +8543,17 @@ private:
                 return nir_fadd(&b_, acc, nir_fmul(&b_, cp3, w3));
             };
 
+            uint64_t payloadSize = 0;
+            const bool withIft = hasCurves && args.size() > 8 && args[7].is_ptr &&
+                args[8].ssa && eval_const_u64(args[8].ssa, payloadSize) && payloadSize;
+            nir_variable *hitOrigin = nullptr, *hitDir = nullptr, *hitSlot = nullptr;
+            if (withIft) {
+                if (!args[6].is_ptr || !can_materialize_buffer_va(args[6].ptr))
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unbound intersection table");
+                hitOrigin = nir_local_variable_create(b_.impl, glsl_vec3_type(), "hit_origin");
+                hitDir = nir_local_variable_create(b_.impl, glsl_vec3_type(), "hit_direction");
+                hitSlot = nir_local_variable_create(b_.impl, glsl_uint_type(), "hit_slot");
+            }
             nir_variable *vBestType  = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_type");
             nir_variable *vBestDist  = nir_local_variable_create(b_.impl, glsl_float_type(), "rt_dist");
             nir_variable *vBestPrim  = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_prim");
@@ -8753,6 +8764,15 @@ private:
                                             nir_def *bValid = nir_iand(&b_, nir_ior(&b_, isStaticTri, nir_ior(&b_, isMotionTri, isCurveBlas)),
                                                                        nir_ugt_imm(&b_, bNodeCnt, 0));
 
+                                            auto saveIftHit = [&]() {
+                                                auto *geom = nir_load_var(&b_, vBestGeom);
+                                                auto *off = nir_iadd(&b_, nir_channel(&b_, bh1, 2), nir_ishl_imm(&b_, geom, 4));
+                                                auto *slot = nir_channel(&b_, load_u4(nir_iadd(&b_, blasVa, nir_u2u64(&b_, off))), 0);
+                                                auto *instOff = nir_channel(&b_, load_u4(nir_iadd_imm(&b_, instVa, 16)), 1);
+                                                nir_store_var(&b_, hitSlot, nir_iadd(&b_, slot, instOff), 1);
+                                                nir_store_var(&b_, hitOrigin, objOrig, 7);
+                                                nir_store_var(&b_, hitDir, objDir, 7);
+                                            };
                                             auto test_tri_hit = [&](nir_def *v0, nir_def *v1, nir_def *v2,
                                                                     nir_def *geomIdx, nir_def *primIdx) {
                                                 nir_def *e1 = nir_fsub(&b_, v1, v0);
@@ -8780,6 +8800,7 @@ private:
                                                         nir_store_var(&b_, vBestGeom, geomIdx, 1);
                                                         nir_store_var(&b_, vBestPrim, primIdx, 1);
                                                         nir_store_var(&b_, vBestInst, instId, 1);
+                                                        if (withIft) saveIftHit();
                                                         nir_store_var(&b_, vBestU, u, 1);
                                                         nir_store_var(&b_, vBestV, v, 1);
                                                         nir_store_var(&b_, vBestFront,
@@ -8912,6 +8933,7 @@ private:
                                                                                     nir_store_var(&b_, vBestGeom, cGeom, 1);
                                                                                     nir_store_var(&b_, vBestPrim, cPrim, 1);
                                                                                     nir_store_var(&b_, vBestInst, instId, 1);
+                                                                                    if (withIft) saveIftHit();
                                                                                     nir_store_var(&b_, vBestCurve, spParam, 1);
                                                                                 }
                                                                                 nir_pop_if(&b_, nullptr);
@@ -8971,6 +8993,7 @@ private:
                                                                                         nir_store_var(&b_, vBestGeom, cGeom, 1);
                                                                                         nir_store_var(&b_, vBestPrim, cPrim, 1);
                                                                                         nir_store_var(&b_, vBestInst, instId, 1);
+                                                                                        if (withIft) saveIftHit();
                                                                                         nir_store_var(&b_, vBestCurve, param, 1);
                                                                                     }
                                                                                     nir_pop_if(&b_, nullptr);
@@ -9059,6 +9082,9 @@ private:
                 }
             } else if (hasCurves) {
                 out.agg[9].ssa = nir_load_var(&b_, vBestCurve);
+            }
+            if (withIft) {
+#include "intersection_payload.inc"
             }
             return true;
         }

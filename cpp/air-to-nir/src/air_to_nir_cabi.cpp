@@ -614,8 +614,8 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        // v130 invalidates shaders built with the old rate-map parameter layout.
-        std::string tag = "air-to-nir-v130-rate-grid-tpcap" + std::to_string(fstpcap) +
+        // v131 includes GPU intersection table dispatch and payload stores.
+        std::string tag = "air-to-nir-v131-ift-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";

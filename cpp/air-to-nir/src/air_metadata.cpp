@@ -145,6 +145,9 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         std::string key;
         if (!md_is_string(mod, node.operands[i], key)) { ++i; continue; }
         ++i;
+        if (key == "air.origin" || key == "air.direction" || key == "air.distance" ||
+            key == "air.payload" || key == "air.primitive_id" || key == "air.curve_parameter" ||
+            key == "air.barycentric_coord") arg.intersection_semantic = key;
         if (key == "air.buffer" || key == "air.tensor") {
             arg.kind = AirArgKind::Buffer;
         } else if (key == "air.constant") {
@@ -647,6 +650,7 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     parse_entry_list(mod, "air.fragment", AirStage::Fragment);
     parse_entry_list(mod, "air.kernel", AirStage::Compute);
     parse_entry_list(mod, "air.visible", AirStage::Visible);
+    parse_entry_list(mod, "air.intersection", AirStage::Visible);
 
     return true;
 }

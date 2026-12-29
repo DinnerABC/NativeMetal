@@ -269,6 +269,7 @@ struct AirArgBufField {
 };
 
 struct AirArgMeta {
+    std::string intersection_semantic;
     uint32_t arg_index = 0;
     AirArgKind kind = AirArgKind::Unknown;
     uint32_t location_index = 0;

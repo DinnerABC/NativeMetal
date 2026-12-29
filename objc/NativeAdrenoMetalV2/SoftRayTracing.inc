@@ -120,10 +120,15 @@ static bool nm_rt_store(NMV2AccelerationStructure *as, const std::vector<uint8_t
     if (!self) return nil;
     _device = device;
     const NSUInteger n = std::max<NSUInteger>(count, 1u);
+    if (n > (UINT32_MAX - 512u) / 16u) return nil;
     _functionHandles.assign(n, 0ULL);
     _buffers.resize(31u, nil);
     _bufferOffsets.assign(31u, 0u);
-    _storage = [device newBufferWithLength:n * 16u options:MTLResourceStorageModeShared];
+    // One 16-byte header, 31 resource records, then one 16-byte record per slot.
+    _storage = [device newBufferWithLength:512u + n * 16u options:MTLResourceStorageModeShared];
+    if (!_storage.contents) return nil;
+    memset(_storage.contents, 0, _storage.length);
+    ((uint32_t *)_storage.contents)[0] = (uint32_t)n;
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
@@ -145,7 +150,12 @@ static bool nm_rt_store(NMV2AccelerationStructure *as, const std::vector<uint8_t
     return rid;
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < _buffers.size()) { _buffers[index] = buffer; _bufferOffsets[index] = offset; }
+    if (index >= _buffers.size() || (buffer && (buffer.device != _device || offset >= buffer.length))) return;
+    _buffers[index] = buffer;
+    _bufferOffsets[index] = offset;
+    uint64_t *record = (uint64_t *)_storage.contents + 2 * (index + 1);
+    record[0] = buffer ? buffer.gpuAddress + offset : 0;
+    record[1] = buffer ? buffer.length - offset : 0;
 }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
            offsets:(const NSUInteger *)offsets
@@ -154,7 +164,12 @@ static bool nm_rt_store(NMV2AccelerationStructure *as, const std::vector<uint8_t
         [self setBuffer:(buffers ? buffers[i] : nil) offset:(offsets ? offsets[i] : 0) atIndex:range.location + i];
 }
 - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
-    if (index < _functionHandles.size()) _functionHandles[index] = (uint64_t)(uintptr_t)(__bridge void *)function;
+    if (index >= _functionHandles.size()) return;
+    const char *name = function.name.UTF8String;
+    uint64_t tag = name ? 14695981039346656037ULL : 0;
+    if (name) for (; *name; ++name) tag = (tag ^ (uint8_t)*name) * 1099511628211ULL;
+    _functionHandles[index] = tag;
+    ((uint64_t *)_storage.contents)[64 + 2 * index] = tag;
 }
 - (void)setFunctions:(const id<MTLFunctionHandle> __unsafe_unretained *)functions withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i)
@@ -310,6 +325,15 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
         } else {
             nm::rt::build_triangle_blas(as->_blas);
             nm::rt::serialize_triangle_blas_gpu(as->_blas, gpuBytes);
+        }
+        // Header word 6 gives the byte offset of a per-geometry IFT index table.
+        if (gpuBytes.size() < 64 || gpuBytes.size() > UINT32_MAX - 15) return false;
+        const uint32_t offset = (uint32_t(gpuBytes.size()) + 15u) & ~15u;
+        gpuBytes.resize(offset + geoms.count * 16u, 0);
+        memcpy(gpuBytes.data() + 24, &offset, 4);
+        for (NSUInteger i = 0; i < geoms.count; ++i) {
+            const uint32_t slot = (uint32_t)geoms[i].intersectionFunctionTableOffset;
+            memcpy(gpuBytes.data() + offset + i * 16, &slot, 4);
         }
         return nm_rt_store(as, gpuBytes);
     }
