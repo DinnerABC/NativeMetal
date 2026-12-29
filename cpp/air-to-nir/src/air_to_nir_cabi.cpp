@@ -614,8 +614,8 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        // v126 supports shared constants and SSBO writes in over-budget compute shaders.
-        std::string tag = "air-to-nir-v127-tensor-tpcap" + std::to_string(fstpcap) +
+        // v128 separates nearest-even FP16 tensor conversion from v127 truncation.
+        std::string tag = "air-to-nir-v128-tensor-rne-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
