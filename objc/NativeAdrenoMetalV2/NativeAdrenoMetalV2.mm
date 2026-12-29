@@ -20158,6 +20158,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 }
 @end
 
+static id<MTLAccelerationStructure> nm_rt_heap_as(id<MTLHeap>, NSUInteger, NSUInteger, bool);
 @implementation NMV2Heap
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalHeap"; }
 - (id<MTLDevice>)device { return _device; }
@@ -21323,23 +21324,18 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                _res.token_kind, _res.token_flags);
     }
 }
-// No ray tracing (supportsRaytracing == NO): heaps hand out no acceleration structures.
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
-    (void)size;
-    return nil;
+    return nm_rt_heap_as(self, size, 0, false);
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
-    (void)descriptor;
-    return nil;
+    return nm_rt_heap_as(self, [_device accelerationStructureSizesWithDescriptor:descriptor].accelerationStructureSize, 0, false);
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset {
-    (void)size; (void)offset;
-    return nil;
+    return nm_rt_heap_as(self, size, offset, true);
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
                                                                 offset:(NSUInteger)offset {
-    (void)descriptor; (void)offset;
-    return nil;
+    return nm_rt_heap_as(self, [_device accelerationStructureSizesWithDescriptor:descriptor].accelerationStructureSize, offset, true);
 }
 @end
 
@@ -54024,6 +54020,14 @@ static void nm_v2_fill_base_limits(id device);
                                                     structType:(MTLStructType *)structType
                                                       sizeHint:0u
                                                      alignHint:0u];
+}
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size {
+    if (!nm_soft_rt_enabled() || !size || size > UINT32_MAX - 255u) return {0, 256u};
+    return {(size + 255u) & ~(NSUInteger)255u, 256u};
+}
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(MTLAccelerationStructureDescriptor *)desc {
+    return [self heapAccelerationStructureSizeAndAlignWithSize:
+            [self accelerationStructureSizesWithDescriptor:desc].accelerationStructureSize];
 }
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
     if (!nm_soft_rt_enabled()) return MTLAccelerationStructureSizes{0, 0, 0};

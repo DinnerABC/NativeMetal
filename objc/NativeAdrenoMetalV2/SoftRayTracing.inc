@@ -16,6 +16,7 @@ static bool nm_soft_rt_enabled() {
     NSString *_label;
     __strong id<MTLBuffer> _storage;
     NSUInteger _size;
+    NSUInteger _serializedBytes;
     BOOL _isTlas;
     nm::rt::Blas _blas;
     nm::rt::Tlas _tlas;
@@ -43,13 +44,13 @@ static bool nm_soft_rt_enabled() {
 - (MTLStorageMode)storageMode { return _storage ? _storage.storageMode : MTLStorageModeShared; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return _storage ? _storage.hazardTrackingMode : MTLHazardTrackingModeDefault; }
 - (MTLResourceOptions)resourceOptions { return _storage ? _storage.resourceOptions : MTLResourceStorageModeShared; }
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
+- (id<MTLHeap>)heap { return _storage.heap; }
+- (NSUInteger)heapOffset { return _storage.heapOffset; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     return _storage ? [_storage setPurgeableState:state] : MTLPurgeableStateNonVolatile;
 }
-- (void)makeAliasable {}
-- (BOOL)isAliasable { return NO; }
+- (void)makeAliasable { [_storage makeAliasable]; }
+- (BOOL)isAliasable { return _storage.isAliasable; }
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid{};
     rid._impl = _storage ? _storage.gpuAddress : 0ULL;
@@ -57,6 +58,49 @@ static bool nm_soft_rt_enabled() {
 }
 - (uint64_t)gpuAddress { return _storage ? _storage.gpuAddress : 0ULL; }
 @end
+
+// Private heap resources have no public contents. The software builder uses
+// the driver mapping without exposing private storage through MTLBuffer.
+static void *nm_rt_mapping(id<MTLBuffer> buffer) {
+    if (buffer.storageMode != MTLStorageModePrivate) return buffer.contents;
+    if (![buffer isKindOfClass:[NMV2Buffer class]]) return nullptr;
+    NMV2Buffer *buf = (NMV2Buffer *)buffer;
+    NMV2_LOCK_RAW(buf->_purgeLock) {
+        if (!buf->_backingPurged && buf->_res.token_id) return buf->_res.cpu_ptr;
+    }
+    return nullptr;
+}
+
+static id<MTLAccelerationStructure> nm_rt_heap_as(id<MTLHeap> heap, NSUInteger size,
+                                                  NSUInteger offset, bool placed) {
+    if (!nm_soft_rt_enabled() || !size) return nil;
+    MTLSizeAndAlign sa = [heap.device heapAccelerationStructureSizeAndAlignWithSize:size];
+    if (!sa.size || offset % sa.align || sa.size > heap.size || offset > heap.size - sa.size) return nil;
+    id<MTLBuffer> buf = placed ? [heap newBufferWithLength:sa.size options:heap.resourceOptions offset:offset]
+                               : [heap newBufferWithLength:sa.size options:heap.resourceOptions];
+    if (!buf || !nm_rt_mapping(buf)) return nil;
+    NMV2AccelerationStructure *as = [NMV2AccelerationStructure new];
+    as->_device = heap.device;
+    as->_size = size;
+    as->_storage = buf;
+    return as;
+}
+
+static bool nm_rt_store(NMV2AccelerationStructure *as, const std::vector<uint8_t>& bytes) {
+    if (bytes.empty()) return false;
+    if (bytes.size() > as->_storage.length) {
+        if (as->_storage.heap) return false;
+        id<MTLBuffer> bigger = [as->_device newBufferWithLength:bytes.size() options:MTLResourceStorageModeShared];
+        if (!bigger) return false;
+        as->_storage = bigger;
+        as->_size = bytes.size();
+    }
+    void *dst = nm_rt_mapping(as->_storage);
+    if (!dst) return false;
+    memcpy(dst, bytes.data(), bytes.size());
+    as->_serializedBytes = bytes.size();
+    return true;
+}
 
 @interface NMV2IntersectionFunctionTable : NMV2Object <MTLIntersectionFunctionTable> {
 @public
@@ -176,11 +220,13 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
             MTLAccelerationStructureGeometryDescriptor *gd = geoms[gi];
             if ([gd isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
                 auto *tg = (MTLAccelerationStructureTriangleGeometryDescriptor *)gd;
-                const uint8_t *vb = (const uint8_t *)tg.vertexBuffer.contents;
+                const uint8_t *vb = (const uint8_t *)nm_rt_mapping(tg.vertexBuffer);
                 if (!vb) continue;
                 vb += tg.vertexBufferOffset;
                 const NSUInteger stride = tg.vertexStride ? tg.vertexStride : 12u;
-                const uint8_t *ib = tg.indexBuffer ? ((const uint8_t *)tg.indexBuffer.contents + tg.indexBufferOffset) : nullptr;
+                const uint8_t *ib = (const uint8_t *)nm_rt_mapping(tg.indexBuffer);
+                if (tg.indexBuffer && !ib) return false;
+                if (ib) ib += tg.indexBufferOffset;
                 for (NSUInteger ti = 0; ti < tg.triangleCount; ++ti) {
                     const uint32_t i0 = nm_rt_read_index(ib, tg.indexType, ti * 3u + 0u);
                     const uint32_t i1 = nm_rt_read_index(ib, tg.indexType, ti * 3u + 1u);
@@ -265,15 +311,7 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
             nm::rt::build_triangle_blas(as->_blas);
             nm::rt::serialize_triangle_blas_gpu(as->_blas, gpuBytes);
         }
-        if (gpuBytes.size() > as->_storage.length && as->_device) {
-            id<MTLBuffer> bigger = [as->_device newBufferWithLength:gpuBytes.size()
-                                                            options:MTLResourceStorageModeShared];
-            if (bigger) { as->_storage = bigger; as->_size = gpuBytes.size(); }
-        }
-        if (as->_storage.contents && gpuBytes.size() <= as->_storage.length) {
-            memcpy(as->_storage.contents, gpuBytes.data(), gpuBytes.size());
-        }
-        return true;
+        return nm_rt_store(as, gpuBytes);
     }
 
     if ([descriptor isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]]) {
@@ -347,15 +385,7 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
         }
         std::vector<uint8_t> gpuBytes;
         nm::rt::serialize_tlas_gpu(as->_tlas, blasVas, gpuBytes);
-        if (gpuBytes.size() > as->_storage.length && as->_device) {
-            id<MTLBuffer> bigger = [as->_device newBufferWithLength:gpuBytes.size()
-                                                            options:MTLResourceStorageModeShared];
-            if (bigger) { as->_storage = bigger; as->_size = gpuBytes.size(); }
-        }
-        if (as->_storage.contents && gpuBytes.size() <= as->_storage.length) {
-            memcpy(as->_storage.contents, gpuBytes.data(), gpuBytes.size());
-        }
-        return true;
+        return nm_rt_store(as, gpuBytes);
     }
     return false;
 }
@@ -425,6 +455,13 @@ static MTLAccelerationStructureSizes nm_rt_compute_sizes(MTLAccelerationStructur
         ![destinationAccelerationStructure isKindOfClass:[NMV2AccelerationStructure class]]) return;
     auto *src = (NMV2AccelerationStructure *)sourceAccelerationStructure;
     auto *dst = (NMV2AccelerationStructure *)destinationAccelerationStructure;
+    if (_ended || src == dst || src.device != dst.device || !src->_serializedBytes ||
+        src->_serializedBytes > dst->_storage.length) return;
+    void *from = nm_rt_mapping(src->_storage);
+    void *to = nm_rt_mapping(dst->_storage);
+    if (!from || !to) return;
+    memmove(to, from, src->_serializedBytes);
+    dst->_serializedBytes = src->_serializedBytes;
     dst->_isTlas = src->_isTlas;
     dst->_blas = src->_blas;
     dst->_tlas = src->_tlas;

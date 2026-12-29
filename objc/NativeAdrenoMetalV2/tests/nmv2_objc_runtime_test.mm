@@ -9832,6 +9832,17 @@ static void test_metal4_soft_rt_bvh_instancing_motion_and_curves(id<MTLDevice> d
     id<MTLBuffer> scratch = [dev newBufferWithLength:blasSz.buildScratchBufferSize options:MTLResourceStorageModeShared];
     [asEnc buildAccelerationStructure:blasObj descriptor:primDesc scratchBuffer:scratch scratchBufferOffset:0];
 
+    auto heapSize = [dev heapAccelerationStructureSizeAndAlignWithDescriptor:primDesc];
+    assert(heapSize.align && heapSize.size >= blasSz.accelerationStructureSize);
+    auto heapDescriptor = [MTLHeapDescriptor new];
+    heapDescriptor.size = heapSize.size;
+    heapDescriptor.storageMode = MTLStorageModePrivate;
+    auto rtHeap = [dev newHeapWithDescriptor:heapDescriptor];
+    auto compact = [rtHeap newAccelerationStructureWithSize:heapSize.size];
+    assert(compact && compact.heap == rtHeap && compact.gpuResourceID._impl != blasObj.gpuResourceID._impl);
+    [asEnc copyAndCompactAccelerationStructure:blasObj toAccelerationStructure:compact];
+    blasObj = compact;
+
     MTLAccelerationStructureInstanceDescriptor insts[2] = {};
     // Instance 0: identity shifted to z = -5, mask = 0x1
     insts[0].transformationMatrix.columns[0] = {1.f, 0.f, 0.f};
