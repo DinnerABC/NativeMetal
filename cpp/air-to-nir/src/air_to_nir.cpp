@@ -7991,8 +7991,19 @@ private:
         if (name=="air.map_screen_to_physical_coordinates.v2f32.p2i8.i32")
             return lower_rate_map(args,out);
         if (name=="air.set_vertex_buffer_render_command.p2i8" ||
-            name=="air.set_vertex_buffer_render_command.p1i8") return lower_render_command(args,false);
-        if (name=="air.draw_primitives_render_command") return lower_render_command(args,true);
+            name=="air.set_vertex_buffer_render_command.p1i8")
+            return lower_render_command(args,RenderCmdOp::SetVertexBuffer);
+        if (name=="air.set_fragment_buffer_render_command.p2i8" ||
+            name=="air.set_fragment_buffer_render_command.p1i8")
+            return lower_render_command(args,RenderCmdOp::SetFragmentBuffer);
+        if (name=="air.draw_primitives_render_command")
+            return lower_render_command(args,RenderCmdOp::Draw);
+        if (name=="air.draw_indexed_primitives_render_command.p1i32")
+            return lower_render_command(args,RenderCmdOp::DrawIndexedU32);
+        if (name=="air.draw_indexed_primitives_render_command.p1i16")
+            return lower_render_command(args,RenderCmdOp::DrawIndexedU16);
+        if (name=="air.reset_render_command")
+            return lower_render_command(args,RenderCmdOp::Reset);
 
         if (starts_with(name, "__tensorops_impl_matmul2d_op_") ||
             name == "air.get_descriptor_size_tensor" || name.find("_private_tensor.") != std::string::npos)
@@ -8915,7 +8926,7 @@ private:
 
                                                                         nir_store_var(&b_, vPrevPt, eval_curve_pt(cp0, cp1, cp2, cp3, cBasis, nir_imm_float(&b_, 0.f)), 0xF);
                                                                         nir_store_var(&b_, vSubI, nir_imm_int(&b_, 1), 1);
-                                                                        constexpr uint32_t kSubdivs = 32u;
+                                                                        constexpr uint32_t kSubdivs = 64u;
                                                                         auto test_curve_sphere = [&](nir_def *spCenter, nir_def *spRadius, nir_def *spParam) {
                                                                             nir_def *so = nir_fsub(&b_, objOrig, spCenter);
                                                                             nir_def *sb = dot3(so, objDir);
@@ -9099,14 +9110,37 @@ private:
             return true;
         }
         if (starts_with(name, "air.is_null_texture_")) {
-            // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
-            // PHIs (T0, T1, null) properly report true when null!
+            // Check compile-time null metadata first, then fall back to runtime descriptor
+            // query (get_width == 0) for direct/bindless texture parameters so `setTexture:nil`
+            // (e.g. Bistro 42 resetHistory scattering prev=nil) evaluates to true on Adreno.
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
                 if (tp.null_tex_cond) return tp.null_tex_cond;
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
                 }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                if (tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff) {
+                    return nir_imm_true(&b_);
+                }
+                if (opts_.bindless && tp.kind == PtrKind::Texture) {
+                    enum glsl_sampler_dim qdim = GLSL_SAMPLER_DIM_2D;
+                    if (contains(name, "texture_3d")) qdim = GLSL_SAMPLER_DIM_3D;
+                    else if (contains(name, "texture_1d")) qdim = GLSL_SAMPLER_DIM_1D;
+                    else if (contains(name, "texture_cube")) qdim = GLSL_SAMPLER_DIM_CUBE;
+                    else if (contains(name, "texture_buffer")) qdim = GLSL_SAMPLER_DIM_BUF;
+                    nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2u);
+                    tex->op = nir_texop_txs;
+                    tex->sampler_dim = qdim;
+                    tex->is_array = contains(name, "_array");
+                    tex->dest_type = nir_type_uint32;
+                    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tp));
+                    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+                    const uint32_t res_comps = nir_tex_instr_dest_size(tex);
+                    nir_def_init(&tex->instr, &tex->def, res_comps, 32);
+                    nir_builder_instr_insert(&b_, &tex->instr);
+                    nir_def *w = (res_comps > 1) ? nir_channel(&b_, &tex->def, 0) : &tex->def;
+                    return nir_ieq_imm(&b_, w, 0u);
+                }
+                return nir_imm_false(&b_);
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);

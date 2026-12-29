@@ -14773,6 +14773,8 @@ struct NMV2SingleSampleResolveCopy {
 @public
     id<MTLRasterizationRateMap> _rateAttachment;
     NSMutableArray<id<MTLBuffer>> *_icbResources;
+    MTLRenderPassDescriptor *_passDesc;
+    BOOL _deferredSameCbIcb;
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
     NMV2DepthStencilState *_depthStencil;
@@ -34312,6 +34314,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    if (nm_partial_encoders_enabled()) enc->_passDesc = [desc copy];
     enc->_visibilityResultBuffer = visBuf;
     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
     enc->_visibilityOffset = 0u;
@@ -38161,8 +38164,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         NMDrawRecords *records=(NMDrawRecords *)resource;
         if (usage & MTLResourceUsageWrite) {
             records.ready=NO;
+            records.producerCB=_cmdBuf;
+            const uint64_t myGen = records.producerGen + 1u;
+            records.producerGen = myGen;
             [_cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                records.ready=cb.status==MTLCommandBufferStatusCompleted;
+                if (records.producerGen == myGen && cb.status == MTLCommandBufferStatusCompleted) {
+                    records.ready = YES;
+                }
             }];
         }
         resource=records.storage;
@@ -42593,50 +42601,246 @@ regularIndexed:
     _cmdBuf->_hasGpuCommands = YES;
 }
 
-// GPU writes the draw arguments and buffer addresses. Only resolve the
-// addresses after a completed producer. Leave counts and offsets in the
-// indirect buffer for CP_DRAW_INDIRECT. Reject same-CB readback.
+static inline id<MTLBuffer> nm_v2_find_icb_buffer(NSArray *resources, uint64_t va, NSUInteger *outOffset) {
+    if (!va) return nil;
+    for (id<MTLBuffer> candidate in resources) {
+        const uint64_t base = candidate.gpuAddress;
+        const uint64_t len = candidate.length;
+        if (va >= base && (va - base) < len) {
+            if (outOffset) *outOffset = (NSUInteger)(va - base);
+            return candidate;
+        }
+    }
+    return nil;
+}
+
+static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
+                                        NMDrawRecords *records,
+                                        NSRange range,
+                                        NSArray *resources,
+                                        NSError **outErr) {
+    const uint8_t *base = (const uint8_t *)records.storage.contents;
+    if (!base) {
+        if (outErr) *outErr = nm_make_error(NM_V2_ERR_INVALID_ARG, @"ICB storage has no CPU mapping");
+        return NO;
+    }
+    for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) {
+        const NSUInteger offset = kNMIcbHeaderBytes + i * kNMIcbRecordBytes;
+        const uint8_t *rec = base + offset;
+        uint32_t cmdKind = 0u, idxTypeRaw = 0u;
+        memcpy(&cmdKind, rec + kNMIcbOffCommandKind, 4);
+        memcpy(&idxTypeRaw, rec + kNMIcbOffIndexType, 4);
+        if (cmdKind == 0u) continue;
+        if (cmdKind != 1u && cmdKind != 2u) {
+            if (outErr) *outErr = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Unknown ICB command kind");
+            return NO;
+        }
+        for (NSUInteger slot = 0; slot < kNMIcbMaxBufferSlots; ++slot) {
+            uint64_t vva = 0ULL, fva = 0ULL;
+            memcpy(&vva, rec + kNMIcbOffVertexVA + slot * 8u, 8);
+            memcpy(&fva, rec + kNMIcbOffFragmentVA + slot * 8u, 8);
+            if (vva) {
+                NSUInteger boff = 0;
+                id<MTLBuffer> b = nm_v2_find_icb_buffer(resources, vva, &boff);
+                if (!b) {
+                    if (outErr) *outErr = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Undeclared indirect vertex buffer");
+                    return NO;
+                }
+                [enc setVertexBuffer:b offset:boff atIndex:slot];
+            }
+            if (fva) {
+                NSUInteger boff = 0;
+                id<MTLBuffer> b = nm_v2_find_icb_buffer(resources, fva, &boff);
+                if (!b) {
+                    if (outErr) *outErr = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Undeclared indirect fragment buffer");
+                    return NO;
+                }
+                [enc setFragmentBuffer:b offset:boff atIndex:slot];
+            }
+        }
+        if (cmdKind == 1u) {
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                 indirectBuffer:records.storage
+           indirectBufferOffset:offset];
+        } else {
+            uint64_t iba = 0ULL;
+            memcpy(&iba, rec + kNMIcbOffIndexVA, 8);
+            NSUInteger ioff = 0;
+            id<MTLBuffer> ib = nm_v2_find_icb_buffer(resources, iba, &ioff);
+            if (!ib) {
+                if (outErr) *outErr = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Undeclared indirect index buffer");
+                return NO;
+            }
+            const MTLIndexType idxType = (idxTypeRaw == 1u) ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                             indexType:idxType
+                           indexBuffer:ib
+                     indexBufferOffset:ioff
+                        indirectBuffer:records.storage
+                  indirectBufferOffset:offset];
+        }
+    }
+    return YES;
+}
+
+// GPU writes the draw arguments and buffer addresses. For completed producers,
+// resolve directly inline. For same-CB compute->render producers, seal the
+// producer segment and replay the dependent render pass in an ordered segment
+// after the producer finishes on the GPU (zero fake draws, real GPU data).
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
     if (_ended || !_slots || ![buffer isKindOfClass:[NMDrawRecords class]]) return;
     NMDrawRecords *records=(NMDrawRecords *)buffer;
-    if (!records.ready || range.location>records.size || range.length>records.size-range.location) {
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Indirect commands need a completed producer and a valid range"];
+    if (range.location>records.size || range.length>records.size-range.location) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Indirect commands range out of bounds"];
         return;
     }
-    id<MTLBuffer> saved[3];
-    NSUInteger offsets[3];
-    for(unsigned slot=0;slot<3;++slot) {
-        if(_slots->vertexTransientBuffers[slot]) {
-            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Transient vertex binding across indirect draw"];
+    if (!range.length) return;
+    for (unsigned slot = 0; slot < kNMIcbMaxBufferSlots; ++slot) {
+        if (_slots->vertexTransientBuffers[slot] || _slots->fragmentTransientBuffers[slot]) {
+            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Transient buffer binding across indirect draw"];
             return;
         }
-        saved[slot]=_slots->vertexBuffers[slot];
-        offsets[slot]=_slots->vertexOffsets[slot];
     }
-    for(NSUInteger i=range.location;i<NSMaxRange(range);++i) {
-        NSUInteger offset=(i+1)*64;
-        const uint64_t *va=(const uint64_t *)((const uint8_t *)records.storage.contents+offset+16);
-        if(!(va[0]|va[1]|va[2])) continue;
-        bool valid=true;
-        for(unsigned slot=0;slot<3;++slot) {
-            id<MTLBuffer> bound=nil;
-            for(id<MTLBuffer> candidate in _icbResources) {
-                if(va[slot]>=candidate.gpuAddress && va[slot]-candidate.gpuAddress<candidate.length) {
-                    bound=candidate;
-                    break;
+    if (!records.ready) {
+        if (records.producerCB != _cmdBuf || !_cmdBuf || !_cmdBuf->_queue || !_passDesc || !_pipeline) {
+            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Indirect commands need a completed or same-CB producer"];
+            return;
+        }
+        // Snapshot encoder state for deferred ordered replay after producer compute segment completes.
+        NMV2CommandBuffer *parent = _cmdBuf;
+        NMV2Buffer *storageBuf = (NMV2Buffer *)records.storage;
+        NSArray *resSnap = _icbResources ? [_icbResources copy] : @[];
+        id<MTLRenderPipelineState> psoSnap = _pipeline;
+        id<MTLDepthStencilState> dsSnap = _depthStencil;
+        MTLRenderPassDescriptor *passDesc = [_passDesc copy];
+        if (_hasDrawnInPass) {
+            // Preserve prior draws if any already happened in this pass.
+            for (NSUInteger i = 0; i < 8; ++i) {
+                if (passDesc.colorAttachments[i].texture)
+                    passDesc.colorAttachments[i].loadAction = MTLLoadActionLoad;
+            }
+            if (passDesc.depthAttachment.texture)
+                passDesc.depthAttachment.loadAction = MTLLoadActionLoad;
+            if (passDesc.stencilAttachment.texture)
+                passDesc.stencilAttachment.loadAction = MTLLoadActionLoad;
+        }
+        id<MTLBuffer> savedVS[kNMIcbMaxBufferSlots];
+        NSUInteger savedVOff[kNMIcbMaxBufferSlots];
+        id<MTLBuffer> savedFS[kNMIcbMaxBufferSlots];
+        NSUInteger savedFOff[kNMIcbMaxBufferSlots];
+        for (NSUInteger s = 0; s < kNMIcbMaxBufferSlots; ++s) {
+            savedVS[s] = _slots->vertexBuffers[s];
+            savedVOff[s] = _slots->vertexOffsets[s];
+            savedFS[s] = _slots->fragmentBuffers[s];
+            savedFOff[s] = _slots->fragmentOffsets[s];
+        }
+        NSArray *vsBufs = [NSArray arrayWithObjects:
+            (id)savedVS[0] ?: [NSNull null], (id)savedVS[1] ?: [NSNull null],
+            (id)savedVS[2] ?: [NSNull null], (id)savedVS[3] ?: [NSNull null],
+            (id)savedVS[4] ?: [NSNull null], (id)savedVS[5] ?: [NSNull null],
+            (id)savedVS[6] ?: [NSNull null], (id)savedVS[7] ?: [NSNull null], nil];
+        NSArray *fsBufs = [NSArray arrayWithObjects:
+            (id)savedFS[0] ?: [NSNull null], (id)savedFS[1] ?: [NSNull null],
+            (id)savedFS[2] ?: [NSNull null], (id)savedFS[3] ?: [NSNull null],
+            (id)savedFS[4] ?: [NSNull null], (id)savedFS[5] ?: [NSNull null],
+            (id)savedFS[6] ?: [NSNull null], (id)savedFS[7] ?: [NSNull null], nil];
+        std::vector<NSUInteger> vsOffVec(savedVOff, savedVOff + kNMIcbMaxBufferSlots);
+        std::vector<NSUInteger> fsOffVec(savedFOff, savedFOff + kNMIcbMaxBufferSlots);
+
+        NMV2CommandBuffer *child = (NMV2CommandBuffer *)[parent->_queue commandBuffer];
+        if (!child) {
+            [self _recordError:NM_V2_ERR_BACKEND message:@"Cannot allocate child command buffer for same-CB ICB"];
+            return;
+        }
+        // Close the parent's open render pass before sealing the producer compute segment.
+        if (parent->_batch) {
+            const int32_t endRc = nm_v2_batch_end_render_pass(parent->_batch);
+            if (endRc != NM_V2_OK) {
+                [self _recordError:endRc message:@"Failed to close render pass before same-CB ICB split"];
+                return;
+            }
+        }
+        parent->_inRenderPass = NO;
+        [parent _endActiveRenderEncoder];
+        _deferredSameCbIcb = YES;
+        __block NMV2CmdSegment *target = nil;
+        BOOL ok = [parent _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t, NSError **err) {
+            if (storageBuf && storageBuf->_res.token_id != 0) {
+                int32_t rc = nm_v2_resource_prepare_cpu_read(
+                    st->_dev, storageBuf->_res.token_id, storageBuf->_res.token_generation,
+                    storageBuf->_res.token_kind, storageBuf->_res.token_flags);
+                if (rc != NM_V2_OK) {
+                    if (err) *err = nm_make_error(rc, @"Same-CB ICB readback failed");
+                    return NO;
                 }
             }
-            if(!bound) {valid=false;break;}
-            [self setVertexBuffer:bound offset:va[slot]-bound.gpuAddress atIndex:slot];
+            std::swap(child->_batch, target->_batch);
+            id<MTLRenderCommandEncoder> re = [child renderCommandEncoderWithDescriptor:passDesc];
+            if (!re) {
+                std::swap(child->_batch, target->_batch);
+                if (err) *err = nm_make_error(NM_V2_ERR_BACKEND, @"Cannot create deferred render encoder for same-CB ICB");
+                return NO;
+            }
+            [re setRenderPipelineState:psoSnap];
+            if (dsSnap) [re setDepthStencilState:dsSnap];
+            for (id<MTLBuffer> b in resSnap) {
+                [re useResource:b usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+            }
+            for (NSUInteger s = 0; s < kNMIcbMaxBufferSlots; ++s) {
+                if (vsBufs[s] != [NSNull null]) [re setVertexBuffer:vsBufs[s] offset:vsOffVec[s] atIndex:s];
+                if (fsBufs[s] != [NSNull null]) [re setFragmentBuffer:fsBufs[s] offset:fsOffVec[s] atIndex:s];
+            }
+            NSError *emitErr = nil;
+            BOOL emitted = nm_v2_emit_icb_range(re, records, range, resSnap, &emitErr);
+            [re endEncoding];
+            std::swap(child->_batch, target->_batch);
+            if (!emitted) {
+                if (err) *err = emitErr ?: nm_make_error(NM_V2_ERR_INVALID_ARG, @"Deferred ICB emission failed");
+                return NO;
+            }
+            if (child->_error || child->_segments.count) {
+                if (err) *err = child->_error ?: nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Nested same-CB ICB split");
+                return NO;
+            }
+            auto &dirty = child->_sharedArenaDirtyBos;
+            if (!dirty.empty()) nm_v2_resources_mark_cpu_written_batch(st->_dev, dirty.data(), dirty.size());
+            target->_directAccesses.swap(child->_curBatchDirectAccesses);
+            target->_shadowSyncs = child->_curBatchShadowSyncs;
+            target->_deferredUboCopies = child->_curBatchDeferredUboCopies;
+            return YES;
+        }];
+        if (!ok || ![parent _sealCurrentBatchSegment]) {
+            [self _recordError:NM_V2_ERR_BACKEND message:@"Cannot reserve same-CB ICB segment"];
+            return;
         }
-        if(!valid) {
-            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Undeclared indirect vertex buffer"];
-            break;
-        }
-        [self drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:records.storage indirectBufferOffset:offset];
+        target = parent->_segments.lastObject;
+        for (NSArray *allocations in parent->_residencySnapshots)
+            nm_v2_apply_residency_allocs_to_batch(target->_batch, allocations);
+        [parent->_retainedObjects addObject:child];
+        _hasDrawnInPass = YES;
+        _cmdBuf->_hasGpuCommands = YES;
+        return;
     }
-    for(unsigned slot=0;slot<3;++slot)
-        [self setVertexBuffer:saved[slot] offset:offsets[slot] atIndex:slot];
+
+    id<MTLBuffer> savedVS[kNMIcbMaxBufferSlots];
+    NSUInteger savedVOff[kNMIcbMaxBufferSlots];
+    id<MTLBuffer> savedFS[kNMIcbMaxBufferSlots];
+    NSUInteger savedFOff[kNMIcbMaxBufferSlots];
+    for (unsigned slot = 0; slot < kNMIcbMaxBufferSlots; ++slot) {
+        savedVS[slot] = _slots->vertexBuffers[slot];
+        savedVOff[slot] = _slots->vertexOffsets[slot];
+        savedFS[slot] = _slots->fragmentBuffers[slot];
+        savedFOff[slot] = _slots->fragmentOffsets[slot];
+    }
+    NSError *emitErr = nil;
+    if (!nm_v2_emit_icb_range(self, records, range, _icbResources, &emitErr)) {
+        [self _recordError:(emitErr ? (int32_t)emitErr.code : NM_V2_ERR_INVALID_ARG)
+                   message:(emitErr.localizedDescription ?: @"Indirect command execution failed")];
+    }
+    for (unsigned slot = 0; slot < kNMIcbMaxBufferSlots; ++slot) {
+        [self setVertexBuffer:savedVS[slot] offset:savedVOff[slot] atIndex:slot];
+        [self setFragmentBuffer:savedFS[slot] offset:savedFOff[slot] atIndex:slot];
+    }
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
@@ -42653,7 +42857,7 @@ regularIndexed:
     const uint32_t curMemoEpoch = _slots->useMemoEpoch;
     NMV2RenderUseMemoEntry &memo = _slots->useMemo[memoIdx];
     if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
-        if(hasVsStage && nm_partial_encoders_enabled()) {
+        if((hasVsStage || hasFsStage) && nm_partial_encoders_enabled()) {
             if(!_icbResources) _icbResources=[NSMutableArray array];
             if(![_icbResources containsObject:b]) [_icbResources addObject:b];
         }
@@ -43199,15 +43403,17 @@ regularIndexed:
     _lastRecordedReadIb = nil;
     _lastRecordedReadIbOff = 0ULL;
     _lastRecordedReadIbEnd = 0ULL;
-    if (_cmdBuf && _cmdBuf->_batch) {
-        const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
-        if (rc != NM_V2_OK) {
-            [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
+    if (!_deferredSameCbIcb) {
+        if (_cmdBuf && _cmdBuf->_batch) {
+            const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
+            if (rc != NM_V2_OK) {
+                [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
+            }
         }
-    }
-    if (_cmdBuf) {
-        _cmdBuf->_inRenderPass = NO;
-        [_cmdBuf _endActiveRenderEncoder];
+        if (_cmdBuf) {
+            _cmdBuf->_inRenderPass = NO;
+            [_cmdBuf _endActiveRenderEncoder];
+        }
     }
     const uint32_t pendingCopyCount = _singleSampleResolveCount;
     _singleSampleResolveCount = 0u;
@@ -53992,12 +54198,15 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {
+    const MTLIndirectCommandType allowedTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
     if(!nm_partial_encoders_enabled() || !maxCount || maxCount>1048576 ||
-       descriptor.commandTypes!=MTLIndirectCommandTypeDraw || descriptor.inheritBuffers ||
-       !descriptor.inheritPipelineState || descriptor.maxVertexBufferBindCount!=3 ||
-       descriptor.maxFragmentBufferBindCount || (options&MTLResourceStorageModeMask)) return nil;
+       !descriptor.commandTypes || (descriptor.commandTypes & ~allowedTypes) != 0 ||
+       descriptor.inheritBuffers || !descriptor.inheritPipelineState ||
+       descriptor.maxVertexBufferBindCount > kNMIcbMaxBufferSlots ||
+       descriptor.maxFragmentBufferBindCount > kNMIcbMaxBufferSlots ||
+       (options&MTLResourceStorageModeMask)) return nil;
     NMDrawRecords *records=[NMDrawRecords new];
-    records.storage=[(id<MTLDevice>)self newBufferWithLength:64*(maxCount+1) options:options];
+    records.storage=[(id<MTLDevice>)self newBufferWithLength:kNMIcbHeaderBytes + kNMIcbRecordBytes * maxCount options:options];
     if(!records.storage.contents || !records.storage.gpuAddress) return nil;
     *(uint32_t *)records.storage.contents=(uint32_t)maxCount;
     [records resetWithRange:NSMakeRange(0,maxCount)];

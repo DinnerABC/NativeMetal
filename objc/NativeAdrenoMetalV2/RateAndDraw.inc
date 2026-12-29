@@ -101,15 +101,35 @@ static float nm_map_axis(float *axis,float x,bool inverse) {
 }
 @end
 
+static constexpr NSUInteger kNMIcbHeaderBytes = 64u;
+static constexpr NSUInteger kNMIcbRecordBytes = 192u;
+static constexpr NSUInteger kNMIcbMaxBufferSlots = 8u;
+static constexpr NSUInteger kNMIcbOffPrimType = 20u;
+static constexpr NSUInteger kNMIcbOffIndexVA = 24u;
+static constexpr NSUInteger kNMIcbOffVertexVA = 32u;
+static constexpr NSUInteger kNMIcbOffFragmentVA = 96u;
+static constexpr NSUInteger kNMIcbOffCommandKind = 160u;
+static constexpr NSUInteger kNMIcbOffIndexType = 164u;
+static_assert(kNMIcbOffVertexVA + kNMIcbMaxBufferSlots * 8u == kNMIcbOffFragmentVA, "VS/FS VA layout");
+static_assert(kNMIcbOffFragmentVA + kNMIcbMaxBufferSlots * 8u == kNMIcbOffCommandKind, "FS/Kind layout");
+static_assert(kNMIcbOffIndexType + 4u <= kNMIcbRecordBytes, "record fits");
+
 @interface NMDrawRecords : NSObject
 @property(nonatomic,strong) id<MTLBuffer> storage;
 @property(atomic) BOOL ready;
+@property(atomic,weak) id<MTLCommandBuffer> producerCB;
+@property(atomic) uint64_t producerGen;
 @end
 @implementation NMDrawRecords
 - (id)forwardingTargetForSelector:(SEL)sel { return _storage; }
-- (NSUInteger)size { return _storage.length/64-1; }
+- (NSUInteger)size {
+    return (_storage.length > kNMIcbHeaderBytes)
+        ? (_storage.length - kNMIcbHeaderBytes) / kNMIcbRecordBytes
+        : 0u;
+}
 - (void)resetWithRange:(NSRange)range {
     if(range.location<=self.size && range.length<=self.size-range.location)
-        memset((uint8_t *)_storage.contents+64*(1+range.location),0,64*range.length);
+        memset((uint8_t *)_storage.contents+kNMIcbHeaderBytes+kNMIcbRecordBytes*range.location,
+               0, kNMIcbRecordBytes*range.length);
 }
 @end
