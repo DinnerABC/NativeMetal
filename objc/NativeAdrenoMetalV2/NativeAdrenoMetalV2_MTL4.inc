@@ -2244,14 +2244,21 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     NSString *_label;
     BOOL _ended;
     BOOL _committed;
-    std::vector<NMV2MTL4MLDispatch> _mlDispatches;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
 
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d) {
-    if (!cb4) return;
-    cb4->_mlDispatches.push_back(std::move(d));
+    if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
+    // Seal prior GPU work and retain the bindings in the command segment.
+    // Subsequent GPU batches and queue feedback must follow ML completion.
+    NMV2CommandBuffer *parent = (NMV2CommandBuffer *)cb4->_underlyingCB;
+    const NMV2MTL4MLDispatch snapshot = std::move(d);
+    if (![parent _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **err) {
+        if (nm_v2_mtl4_execute_ml_dispatch(snapshot)) return YES;
+        if (err) *err = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid or unsupported ML tensor binding");
+        return NO;
+    }]) nm_v2_oslog_err("Failed to record ML command segment");
 }
 
 @implementation NMV2MTL4CommandBuffer
@@ -2284,7 +2291,6 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     _ended = NO;
     _committed = NO;
     _lastWasRender = NO;
-    _mlDispatches.clear();
     [_residencySets removeAllObjects];
     _underlyingCB = [_backingQueue commandBuffer];
     if (_label) _underlyingCB.label = _label;
@@ -2631,19 +2637,7 @@ struct NMV2MTL4PendingWait {
             } else acquired = nil;
         } else acquired = nil;
     }
-    if (single) {
-        [single commit];
-        if (count == 1 && accepted == 1 && commandBuffers &&
-            [commandBuffers[0] isKindOfClass:[NMV2MTL4CommandBuffer class]]) {
-            NMV2MTL4CommandBuffer *ncb0 = (NMV2MTL4CommandBuffer *)commandBuffers[0];
-            if (!ncb0->_mlDispatches.empty()) {
-                [single waitUntilCompleted];
-                for (const auto &d : ncb0->_mlDispatches) {
-                    nm_v2_mtl4_execute_ml_dispatch(d);
-                }
-            }
-        }
-    }
+    if (single) [single commit];
     if (acquired) {
         os_unfair_lock_lock(&_lock);
         if (_handoffEpoch == epoch) {
@@ -2652,19 +2646,7 @@ struct NMV2MTL4PendingWait {
         }
         os_unfair_lock_unlock(&_lock);
     }
-    for (size_t i = 0u; i < ucbs.size(); ++i) {
-        [ucbs[i] commit];
-        if (i < count && commandBuffers &&
-            [commandBuffers[i] isKindOfClass:[NMV2MTL4CommandBuffer class]]) {
-            NMV2MTL4CommandBuffer *ncbi = (NMV2MTL4CommandBuffer *)commandBuffers[i];
-            if (!ncbi->_mlDispatches.empty()) {
-                [ucbs[i] waitUntilCompleted];
-                for (const auto &d : ncbi->_mlDispatches) {
-                    nm_v2_mtl4_execute_ml_dispatch(d);
-                }
-            }
-        }
-    }
+    for (id<MTLCommandBuffer> cb : ucbs) [cb commit];
 }
 
 - (void)commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])commandBuffers count:(NSUInteger)count {

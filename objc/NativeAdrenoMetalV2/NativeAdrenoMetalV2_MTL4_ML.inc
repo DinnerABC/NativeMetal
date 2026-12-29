@@ -575,11 +575,15 @@ struct NMV2MLConcreteBinding {
             }
             for (NSUInteger i = 0u; i < sp.rank; ++i) {
                 cb.dims[i] = [ext extentAtDimensionIndex:i];
-                if (cb.dims[i] <= 0) {
+                if (cb.dims[i] <= 0 || cb.dims[i] > UINT32_MAX) {
                     if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"ML input tensor dimensions must be static and > 0");
                     return nil;
                 }
             }
+        }
+        if (!sp.isOutput && cb.dims[0] > (INT32_MAX - 4095) / 4 / cb.dims[1]) {
+            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ML input exceeds RPC allocation limit");
+            return nil;
         }
         _bindings.push_back(cb);
     }
@@ -595,6 +599,10 @@ struct NMV2MLConcreteBinding {
         }
         out.dims[0] = b.dims[0]; // N (columns)
         out.dims[1] = a.dims[1]; // M (rows)
+        if (out.dims[0] > (INT32_MAX - 4095) / 4 / out.dims[1]) {
+            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ML output exceeds RPC allocation limit");
+            return nil;
+        }
         const NSUInteger elemSz = nm_v2_tensor_elem_size(out.dataType);
         _intermediatesHeapSize = std::max<NSUInteger>(4096u, (NSUInteger)(out.dims[0] * out.dims[1] * (NSInteger)elemSz));
     } else if ((_opKind == NM_V2_ML_OP_ADD || _opKind == NM_V2_ML_OP_MUL) && _bindings.size() == 3u) {
@@ -658,9 +666,17 @@ static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(void) {
     return 2097152ULL;
 }
 
-static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
-    if (!d.pso || d.tensorCount < 2u) return;
+static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
+    if (!d.pso || d.tensorCount < 2u) return false;
     NMV2MTL4MachineLearningPipelineState *pso = d.pso;
+    if (d.tensorCount != pso->_bindings.size() || d.tensorCount > 4u) return false;
+    for (uint32_t i = 0; i < d.tensorCount; ++i) {
+        const auto &spec = pso->_bindings[i];
+        NMV2Tensor *t = d.tensors[i];
+        if (!t || t->_rank != 2 || spec.rank != 2 || t->_dataType != spec.dataType ||
+            t->_dims[0] != spec.dims[0] || t->_dims[1] != spec.dims[1] ||
+            t->_strides[0] != 1 || t->_strides[1] != t->_dims[0]) return false;
+    }
     auto &htp = nm_v2_mtl4_htp_runtime();
 
     if (pso->_opKind == NM_V2_ML_OP_MATMUL && d.tensorCount >= 3u &&
@@ -674,7 +690,7 @@ static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
         uint8_t *pA = (uint8_t *)[tA->_backingBuffer contents];
         uint8_t *pB = (uint8_t *)[tB->_backingBuffer contents];
         uint8_t *pY = (uint8_t *)[tY->_backingBuffer contents];
-        if (!pA || !pB || !pY) return;
+        if (!pA || !pB || !pY) return false;
         pA += tA->_bufferOffset;
         pB += tB->_bufferOffset;
         pY += tY->_bufferOffset;
@@ -745,7 +761,7 @@ static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                         fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) executed on Hexagon HTP v%u\n",
                                 M, K, N, isF32 ? "MM32" : "MM16", htp.caps[1]);
                     }
-                    return;
+                    return true;
                 }
             }
         }
@@ -777,22 +793,22 @@ static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                 }
             }
         }
-        return;
+        return true;
     }
 
     // Elementwise ADD / MUL / RELU (FP16 natively on Hexagon HTP, FP32 fallback)
     if ((pso->_opKind == NM_V2_ML_OP_ADD || pso->_opKind == NM_V2_ML_OP_MUL || pso->_opKind == NM_V2_ML_OP_RELU)) {
         const bool unary = (pso->_opKind == NM_V2_ML_OP_RELU);
-        if (d.tensorCount < (unary ? 2u : 3u)) return;
+        if (d.tensorCount < (unary ? 2u : 3u)) return false;
         NMV2Tensor *tX = d.tensors[0];
         NMV2Tensor *tW = unary ? nil : d.tensors[1];
         NMV2Tensor *tY = d.tensors[unary ? 1u : 2u];
-        if (!tX || !tY || (!unary && !tW)) return;
+        if (!tX || !tY || (!unary && !tW)) return false;
         const uint32_t count = (uint32_t)(pso->_bindings[0].dims[0] * pso->_bindings[0].dims[1]);
         uint8_t *pX = (uint8_t *)[tX->_backingBuffer contents];
         uint8_t *pW = tW ? (uint8_t *)[tW->_backingBuffer contents] : nullptr;
         uint8_t *pY = (uint8_t *)[tY->_backingBuffer contents];
-        if (!pX || !pY || (!unary && !pW)) return;
+        if (!pX || !pY || (!unary && !pW)) return false;
         pX += tX->_bufferOffset;
         if (pW) pW += tW->_bufferOffset;
         pY += tY->_bufferOffset;
@@ -805,7 +821,7 @@ static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             const size_t nbytes = (size_t)count * sizeof(uint16_t);
             if (htp.execSingleOp(op, pX, nbytes, pW, unary ? 0u : nbytes, pY, nbytes) == 0) {
                 htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
-                return;
+                return true;
             }
         }
 
@@ -829,7 +845,9 @@ static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                 hy[i] = nm_v2_f32_to_f16(r);
             }
         }
+        return true;
     }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
