@@ -1604,12 +1604,75 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
 }
 
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer {
-    // CP_EXEC_CS_INDIRECT consumes group counts and immediate local sizes.
-    // MTLDispatchThreadsIndirectArguments holds *both* sizes in GPU memory.
-    // Never read them early on the CPU or treat the first 12 bytes as groups.
-    (void)indirectBuffer;
-    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED
-                       message:@"Indirect nonuniform grids require GPU-provided local sizes"];
+    // A740 requires immediate local dimensions. Snapshot the GPU argument
+    // bytes in-order and encode the following batch only after its copy retires.
+    if (_ended || ![_underlyingCB isKindOfClass:[NMV2CommandBuffer class]]) return;
+    auto *parent = (NMV2CommandBuffer *)_underlyingCB;
+    NSUInteger offset = 0;
+    NMV2Buffer *source = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectBuffer, &offset);
+    constexpr NSUInteger bytes = sizeof(MTLDispatchThreadsIndirectArguments);
+    if (!_pso || !source || (indirectBuffer & 3) || offset > source->_length ||
+        bytes > source->_length - offset) {
+        [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Invalid indirect grid buffer or pipeline"];
+        return;
+    }
+    NMV2Buffer *copy = (NMV2Buffer *)[_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    NMV2CommandBuffer *child = (NMV2CommandBuffer *)[parent->_queue commandBuffer];
+    auto encoder = [child computeCommandEncoder];
+    if (!copy || !copy->_res.cpu_ptr || !encoder) {
+        [self _reportIndirectError:NM_V2_ERR_BACKEND message:@"Cannot allocate indirect grid state"];
+        return;
+    }
+    // Snapshot bindings now. The caller may rewrite its argument table before commit.
+    [encoder setComputePipelineState:_pso];
+    NMV2MTL4StageCache cache{};
+    nm_v2_mtl4_flush_compute_args(encoder, (NMV2ComputeCommandEncoder *)encoder, _argTable, &cache);
+    for (NSUInteger i=0; i<_tgMem.size(); ++i)
+        if (_tgMem[i]) [encoder setThreadgroupMemoryLength:_tgMem[i] atIndex:i];
+    const NSUInteger maxThreads = _pso.maxTotalThreadsPerThreadgroup;
+    [[self _ensureBlit] copyFromBuffer:source sourceOffset:offset toBuffer:copy destinationOffset:0 size:bytes];
+    [_blitEnc endEncoding];
+    _blitEnc = nil;
+    __block NMV2CmdSegment *target = nil;
+    BOOL ok = [parent _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t, NSError **err) {
+        auto &r = copy->_res;
+        int32_t rc = nm_v2_resource_prepare_cpu_read(st->_dev,r.token_id,r.token_generation,r.token_kind,r.token_flags);
+        if (rc != NM_V2_OK) {
+            if (err) *err = nm_make_error(rc, @"Grid parameter readback failed");
+            return NO;
+        }
+        MTLDispatchThreadsIndirectArguments dims;
+        memcpy(&dims, r.cpu_ptr, sizeof(dims));
+        const auto *g = dims.threadsPerGrid, *l = dims.threadsPerThreadgroup;
+        if (!g[0] || !g[1] || !g[2]) return YES;
+        if (!l[0] || !l[1] || !l[2] || l[0] > maxThreads / l[1] / l[2]) {
+            if (err) *err = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid indirect local dimensions");
+            return NO;
+        }
+        // Use the reserved batch, including the queue's commit-time residency.
+        std::swap(child->_batch, target->_batch);
+        [encoder dispatchThreads:MTLSizeMake(g[0],g[1],g[2]) threadsPerThreadgroup:MTLSizeMake(l[0],l[1],l[2])];
+        [encoder endEncoding];
+        std::swap(child->_batch, target->_batch);
+        if (child->_error || child->_segments.count || !child->_hasGpuCommands) {
+            if (err) *err = child->_error ?: nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Nested indirect grid split");
+            return NO;
+        }
+        auto &dirty = child->_sharedArenaDirtyBos;
+        if (!dirty.empty()) nm_v2_resources_mark_cpu_written_batch(st->_dev,dirty.data(),dirty.size());
+        target->_directAccesses.swap(child->_curBatchDirectAccesses);
+        target->_shadowSyncs = child->_curBatchShadowSyncs;
+        target->_deferredUboCopies = child->_curBatchDeferredUboCopies;
+        return YES;
+    }];
+    if (!ok || ![parent _sealCurrentBatchSegment]) {
+        [self _reportIndirectError:NM_V2_ERR_BACKEND message:@"Cannot reserve indirect grid segment"];
+        return;
+    }
+    target = parent->_segments.lastObject;
+    for (NSArray *allocations in parent->_residencySnapshots)
+        nm_v2_apply_residency_allocs_to_batch(target->_batch, allocations);
+    [parent->_retainedObjects addObject:child];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
@@ -2441,7 +2504,12 @@ struct NMV2MTL4PendingWait {
         NMV2CommandBuffer *recorded = (NMV2CommandBuffer *)ncb->_underlyingCB;
         // No queue has enqueued this recording yet. Transfer it before
         // attaching waits, taking the residency snapshot or committing.
-        recorded->_queue = (NMV2CommandQueue *)_underlyingQueue;
+        auto *destination = (NMV2CommandQueue *)_underlyingQueue;
+        if (recorded->_hasCpuBlitInFlight && recorded->_queue != destination) {
+            destination->_pendingCpuBlitCount.fetch_add(1u, std::memory_order_release);
+            if (recorded->_queue) recorded->_queue->_pendingCpuBlitCount.fetch_sub(1u, std::memory_order_release);
+        }
+        recorded->_queue = destination;
         ncb->_committed = YES;
         if (count == 1) single = ncb->_underlyingCB;
         else ucbs.push_back(ncb->_underlyingCB);

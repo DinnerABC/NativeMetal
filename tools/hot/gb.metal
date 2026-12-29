@@ -18,3 +18,9 @@ fragment half4 edge(uint s [[sample_id]]) {
 kernel void writeGroups(device uint *args [[buffer(0)]]) {
     args[4]=16;args[5]=1;args[6]=1;
 }
+kernel void writeGrid(device uint *args [[buffer(0)]]) {
+ args[4]=17;args[5]=5;args[6]=3;args[7]=8;args[8]=2;args[9]=2;
+}
+kernel void gridCheck(device uint *out [[buffer(0)]],uint3 pos [[thread_position_in_grid]]) {
+ out[pos.x+24*(pos.y+6*pos.z)]=1+pos.x+100*pos.y+10000*pos.z;
+}

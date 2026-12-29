@@ -137,19 +137,32 @@ if(mac||hot){
  for(int i=0;i<1024;i++)if(((float*)buf.contents)[i]!=i*1.5f)badIndirect++;
  printf("Apple indirect groups gpu=%d bad=%d/1024\n",gpu,badIndirect);faults+=badIndirect;
  }
- if(hot){
-  MTLDispatchThreadsIndirectArguments shape={{1023,1,1},{64,1,1}};
-  memcpy(indirect.contents,&shape,sizeof(shape));
+ auto grid=makePSO(@"gb.metallib",@"gridCheck"),writeGrid=makePSO(@"gb.metallib",@"writeGrid");CHECK(grid&&writeGrid);
+ auto output=[d newArgumentTableWithDescriptor:argsDesc error:&err];CHECK(output);
+ for(int gpu=0;gpu<2;gpu++){
+  MTLDispatchThreadsIndirectArguments shape={{gpu?1u:17u,5,3},{4,2,1}};
+  memcpy((char*)indirect.contents+16,&shape,sizeof(shape));
+  memset(buf.contents,0xff,4096);
   [a reset];[cb beginCommandBufferWithAllocator:a];
   auto e=[cb computeCommandEncoder];CHECK(e);
-  [e setComputePipelineState:sum];[e setArgumentTable:args];
-  [e dispatchThreadsWithIndirectBuffer:indirect.gpuAddress];[e endEncoding];[cb endCommandBuffer];
-  auto completion=dispatch_semaphore_create(0);auto options=[MTL4CommitOptions new];
-  __block NSError *reason=nil;
-  [options addFeedbackHandler:^(id<MTL4CommitFeedback> f){reason=f.error;dispatch_semaphore_signal(completion);}];
-  [q commit:&cb count:1 options:options];
-  CHECK(dispatch_semaphore_wait(completion,dispatch_time(DISPATCH_TIME_NOW,3000000000LL))==0);
-  CHECK(reason && [reason.localizedDescription containsString:@"GPU-provided local sizes"]);
-  puts("PASS explicit unsupported indirect grid feedback");
+  if(gpu){
+   [e setComputePipelineState:writeGrid];[e setArgumentTable:producer];
+   [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+   [e barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+  }
+  [output setAddress:buf.gpuAddress atIndex:0];
+  [e setComputePipelineState:grid];[e setArgumentTable:output];
+  [e dispatchThreadsWithIndirectBuffer:indirect.gpuAddress+16];
+  [output setAddress:rhs.gpuAddress atIndex:0];
+  [e endEncoding];CHECK(finish());
+  int wrong=0;
+  for(unsigned i=0;i<1024;i++){
+   unsigned x=i%24,y=i/24%6,z=i/144;
+   unsigned want=(x<17&&y<5&&z<3)?1+x+100*y+10000*z:~0u;
+   if(((unsigned*)buf.contents)[i]!=want){
+    if(wrong++<4)printf("grid i=%u got=%u want=%u\n",i,((unsigned*)buf.contents)[i],want);
+   }
+  }
+  printf("grid gpu=%d bad=%d/1024\n",gpu,wrong);faults+=wrong;
  }
 }
