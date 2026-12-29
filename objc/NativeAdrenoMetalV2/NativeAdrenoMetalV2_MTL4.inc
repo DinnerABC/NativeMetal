@@ -1585,15 +1585,31 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectBuffer, &off);
-    if (buf) {
-        [ce dispatchThreadgroupsWithIndirectBuffer:buf
+    if (!buf) {
+        [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Unknown indirect threadgroup address"];
+        return;
+    }
+    [ce dispatchThreadgroupsWithIndirectBuffer:buf
                               indirectBufferOffset:off
-                             threadsPerThreadgroup:threadsPerThreadgroup];
+                         threadsPerThreadgroup:threadsPerThreadgroup];
+}
+
+- (void)_reportIndirectError:(int32_t)code message:(NSString *)message {
+    if ([_underlyingCB isKindOfClass:[NMV2CommandBuffer class]]) {
+        NMV2CommandBuffer *cb = (NMV2CommandBuffer *)_underlyingCB;
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(code, message);
+        }
     }
 }
 
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer {
+    // CP_EXEC_CS_INDIRECT consumes group counts and immediate local sizes.
+    // MTLDispatchThreadsIndirectArguments holds *both* sizes in GPU memory.
+    // Never read them early on the CPU or treat the first 12 bytes as groups.
     (void)indirectBuffer;
+    [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED
+                       message:@"Indirect nonuniform grids require GPU-provided local sizes"];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer

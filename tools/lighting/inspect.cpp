@@ -2,6 +2,7 @@
 // Compile library functions without launching the application or executing GPU code.
 #include <air_to_nir/air_to_nir_cabi.h>
 #include <filesystem>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -29,7 +30,8 @@ int main(int argc,char **argv) {
             req.metallib_bytes=data.data();
             req.metallib_size=data.size();
             req.function_name=fn[j].name;
-            req.flags=NM_AIR_FLAG_ALLOW_FP16|NM_AIR_FLAG_BINDLESS|NM_AIR_FLAG_SINGLE_SAMPLE|
+            req.flags=NM_AIR_FLAG_ALLOW_FP16|NM_AIR_FLAG_BINDLESS|
+                (std::getenv("NM_INSPECT_NATIVE_MSAA")?0u:unsigned(NM_AIR_FLAG_SINGLE_SAMPLE))|
                 NM_AIR_FLAG_TIER2_ARGBUF|(fragment?unsigned(NM_AIR_FLAG_FS_DESC_SET_1):0u)|NM_AIR_FLAG_CAPTURE_NIR|
                 NM_AIR_FLAG_CAPTURE_DISASM;
             NmAirCompiledShader shader{};

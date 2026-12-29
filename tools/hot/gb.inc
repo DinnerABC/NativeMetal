@@ -104,15 +104,25 @@ if(mac||hot){
 #include "tier.inc"
  auto indirect=[d newBufferWithLength:256 options:MTLResourceStorageModeShared];CHECK(indirect);
  [rs addAllocation:indirect];[rs commit];
- MTLDispatchThreadgroupsIndirectArguments groups={{16,1,1}};
+ auto write=makePSO(@"gb.metallib",@"writeGroups");CHECK(write);
+ auto producer=[d newArgumentTableWithDescriptor:argsDesc error:&err];CHECK(producer);
+ [producer setAddress:indirect.gpuAddress atIndex:0];
+ for(int gpu=0;gpu<2;gpu++){
+ MTLDispatchThreadgroupsIndirectArguments groups={{gpu?1u:16u,1,1}};
  memcpy((char*)indirect.contents+16,&groups,sizeof(groups));
  for(int i=0;i<1024;i++){((float*)src.contents)[i]=i;((float*)rhs.contents)[i]=i*.5f;((float*)buf.contents)[i]=-1;}
  [a reset];[cb beginCommandBufferWithAllocator:a];
  auto ind=[cb computeCommandEncoder];CHECK(ind);
+ if(gpu){
+  [ind setComputePipelineState:write];[ind setArgumentTable:producer];
+  [ind dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+  [ind barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+ }
  [ind setComputePipelineState:sum];[ind setArgumentTable:args];
  [ind dispatchThreadgroupsWithIndirectBuffer:indirect.gpuAddress+16 threadsPerThreadgroup:MTLSizeMake(64,1,1)];
  [ind endEncoding];CHECK(finish());
  int badIndirect=0;
  for(int i=0;i<1024;i++)if(((float*)buf.contents)[i]!=i*1.5f)badIndirect++;
- printf("Apple indirect groups bad=%d/1024\n",badIndirect);faults+=badIndirect;
+ printf("Apple indirect groups gpu=%d bad=%d/1024\n",gpu,badIndirect);faults+=badIndirect;
+ }
 }

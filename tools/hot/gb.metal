@@ -15,3 +15,6 @@ vertex QuadInOut sunVertex(uint i [[vertex_id]]) {
 fragment half4 edge(uint s [[sample_id]]) {
  return half4(half(s)*.25h,1.h,.5h,.5h);
 }
+kernel void writeGroups(device uint *args [[buffer(0)]]) {
+    args[4]=16;args[5]=1;args[6]=1;
+}
