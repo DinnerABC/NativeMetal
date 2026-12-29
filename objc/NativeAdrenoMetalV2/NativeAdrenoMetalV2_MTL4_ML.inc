@@ -397,6 +397,137 @@ enum NMV2MLOpKind : uint32_t {
     NM_V2_ML_OP_SDPA      = 14u,
 };
 
+static inline bool nm_v2_ml_is_unary_op(NMV2MLOpKind k) {
+    switch (k) {
+        case NM_V2_ML_OP_RELU:
+        case NM_V2_ML_OP_GELU:
+        case NM_V2_ML_OP_SILU:
+        case NM_V2_ML_OP_TANH:
+        case NM_V2_ML_OP_SIGMOID:
+        case NM_V2_ML_OP_SOFTMAX:
+        case NM_V2_ML_OP_LAYERNORM:
+        case NM_V2_ML_OP_RMSNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool nm_v2_ml_apply_unary_in_place(NMV2MLOpKind op,
+                                          uint8_t *base,
+                                          size_t cols,
+                                          size_t rows,
+                                          bool fp16) {
+    if (!base || cols == 0 || rows == 0 || !nm_v2_ml_is_unary_op(op)) return false;
+    const size_t elemSz = fp16 ? sizeof(uint16_t) : sizeof(float);
+    if (rows > SIZE_MAX / elemSz / cols) return false;
+
+    uint16_t *const data16 = fp16 ? reinterpret_cast<uint16_t *>(base) : nullptr;
+    float *const data32 = fp16 ? nullptr : reinterpret_cast<float *>(base);
+    const auto load = [=](size_t i) -> float {
+        return fp16 ? nm_v2_f16_to_f32(data16[i]) : data32[i];
+    };
+    const auto store = [=](size_t i, float value) {
+        if (fp16) data16[i] = nm_v2_f32_to_f16(value);
+        else data32[i] = value;
+    };
+    const double count = static_cast<double>(cols);
+
+    for (size_t r = 0; r < rows; ++r) {
+        const size_t offset = r * cols;
+        if (op == NM_V2_ML_OP_SOFTMAX) {
+            float maxVal = load(offset);
+            double sum = 1.0;
+            for (size_t c = 1; c < cols; ++c) {
+                const float x = load(offset + c);
+                if (x > maxVal) {
+                    sum = sum * static_cast<double>(expf(maxVal - x)) + 1.0;
+                    maxVal = x;
+                } else {
+                    sum += static_cast<double>(expf(x - maxVal));
+                }
+            }
+            for (size_t c = 0; c < cols; ++c) {
+                const size_t i = offset + c;
+                store(i, static_cast<float>(static_cast<double>(expf(load(i) - maxVal)) / sum));
+            }
+            continue;
+        }
+        if (op == NM_V2_ML_OP_LAYERNORM) {
+            double sum = 0.0, sumSq = 0.0;
+            for (size_t c = 0; c < cols; ++c) {
+                const double x = static_cast<double>(load(offset + c));
+                sum += x;
+                sumSq += x * x;
+            }
+            const double mean64 = sum / count;
+            const double var64 = sumSq / count - mean64 * mean64;
+            const float mean = static_cast<float>(mean64);
+            const float var = static_cast<float>(var64 < 0.0 ? 0.0 : var64);
+            const float denom = sqrtf(var + 1e-5f);
+            for (size_t c = 0; c < cols; ++c) {
+                const size_t i = offset + c;
+                store(i, (load(i) - mean) / denom);
+            }
+            continue;
+        }
+        if (op == NM_V2_ML_OP_RMSNORM) {
+            double sumSq = 0.0;
+            for (size_t c = 0; c < cols; ++c) {
+                const double x = static_cast<double>(load(offset + c));
+                sumSq += x * x;
+            }
+            const float denom = sqrtf(static_cast<float>(sumSq / count) + 1e-5f);
+            for (size_t c = 0; c < cols; ++c) {
+                const size_t i = offset + c;
+                store(i, load(i) / denom);
+            }
+            continue;
+        }
+        for (size_t c = 0; c < cols; ++c) {
+            const size_t i = offset + c;
+            const float x = load(i);
+            float y;
+            switch (op) {
+                case NM_V2_ML_OP_RELU:    y = x > 0.0f ? x : 0.0f; break;
+                case NM_V2_ML_OP_GELU:    y = 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f)); break;
+                case NM_V2_ML_OP_SILU:    y = x / (1.0f + expf(-x)); break;
+                case NM_V2_ML_OP_TANH:    y = tanhf(x); break;
+                case NM_V2_ML_OP_SIGMOID: y = 1.0f / (1.0f + expf(-x)); break;
+                default: return false;
+            }
+            store(i, y);
+        }
+    }
+    return true;
+}
+
+static bool nm_v2_ml_apply_post_ops(const std::vector<NMV2MLOpKind> &postOps, NMV2Tensor *outTensor) {
+    if (postOps.empty()) return true;
+    if (!outTensor || !outTensor->_backingBuffer || outTensor->_rank != 2 ||
+        outTensor->_dims[0] <= 0 || outTensor->_dims[1] <= 0) return false;
+    const bool fp16 = outTensor->_dataType == MTLTensorDataTypeFloat16;
+    if (!fp16 && outTensor->_dataType != MTLTensorDataTypeFloat32) return false;
+    const size_t cols = static_cast<size_t>(outTensor->_dims[0]);
+    const size_t rows = static_cast<size_t>(outTensor->_dims[1]);
+    const size_t elemSz = fp16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t offset = static_cast<size_t>(outTensor->_bufferOffset);
+    const size_t length = static_cast<size_t>([outTensor->_backingBuffer length]);
+    if (offset > length || rows > (length - offset) / elemSz / cols) return false;
+    uint8_t *const contents = static_cast<uint8_t *>([outTensor->_backingBuffer contents]);
+    if (!contents) return false;
+    uint8_t *const base = contents + offset;
+    const size_t alignment = fp16 ? alignof(uint16_t) : alignof(float);
+    if (reinterpret_cast<uintptr_t>(base) % alignment != 0) return false;
+    for (const NMV2MLOpKind op : postOps) {
+        if (!nm_v2_ml_is_unary_op(op)) return false;
+    }
+    for (const NMV2MLOpKind op : postOps) {
+        if (!nm_v2_ml_apply_unary_in_place(op, base, cols, rows, fp16)) return false;
+    }
+    return true;
+}
+
 struct NMV2MLBindingSpec {
     std::string name;
     NSUInteger index = 0u;
@@ -411,6 +542,7 @@ struct NMV2MLBindingSpec {
     NSString *_label;
     NSString *_entryName;
     NMV2MLOpKind _opKind;
+    std::vector<NMV2MLOpKind> _postOps;
     std::vector<NMV2MLBindingSpec> _bindingSpecs;
     __strong NMV2MTL4MLFunctionReflection *_reflection;
 }
@@ -539,6 +671,7 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
     }
 
     NMV2MLOpKind opKind = NM_V2_ML_OP_UNKNOWN;
+    std::vector<NMV2MLOpKind> postOps;
     // Match complete operation names in the MLIR string table. Substrings
     // such as "mul" in "matmul" or "add" in an argument name are ambiguous.
     const auto *bytes = static_cast<const uint8_t *>(modelData.bytes);
@@ -546,7 +679,7 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                (c >= '0' && c <= '9') || c == '_';
     };
-    unsigned operations = 0;
+    std::vector<NMV2MLOpKind> seqOps;
     for (size_t i = 0; i < modelData.length;) {
         if (!isName(bytes[i])) { ++i; continue; }
         size_t start = i++;
@@ -554,24 +687,37 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         auto matches = [&](const char *name) {
             return i - start == strlen(name) && !memcmp(bytes + start, name, i - start);
         };
-        if (matches("matmul")) opKind = NM_V2_ML_OP_MATMUL;
-        else if (matches("relu")) opKind = NM_V2_ML_OP_RELU;
-        else if (matches("gelu")) opKind = NM_V2_ML_OP_GELU;
-        else if (matches("silu")) opKind = NM_V2_ML_OP_SILU;
-        else if (matches("tanh")) opKind = NM_V2_ML_OP_TANH;
-        else if (matches("softmax")) opKind = NM_V2_ML_OP_SOFTMAX;
-        else if (matches("layer_norm") || matches("layernorm")) opKind = NM_V2_ML_OP_LAYERNORM;
-        else if (matches("rms_norm") || matches("rmsnorm")) opKind = NM_V2_ML_OP_RMSNORM;
-        else if (matches("add")) opKind = NM_V2_ML_OP_ADD;
-        else if (matches("mul")) opKind = NM_V2_ML_OP_MUL;
-        else if (matches("sub")) opKind = NM_V2_ML_OP_SUB;
-        else if (matches("div")) opKind = NM_V2_ML_OP_DIV;
-        else if (matches("sigmoid")) opKind = NM_V2_ML_OP_SIGMOID;
-        else if (matches("scaled_dot_product_attention") || matches("sdpa") || matches("attention")) opKind = NM_V2_ML_OP_SDPA;
+        NMV2MLOpKind found = NM_V2_ML_OP_UNKNOWN;
+        if (matches("matmul")) found = NM_V2_ML_OP_MATMUL;
+        else if (matches("relu")) found = NM_V2_ML_OP_RELU;
+        else if (matches("gelu")) found = NM_V2_ML_OP_GELU;
+        else if (matches("silu")) found = NM_V2_ML_OP_SILU;
+        else if (matches("tanh")) found = NM_V2_ML_OP_TANH;
+        else if (matches("softmax")) found = NM_V2_ML_OP_SOFTMAX;
+        else if (matches("layer_norm") || matches("layernorm")) found = NM_V2_ML_OP_LAYERNORM;
+        else if (matches("rms_norm") || matches("rmsnorm")) found = NM_V2_ML_OP_RMSNORM;
+        else if (matches("add")) found = NM_V2_ML_OP_ADD;
+        else if (matches("mul")) found = NM_V2_ML_OP_MUL;
+        else if (matches("sub")) found = NM_V2_ML_OP_SUB;
+        else if (matches("div")) found = NM_V2_ML_OP_DIV;
+        else if (matches("sigmoid")) found = NM_V2_ML_OP_SIGMOID;
+        else if (matches("scaled_dot_product_attention") || matches("sdpa") || matches("attention")) found = NM_V2_ML_OP_SDPA;
         else continue;
-        ++operations;
+        seqOps.push_back(found);
     }
-    if (operations != 1) opKind = NM_V2_ML_OP_UNKNOWN;
+    if (!seqOps.empty()) {
+        bool validChain = true;
+        for (size_t k = 1; k < seqOps.size(); ++k) {
+            if (!nm_v2_ml_is_unary_op(seqOps[k])) {
+                validChain = false;
+                break;
+            }
+        }
+        if (validChain) {
+            opKind = seqOps[0];
+            postOps.assign(seqOps.begin() + 1, seqOps.end());
+        }
+    }
 
     if (opKind == NM_V2_ML_OP_UNKNOWN) {
         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unsupported MPSGraph op in MLLibrary package");
@@ -617,6 +763,7 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
                                                      entryName:@"main"
                                                         opKind:opKind
                                                          specs:std::move(specs)];
+    lib->_postOps = std::move(postOps);
     lib.label = url.lastPathComponent;
     return lib;
 }
@@ -639,6 +786,7 @@ struct NMV2MLConcreteBinding {
     __weak id<MTLDevice> _device;
     NSString *_label;
     NMV2MLOpKind _opKind;
+    std::vector<NMV2MLOpKind> _postOps;
     std::vector<NMV2MLConcreteBinding> _bindings;
     __strong NMV2MTL4MLPipelineReflection *_reflection;
     NSUInteger _intermediatesHeapSize;
@@ -672,6 +820,7 @@ struct NMV2MLConcreteBinding {
     _device = device;
     _label = [descriptor.label copy] ?: mlLib->_entryName;
     _opKind = mlLib->_opKind;
+    _postOps = mlLib->_postOps;
 
     // Resolve input shapes from descriptor
     for (const auto &sp : mlLib->_bindingSpecs) {
@@ -808,7 +957,7 @@ static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(bool fp32) {
     return 2097152ULL;
 }
 
-static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
+static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
     if (!d.pso || d.tensorCount < 2u) return false;
     NMV2MTL4MachineLearningPipelineState *pso = d.pso;
     if (d.tensorCount != pso->_bindings.size() || d.tensorCount > 4u) return false;
@@ -1323,6 +1472,13 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
         return true;
     }
     return false;
+}
+
+static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
+    if (!nm_v2_mtl4_execute_ml_dispatch_impl(d)) return false;
+    if (!d.pso || d.pso->_postOps.empty()) return true;
+    if (d.tensorCount == 0u || d.tensorCount > 4u) return false;
+    return nm_v2_ml_apply_post_ops(d.pso->_postOps, d.tensors[d.tensorCount - 1u]);
 }
 
 // ---------------------------------------------------------------------------
