@@ -2961,6 +2961,42 @@ struct NMV2MTL4PendingWait {
 #include "NativeMetalArchive.inc"
 
 // ---------------------------------------------------------------------------
+// NMV2MTL4BinaryFunction
+// ---------------------------------------------------------------------------
+
+@interface NMV2MTL4BinaryFunction : NMV2Object <MTL4BinaryFunction> {
+@public
+    __strong id<MTLDevice> _device;
+    NSString *_name;
+    __strong id<MTLFunction> _function;
+    MTLFunctionType _functionType;
+    MTL4BinaryFunctionOptions _options;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                          name:(nullable NSString *)name
+                      function:(id<MTLFunction>)function
+                       options:(MTL4BinaryFunctionOptions)options;
+@end
+
+@implementation NMV2MTL4BinaryFunction
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                          name:(nullable NSString *)name
+                      function:(id<MTLFunction>)function
+                       options:(MTL4BinaryFunctionOptions)options {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _function = function;
+    _functionType = function ? function.functionType : MTLFunctionTypeKernel;
+    _name = [(name.length > 0 ? name : function.name) copy];
+    _options = options;
+    return self;
+}
+- (nullable NSString *)name { return _name; }
+- (MTLFunctionType)functionType { return _functionType; }
+@end
+
+// ---------------------------------------------------------------------------
 // NMV2MTL4Compiler
 // ---------------------------------------------------------------------------
 
@@ -3206,9 +3242,28 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
                                                compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                              error:(NSError **)error {
-    (void)descriptor; (void)compilerTaskOptions;
-    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
-    return nil;
+    (void)compilerTaskOptions;
+    if (!descriptor || !descriptor.functionDescriptor) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+                                         code:MTLLibraryErrorFunctionNotFound
+                                     userInfo:@{NSLocalizedDescriptionKey: @"MTL4BinaryFunctionDescriptor missing functionDescriptor"}];
+        }
+        return nil;
+    }
+    id<MTLFunction> fn = nm_v2_mtl4_resolve_function(descriptor.functionDescriptor, error);
+    if (!fn) {
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+                                         code:MTLLibraryErrorFunctionNotFound
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to resolve function for MTL4BinaryFunction"}];
+        }
+        return nil;
+    }
+    return [[NMV2MTL4BinaryFunction alloc] initWithDevice:_device
+                                                     name:descriptor.name
+                                                 function:fn
+                                                  options:descriptor.options];
 }
 
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
@@ -3467,6 +3522,21 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     auto result = [[NMV2MTL4PipelineDataSetSerializer alloc] initWithDevice:(id<MTLDevice>)self];
     if (result) result->_binaries = (descriptor.configuration & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries) != 0;
     return result;
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
+    if (!nm_v2_metal4_enabled() || !function) return nil;
+    NMV2FunctionHandle *h = [[NMV2FunctionHandle alloc] init];
+    h->_device = (id<MTLDevice>)self;
+    h->_functionType = function.functionType;
+    h->_name = [function.name copy];
+    if ([function isKindOfClass:[NMV2MTL4BinaryFunction class]]) {
+        id<MTLFunction> inner = ((NMV2MTL4BinaryFunction *)function)->_function;
+        if ([inner isKindOfClass:[NMV2Function class]]) {
+            h->_function = (NMV2Function *)inner;
+        }
+    }
+    return h;
 }
 
 @end

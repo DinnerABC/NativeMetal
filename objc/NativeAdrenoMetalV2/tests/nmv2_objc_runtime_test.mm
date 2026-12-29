@@ -9014,12 +9014,39 @@ static void test_metal4_compiler_tasks_and_counter_entry_size(id<MTLDevice> dev)
         assert(fn == nil && e != nil);
         bfDone = YES;
     }];
+    // Positive BinaryFunction test with a real library function descriptor.
+    __block BOOL bfOkDone = NO;
+    id<MTLLibrary> binLib = make_synthetic_visible_library(dev, @[@"k_bf"], 0x42);
+    assert(binLib != nil);
+    MTL4BinaryFunctionDescriptor *bfdOk = [[MTL4BinaryFunctionDescriptor alloc] init];
+    bfdOk.name = @"k_bin";
+    MTL4LibraryFunctionDescriptor *lfdBin = [[MTL4LibraryFunctionDescriptor alloc] init];
+    lfdBin.library = binLib;
+    lfdBin.name = @"k_bf";
+    bfdOk.functionDescriptor = lfdBin;
+    NSError *bfSyncErr = nil;
+    id<MTL4BinaryFunction> bfSync = [comp newBinaryFunctionWithDescriptor:bfdOk
+                                                      compilerTaskOptions:nil
+                                                                    error:&bfSyncErr];
+    assert(bfSync != nil && bfSyncErr == nil);
+    assert([bfSync.name isEqualToString:@"k_bin"]);
+    assert(bfSync.functionType == MTLFunctionTypeVisible);
+    id<MTLFunctionHandle> bfHandle = [dev functionHandleWithBinaryFunction:bfSync];
+    assert(bfHandle != nil && [bfHandle.name isEqualToString:@"k_bin"]);
+    id<MTL4CompilerTask> bfOkTask = [comp newBinaryFunctionWithDescriptor:bfdOk
+                                                      compilerTaskOptions:nil
+                                                        completionHandler:^(id<MTL4BinaryFunction> fn, NSError *e) {
+        assert(fn != nil && e == nil && [fn.name isEqualToString:@"k_bin"]);
+        bfOkDone = YES;
+    }];
     [csTask waitUntilCompleted];
     [rsTask waitUntilCompleted];
     [bfTask waitUntilCompleted];
+    [bfOkTask waitUntilCompleted];
     assert(csDone && csTask.status == MTL4CompilerTaskStatusFinished);
     assert(rsDone && rsTask.status == MTL4CompilerTaskStatusFinished);
     assert(bfDone && bfTask.status == MTL4CompilerTaskStatusFinished);
+    assert(bfOkDone && bfOkTask.status == MTL4CompilerTaskStatusFinished);
 
     printf("PASS: Metal 4 compiler tasks, dynamic-linking overloads, and counter entry size\n");
 }
