@@ -9,6 +9,7 @@
 #include <math.h>
 #include <atomic>
 #include <vector>
+#include "HmxPacked.h"
 
 // ---------------------------------------------------------------------------
 // Hexagon HTP FastRPC dynamic bridge (libcdsprpc.dylib -> libbaldur_htp_skel.so)
@@ -76,6 +77,9 @@ struct NMV2HtpRuntime {
     bool live = false;
 
     // Persistent SMMU DMA pool + reusable pack scratch (eliminates per-dispatch mmap/unmap & heap churn)
+    NMV2HtpDmaBuf packedWeights;
+    std::vector<uint16_t> weightSnapshot;
+    NMHmxKey weightKey{};
     NMV2HtpDmaBuf dmaX;
     NMV2HtpDmaBuf dmaW;
     NMV2HtpDmaBuf dmaY;
@@ -108,6 +112,10 @@ struct NMV2HtpRuntime {
     }
 
     void freeDmaLocked() {
+        if (packedWeights.ptr && rpcFree) rpcFree(packedWeights.ptr);
+        packedWeights={};
+        weightKey={};
+        std::vector<uint16_t>().swap(weightSnapshot);
         if (dmaX.ptr && rpcFree) rpcFree(dmaX.ptr);
         if (dmaW.ptr && rpcFree) rpcFree(dmaW.ptr);
         if (dmaY.ptr && rpcFree) rpcFree(dmaY.ptr);
@@ -783,6 +791,39 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                 scratch.resize(count);
                 return scratch.data();
             };
+            if(htpReady && isF16 && (htp.features & 32u) && htp.rpcAlloc && htp.rpcFree &&
+               M>=32 && M<=2048 && N>=64 && N<=2048 && K>=64 && K<=1024 &&
+               !(M%32 || N%64 || K%64)) {
+                const size_t wa=(size_t)N*K, xa=(size_t)M*K, ny=(size_t)M*N*2;
+                if(htp.packedWeights.cap < wa*2) htp.weightKey={};
+                auto *dst=(uint16_t *)htp.ensureDmaLocked(htp.packedWeights,wa*2);
+                void *xp=htp.ensureDmaLocked(htp.dmaX,xa*2);
+                void *yp=htp.ensureDmaLocked(htp.dmaY,ny);
+                if(dst && xp && yp) {
+                    htp.weightSnapshot.resize(wa);
+                    int hit=nm_hmx_pack(&htp.weightKey,htp.weightSnapshot.data(),dst,
+                                        (const uint16_t *)pB,N,K);
+                    memcpy(xp,pA,xa*2);
+                    NMV2HtpOp op{};
+                    op.op=NM_V2_HTP_OP_MM; op.m=M; op.n=N; op.k=K;
+                    NMV2HtpRemoteArg args[4]{};
+                    args[0].buf={&op,sizeof(op)};
+                    args[1].buf={xp,xa*2}; args[2].buf={dst,wa*2}; args[3].buf={yp,ny};
+                    int rc=htp.invoke64(htp.skelHandle,0x0a030100u,args);
+                    if(getenv("NM_MTL4_ML_LOG"))
+                        fprintf(stderr,"HMX %ux%ux%u hit=%d rc=%d\n",M,K,N,hit,rc);
+                    if(!rc) {
+                        memcpy(pY,yp,ny);
+                        htp.htpDispatches.fetch_add(1ULL,std::memory_order_relaxed);
+                        os_unfair_lock_unlock(&htp.lock);
+                        return true;
+                    }
+                    // Avoid repeating a failed device transaction on this session.
+                    htp.features &= ~32u;
+                    os_unfair_lock_unlock(&htp.lock);
+                    return false;
+                }
+            }
             uint16_t *a16 = packBuffer(htp.dmaX, htp.scratchA16, (size_t)M * K);
             uint16_t *bt16 = packBuffer(htp.dmaW, htp.scratchBt16, (size_t)N * K);
             if (a16 && bt16) {
