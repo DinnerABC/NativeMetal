@@ -8550,8 +8550,8 @@ private:
             if (withIft) {
                 if (!args[6].is_ptr || !can_materialize_buffer_va(args[6].ptr))
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unbound intersection table");
-                hitOrigin = nir_local_variable_create(b_.impl, glsl_vec3_type(), "hit_origin");
-                hitDir = nir_local_variable_create(b_.impl, glsl_vec3_type(), "hit_direction");
+                hitOrigin = nir_local_variable_create(b_.impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "hit_origin");
+                hitDir = nir_local_variable_create(b_.impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "hit_direction");
                 hitSlot = nir_local_variable_create(b_.impl, glsl_uint_type(), "hit_slot");
             }
             nir_variable *vBestType  = nir_local_variable_create(b_.impl, glsl_uint_type(), "rt_type");
