@@ -379,7 +379,11 @@ struct NMV2MTL4SmpBinding {
         if (slot.cachedTex) slot.cachedTex = nil;
         _texMask[word] &= ~bit;
     } else {
-        NMV2Texture *tex = nm_v2_mtl4_lookup_tex_rid(rid);
+        // Material tables often repeat a resource in adjacent slots. Never
+        // reuse it after a registry change, or extend its lifetime past unbind.
+        const auto &other = _textures[bindingIndex ^ 1u];
+        NMV2Texture *tex = other.rid == rid && other.resolvedEpoch == curEpoch && other.cachedTex
+            ? other.cachedTex : nm_v2_mtl4_lookup_tex_rid(rid);
         if (slot.cachedTex != tex) slot.cachedTex = tex;
         _texMask[word] |= bit;
     }
@@ -399,7 +403,11 @@ struct NMV2MTL4SmpBinding {
         if (slot.cachedSmp) slot.cachedSmp = nil;
         _smpMask &= ~(1u << bindingIndex);
     } else {
-        NMV2SamplerState *smp = nm_v2_mtl4_lookup_smp_rid(rid);
+        // Material tables often repeat a resource in adjacent slots. Never
+        // reuse it after a registry change, or extend its lifetime past unbind.
+        const auto &other = _samplers[bindingIndex ^ 1u];
+        NMV2SamplerState *smp = other.rid == rid && other.resolvedEpoch == curEpoch && other.cachedSmp
+            ? other.cachedSmp : nm_v2_mtl4_lookup_smp_rid(rid);
         if (slot.cachedSmp != smp) slot.cachedSmp = smp;
         _smpMask |= (1u << bindingIndex);
     }
@@ -2641,6 +2649,13 @@ struct NMV2MTL4PendingWait {
     if (!event) return;
     os_unfair_lock_lock(&_lock);
     ++_handoffEpoch; _preparedCB = nil;
+    // Only collapse identical adjacent dependencies before the next drain.
+    // No completed-value shortcut: the GPU still needs its acquire operation.
+    if (!_pendingWaits.empty() && _pendingWaits.back().event == event &&
+        _pendingWaits.back().value == value) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
     _pendingWaits.push_back(NMV2MTL4PendingWait{event, value});
     _hasPendingWaits.store(true, std::memory_order_release);
     os_unfair_lock_unlock(&_lock);

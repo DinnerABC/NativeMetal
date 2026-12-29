@@ -8722,7 +8722,7 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     assert(ev != nil);
     ev.signaledValue = 1;
-    [q4 waitForEvent:ev value:1];
+    for (unsigned repeat = 0; repeat < 32; ++repeat) [q4 waitForEvent:ev value:1];
     dispatch_semaphore_t fbSem = dispatch_semaphore_create(0);
     __block BOOL fbFired = NO;
     __block CFTimeInterval fbEnd = 0.0;
@@ -8790,8 +8790,12 @@ static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) 
 
     [t1 setAddress:buf0.gpuAddress atIndex:0];
     [t1 setAddress:buf1.gpuAddress attributeStride:24 atIndex:1];
+    [t1 setTexture:tex.gpuResourceID atIndex:3];
     [t1 setTexture:tex.gpuResourceID atIndex:2];
+    [t1 setTexture:MTLResourceID{} atIndex:3];
+    [t1 setSamplerState:smp.gpuResourceID atIndex:0];
     [t1 setSamplerState:smp.gpuResourceID atIndex:1];
+    [t1 setSamplerState:MTLResourceID{} atIndex:0];
 
     [t2 setAddress:buf0.gpuAddress + 64 atIndex:0];
 
