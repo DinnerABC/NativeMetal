@@ -91,6 +91,10 @@ struct NMV2HtpRuntime {
     std::atomic<uint64_t> fallbackDispatches{0};
     std::atomic<uint64_t> dmaAllocs{0};
     std::atomic<uint64_t> dmaReuses{0};
+    std::atomic<uint64_t> mlBarrierSyncs{0};
+    std::atomic<uint64_t> mlFenceUpdates{0};
+    std::atomic<uint64_t> mlFenceWaits{0};
+    std::atomic<uint64_t> mlSyncErrors{0};
 
     void *ensureDmaLocked(NMV2HtpDmaBuf &slot, size_t need) {
         if (!rpcAlloc) return nullptr;
@@ -1722,6 +1726,17 @@ extern "C" void nm_v2_mtl4_ml_get_dma_stats(uint64_t *outDmaAllocs,
     auto &htp = nm_v2_mtl4_htp_runtime();
     if (outDmaAllocs) *outDmaAllocs = htp.dmaAllocs.load(std::memory_order_relaxed);
     if (outDmaReuses) *outDmaReuses = htp.dmaReuses.load(std::memory_order_relaxed);
+}
+
+extern "C" void nm_v2_mtl4_ml_get_sync_stats(uint64_t *outBarrierSyncs,
+                                             uint64_t *outFenceUpdates,
+                                             uint64_t *outFenceWaits,
+                                             uint64_t *outSyncErrors) {
+    auto &htp = nm_v2_mtl4_htp_runtime();
+    if (outBarrierSyncs) *outBarrierSyncs = htp.mlBarrierSyncs.load(std::memory_order_relaxed);
+    if (outFenceUpdates) *outFenceUpdates = htp.mlFenceUpdates.load(std::memory_order_relaxed);
+    if (outFenceWaits) *outFenceWaits = htp.mlFenceWaits.load(std::memory_order_relaxed);
+    if (outSyncErrors) *outSyncErrors = htp.mlSyncErrors.load(std::memory_order_relaxed);
 }
 
 #endif // defined(__MAC_26_0) || defined(__IPHONE_26_0)

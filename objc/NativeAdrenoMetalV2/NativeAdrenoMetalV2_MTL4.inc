@@ -943,13 +943,18 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
 }
 
 static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *message) {
-    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: %s", message.UTF8String ?: "(null)");
     if ([cbObj isKindOfClass:[NMV2CommandBuffer class]]) {
         NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+        BOOL loggedByMakeError = NO;
         NMV2_LOCK(cb) {
-            if (!cb->_error) cb->_error = nm_make_error(code, message);
+            if (!cb->_error) {
+                cb->_error = nm_make_error(code, message);
+                loggedByMakeError = YES;
+            }
         }
+        if (loggedByMakeError) return;
     }
+    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: %s", message.UTF8String ?: "(null)");
 }
 
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
@@ -981,7 +986,10 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     [_enc setDepthBias:depthBias slopeScale:slopeScale clamp:clamp];
 }
 - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
-    (void)minBound; (void)maxBound;
+    if (minBound != 0.0f || maxBound != 1.0f) {
+        nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                                   @"MTL4 setDepthTestMinBound:maxBound: is not implemented");
+    }
 }
 - (void)setScissorRect:(MTLScissorRect)rect { [_enc setScissorRect:rect]; }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
@@ -1016,7 +1024,11 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     [_enc setThreadgroupMemoryLength:length offset:offset atIndex:index];
 }
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
-    (void)length; (void)index;
+    (void)index;
+    if (length != 0u) {
+        nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                                   @"MTL4 setObjectThreadgroupMemoryLength:atIndex: is not implemented");
+    }
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -2123,7 +2135,8 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
                                               id<MTLFence> fence,
                                               BOOL isUpdate,
                                               MTLStages stages,
-                                              uint32_t defaultMask) {
+                                              uint32_t defaultMask,
+                                              int32_t *outRc = nullptr) {
     if (![underlyingCB isKindOfClass:[NMV2CommandBuffer class]] ||
         ![fence isKindOfClass:[NMV2Fence class]]) {
         return NO;
@@ -2147,6 +2160,7 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
                                 (src & ~spStages) == 0u) ? (1u | 2u | 128u) : 0u;
         rc = nm_v2_batch_fence_sync_scoped(cb->_batch, 0u, src, stageMask, hints);
     }
+    if (outRc) *outRc = rc;
     if (rc != NM_V2_OK) {
         NMV2_LOCK(cb) {
             if (!cb->_error) cb->_error = nm_make_error(rc, @"Metal 4 fence encoding failed");
@@ -2369,13 +2383,28 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL update) {
     if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
     NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cb4->_underlyingCB;
-    if (fence && nm_v2_mtl4_emit_fence_sync(cb, fence, update, MTLStageMachineLearning,
-                                            NM_V2_STAGE_BLIT)) return;
+    auto &htp = nm_v2_mtl4_htp_runtime();
+    if (fence) {
+        int32_t fenceRc = NM_V2_OK;
+        if (nm_v2_mtl4_emit_fence_sync(cb, fence, update, MTLStageMachineLearning,
+                                       NM_V2_STAGE_BLIT, &fenceRc)) {
+            if (fenceRc != NM_V2_OK) {
+                htp.mlSyncErrors.fetch_add(1ULL, std::memory_order_relaxed);
+            } else if (update) {
+                htp.mlFenceUpdates.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                htp.mlFenceWaits.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
     const int32_t rc = (!fence && cb->_batch) ? nm_v2_batch_barrier(cb->_batch, 1u, 1u)
                                              : NM_V2_ERR_INVALID_ARG;
     if (rc == NM_V2_OK) {
         cb->_hasGpuCommands = YES;
+        htp.mlBarrierSyncs.fetch_add(1ULL, std::memory_order_relaxed);
     } else {
+        htp.mlSyncErrors.fetch_add(1ULL, std::memory_order_relaxed);
         NMV2_LOCK(cb) {
             if (!cb->_error) cb->_error = nm_make_error(rc, @"Metal 4 ML synchronization failed");
         }
@@ -3500,6 +3529,16 @@ extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj) {
     id<MTLCommandBuffer> ucb = ((NMV2MTL4CommandBuffer *)cb4Obj)->_underlyingCB;
     if (![ucb isKindOfClass:[NMV2CommandBuffer class]]) return NO;
     return ((NMV2CommandBuffer *)ucb)->_hasGpuCommands;
+}
+
+extern "C" int64_t nm_v2_test_mtl4_cb_error_code(id cb4Obj) {
+    if (![cb4Obj isKindOfClass:[NMV2MTL4CommandBuffer class]]) return 0;
+    id<MTLCommandBuffer> ucb = ((NMV2MTL4CommandBuffer *)cb4Obj)->_underlyingCB;
+    if (![ucb isKindOfClass:[NMV2CommandBuffer class]]) return 0;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)ucb;
+    NSError *err = nil;
+    NMV2_LOCK(cb) { err = cb->_error; }
+    return err ? (int64_t)err.code : 0;
 }
 
 extern "C" NSUInteger nm_v2_test_mtl4_cb_reused_rpd_sample_positions(id cb4Obj,
