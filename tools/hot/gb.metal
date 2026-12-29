@@ -46,3 +46,6 @@ kernel void lodCheck(texture2d<float> image [[texture(0)]],sampler sam [[sampler
 fragment half4 clampFragment(texture2d<half> tex [[texture(0)]],sampler s [[sampler(0)]]) {
  return tex.sample(s,float2(.5f),level(0.f));
 }
+fragment half4 blendFeedback(half4 old [[color(0), raster_order_group(0)]]) {
+ return old.yzxw*half4(.5h,.5h,.5h,1.h)+half4(.125h,.25h,.375h,0.h);
+}

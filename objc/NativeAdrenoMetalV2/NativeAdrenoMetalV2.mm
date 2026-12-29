@@ -51465,6 +51465,20 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         return has;
     };
+    const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(
+        descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
+    const BOOL needSampleClone = pipelineSamples == 2u || pipelineSamples == 4u;
+    auto stageKey = [&](NMV2Function *fn, BOOL fragment) -> NSString * {
+        if (!needSampleClone || !fn->_metallibData.length || fn->_isStitched ||
+            fn->_constantValuesSnapshot || fn->_specializedName || fn->_options ||
+            fn->_uboSpecCount || fn->_glirData || fn->_dependentLibraries.count ||
+            (nmArchive && (nmArchive->source || nmArchive->lookups.count))) return nil;
+        // Empty MTLLinkedFunctions objects are common on fresh descriptors.
+        // The resolved function lists and missing counts were checked by callers.
+        const uint32_t samples = fragment ? pipelineSamples : 1u;
+        const auto flags = nm_v2_air_compile_flags(nm_v2_state_chip_id(st), fn->_device, fragment, samples);
+        return [NSString stringWithFormat:@"msaa/%d/%u/%u/%@",fragment,samples,flags,fn->_name];
+    };
     const BOOL vsHasAirSource = fnHasAirSource(vsFn);
     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
@@ -51476,6 +51490,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         vsFn = linkedVs;
     } else if (vsHasAirSource) {
+        NMV2Library *owner = vsFn->_parentLibrary;
+        NSString *key = owner && !vsMissingLinked && !vsPreloaded.count ? stageKey(vsFn, NO) : nil;
+        NMV2Function *cached = key ? [owner _newCachedSpecializedFunctionForKey:key] : nil;
+        if (cached) vsFn = cached;
         // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
         if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
             nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
@@ -51486,6 +51504,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
             return nil;
         }
+        if (!cached && key && vsFn->_hasAirCompiled)
+            [owner _storeCachedSpecializedFunction:nm_v2_clone_compiled_function(vsFn) forKey:key];
     }
     // v321: For depth/stencil-only pipelines (fragmentFunction == nil), substitute the position-only
     // BinningVS variant directly as the primary VS when it strictly shrinks instructions with zero
@@ -51547,22 +51567,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     if (!synthesizedEmptyDepthFs) {
         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
-        const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
-        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             // Reuse only ordinary library entries. Linked functions, mutable
             // specialization metadata and archive lookups need their own resolution.
             NMV2Library *owner = fsFn->_parentLibrary;
-            NSString *key = nil;
-            if (needSampleClone && owner && fsFn->_metallibData.length &&
-                !fsFn->_isStitched && !fsFn->_constantValuesSnapshot && !fsFn->_specializedName &&
-                !fsFn->_options && !fsFn->_uboSpecCount && !fsFn->_glirData &&
-                !fsResolvedLinked.count && !fsMissingLinked && !descriptor.fragmentLinkedFunctions &&
-                !fsPreloaded.count && !fsFn->_dependentLibraries.count &&
-                (!nmArchive || (!nmArchive->source && !nmArchive->lookups.count))) {
-                uint32_t flags = nm_v2_air_compile_flags(nm_v2_state_chip_id(st), fsFn->_device, YES, pipelineSamples);
-                key = [NSString stringWithFormat:@"msaa/%u/%u/%@",pipelineSamples,flags,fsFn->_name];
-            }
+            NSString *key = owner && !fsResolvedLinked.count && !fsMissingLinked && !fsPreloaded.count
+                ? stageKey(fsFn, YES) : nil;
             NMV2Function *specializedFs = key ? [owner _newCachedSpecializedFunctionForKey:key] : nil;
             if (specializedFs) {
 #if NM_V2_HAS_AIR_CACHE

@@ -103,6 +103,7 @@ if(mac||hot){
     auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     auto state=[compiler newRenderPipelineStateWithDescriptor:draw compilerTaskOptions:nil error:&err];CHECK(state);
     t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
+    p=state; // Validate output of the reused pipeline too.
    }
    std::sort(us,us+15);printf("MSAA cached samples=%d p50_us=%.2f p93_us=%.2f\n",samples,us[7]/1e3,us[13]/1e3);
   }
@@ -149,7 +150,11 @@ if(mac||hot){
  }
  auto grid=makePSO(@"gb.metallib",@"gridCheck"),writeGrid=makePSO(@"gb.metallib",@"writeGrid");CHECK(grid&&writeGrid);
  auto output=[d newArgumentTableWithDescriptor:argsDesc error:&err];CHECK(output);
- for(int gpu=0;gpu<2;gpu++){
+ auto priv=[d newBufferWithLength:256 options:MTLResourceStorageModePrivate];CHECK(priv);
+ [rs addAllocation:priv];[rs commit];
+ for(int gpu=0;gpu<3;gpu++){
+  auto param=gpu==2?priv:indirect;
+  [producer setAddress:param.gpuAddress atIndex:0];
   MTLDispatchThreadsIndirectArguments shape={{gpu?1u:17u,5,3},{4,2,1}};
   memcpy((char*)indirect.contents+16,&shape,sizeof(shape));
   memset(buf.contents,0xff,4096);
@@ -162,14 +167,18 @@ if(mac||hot){
   }
   [output setAddress:buf.gpuAddress atIndex:0];
   [e setComputePipelineState:grid];[e setArgumentTable:output];
-  [e dispatchThreadsWithIndirectBuffer:indirect.gpuAddress+16];
+  [e dispatchThreadsWithIndirectBuffer:param.gpuAddress+16];
   [output setAddress:rhs.gpuAddress atIndex:0];
+  if(gpu==2){
+   [e barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+   [e copyFromBuffer:buf sourceOffset:0 toBuffer:rhs destinationOffset:0 size:4096];
+  }
   [e endEncoding];CHECK(finish());
   int wrong=0;
   for(unsigned i=0;i<1024;i++){
    unsigned x=i%24,y=i/24%6,z=i/144;
    unsigned want=(x<17&&y<5&&z<3)?1+x+100*y+10000*z:~0u;
-   if(((unsigned*)buf.contents)[i]!=want){
+   if(((unsigned*)buf.contents)[i]!=want || (gpu==2 && ((unsigned*)rhs.contents)[i]!=want)){
     if(wrong++<4)printf("grid i=%u got=%u want=%u\n",i,((unsigned*)buf.contents)[i],want);
    }
   }

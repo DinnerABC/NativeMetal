@@ -159,3 +159,26 @@
   printf("shadow-normal bc=%d bad=%d\n",bc,m);faults+=m;
  }
 }
+{
+ auto pipe=[MTL4RenderPipelineDescriptor new];pipe.vertexFunctionDescriptor=shader(@"sunVertex");
+ pipe.fragmentFunctionDescriptor=shader(@"blendFeedback");pipe.colorAttachments[0].pixelFormat=fp;
+ auto ps=[compiler newRenderPipelineStateWithDescriptor:pipe compilerTaskOptions:nil error:&err];CHECK(ps);
+ for(int n:{1,3,7}){
+  [a reset];[cb beginCommandBufferWithAllocator:a];
+  auto pass=[MTL4RenderPassDescriptor new];color(pass,0,rt[0],MTLClearColorMake(.25,.5,.75,1));
+  auto e=[cb renderCommandEncoderWithDescriptor:pass];CHECK(e);[e setRenderPipelineState:ps];
+  float ref[]={.25f,.5f,.75f,1.f};
+  for(int i=0;i<n;i++){
+   if(i)[e barrierAfterEncoderStages:MTLStageFragment beforeEncoderStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   auto red=ref[0];ref[0]=ref[1]*.5f+.125f;ref[1]=ref[2]*.5f+.25f;ref[2]=red*.5f+.375f;
+  }
+  [e endEncoding];read(rt[0],0);CHECK(finish());
+  int m=0;
+  for(int y=0;y<4;y++)for(int i=0;i<16;i++){
+   float got=((__fp16*)rhs.contents)[128*y+i];
+   if(!(fabsf(got-ref[i%4])<.001f)){if(m++<4)printf("fetch got=%g expected=%g\n",got,ref[i%4]);}
+  }
+  printf("feedback chain n=%d bad=%d/64\n",n,m);faults+=m;
+ }
+}
