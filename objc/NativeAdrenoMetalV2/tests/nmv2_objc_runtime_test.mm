@@ -1149,6 +1149,11 @@ static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) 
 // A library hands out compiled specializations from an in-memory cache keyed by (function name, constant
 // values): each call gets its own clone, so a caller's label / specializedName never reaches the cached
 // compile or other callers, and the clone carries every compiled field of the original.
+extern "C" BOOL nm_v2_host_test_sampler_bias(id<MTLDevice>);
+static void test_sampler_descriptor_bias(id<MTLDevice> dev) {
+    assert(nm_v2_host_test_sampler_bias(dev));
+}
+
 static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"blur_kernel"], 5);
     uint8_t fcHash[32]{};
@@ -9386,6 +9391,7 @@ int main() {
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
+        NMV2_RUN_TEST(test_sampler_descriptor_bias, dev);
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
