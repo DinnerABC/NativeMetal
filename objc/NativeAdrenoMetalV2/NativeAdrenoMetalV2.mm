@@ -14770,6 +14770,7 @@ struct NMV2SingleSampleResolveCopy {
 };
 
 @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+    NSMutableArray<id<MTLBuffer>> *_icbResources;
 @public
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
@@ -38110,7 +38111,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
-    if ([resource isKindOfClass:[NMDrawRecords class]]) resource=((NMDrawRecords *)resource).storage;
+    if ([resource isKindOfClass:[NMDrawRecords class]]) {
+        NMDrawRecords *records=(NMDrawRecords *)resource;
+        if (usage & MTLResourceUsageWrite) {
+            records.ready=NO;
+            [_cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                records.ready=cb.status==MTLCommandBufferStatusCompleted;
+            }];
+        }
+        resource=records.storage;
+    }
     // Normalize declared usage for GPU-read-only resources so dispatch & split replay never resurrect writes.
     const MTLResourceUsage effectiveUsage =
         nm_v2_resource_is_gpu_ro(resource) ? (usage & ~MTLResourceUsageWrite) : usage;
@@ -42491,6 +42501,51 @@ regularIndexed:
     _cmdBuf->_hasGpuCommands = YES;
 }
 
+// GPU writes the draw arguments and buffer addresses. Only resolve the
+// addresses after a completed producer. Leave counts and offsets in the
+// indirect buffer for CP_DRAW_INDIRECT. Reject same-CB readback.
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (_ended || !_slots || ![buffer isKindOfClass:[NMDrawRecords class]]) return;
+    NMDrawRecords *records=(NMDrawRecords *)buffer;
+    if (!records.ready || range.location>records.size || range.length>records.size-range.location) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Indirect commands need a completed producer and a valid range"];
+        return;
+    }
+    id<MTLBuffer> saved[3];
+    NSUInteger offsets[3];
+    for(unsigned slot=0;slot<3;++slot) {
+        if(_slots->vertexTransientBuffers[slot]) {
+            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Transient vertex binding across indirect draw"];
+            return;
+        }
+        saved[slot]=_slots->vertexBuffers[slot];
+        offsets[slot]=_slots->vertexOffsets[slot];
+    }
+    for(NSUInteger i=range.location;i<NSMaxRange(range);++i) {
+        NSUInteger offset=(i+1)*64;
+        const uint64_t *va=(const uint64_t *)((const uint8_t *)records.storage.contents+offset+16);
+        if(!(va[0]|va[1]|va[2])) continue;
+        bool valid=true;
+        for(unsigned slot=0;slot<3;++slot) {
+            id<MTLBuffer> bound=nil;
+            for(id<MTLBuffer> candidate in _icbResources) {
+                if(va[slot]>=candidate.gpuAddress && va[slot]-candidate.gpuAddress<candidate.length) {
+                    bound=candidate;
+                    break;
+                }
+            }
+            if(!bound) {valid=false;break;}
+            [self setVertexBuffer:bound offset:va[slot]-bound.gpuAddress atIndex:slot];
+        }
+        if(!valid) {
+            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Undeclared indirect vertex buffer"];
+            break;
+        }
+        [self drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:records.storage indirectBufferOffset:offset];
+    }
+    for(unsigned slot=0;slot<3;++slot)
+        [self setVertexBuffer:saved[slot] offset:offsets[slot] atIndex:slot];
+}
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
@@ -42506,6 +42561,10 @@ regularIndexed:
     const uint32_t curMemoEpoch = _slots->useMemoEpoch;
     NMV2RenderUseMemoEntry &memo = _slots->useMemo[memoIdx];
     if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
+        if(hasVsStage && nm_partial_encoders_enabled()) {
+            if(!_icbResources) _icbResources=[NSMutableArray array];
+            if(![_icbResources containsObject:b]) [_icbResources addObject:b];
+        }
         if (b->_res.token_id != 0) {
             const BOOL memoSafe = (b->_physRange.byteExtent == 0ULL);
             if (memoSafe && __builtin_expect(
@@ -43680,6 +43739,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
             id obj = arr[i];
             [e setFragmentVisibleFunctionTable:(obj == [NSNull null] ? nil : (id<MTLVisibleFunctionTable>)obj) atBufferIndex:range.location + i];
         }
+    }];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e executeCommandsInBuffer:buffer withRange:range];
     }];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {

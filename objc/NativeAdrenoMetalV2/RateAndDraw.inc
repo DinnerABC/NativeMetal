@@ -70,6 +70,7 @@ static float nm_map_axis(float *axis,float x,bool inverse) {
 
 @interface NMDrawRecords : NSObject
 @property(nonatomic,strong) id<MTLBuffer> storage;
+@property(atomic) BOOL ready;
 @end
 @implementation NMDrawRecords
 - (id)forwardingTargetForSelector:(SEL)sel { return _storage; }
