@@ -88,6 +88,7 @@ struct NMV2HtpRuntime {
     std::vector<uint16_t> scratchBt16;
 
     std::atomic<uint64_t> htpDispatches{0};
+    std::atomic<uint64_t> gpuGemmDispatches{0};
     std::atomic<uint64_t> fallbackDispatches{0};
     std::atomic<uint64_t> dmaAllocs{0};
     std::atomic<uint64_t> dmaReuses{0};
@@ -1622,6 +1623,238 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
 // ---------------------------------------------------------------------------
 
 @class NMV2MTL4CommandBuffer;
+
+static const char *kNmMlGpuGemmMSL = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void nm_ml_gemm_f16_k16(
+    device const half4 *A [[buffer(0)]],
+    device const half4 *B [[buffer(1)]],
+    device half4 *C [[buffer(2)]],
+    constant uint4 &dims [[buffer(3)]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]])
+{
+    threadgroup half4 As[4][64];
+    threadgroup half4 Bs[16][32];
+
+    const uint K = dims.z;
+    const uint K4 = K >> 2;
+    const uint N4 = dims.y >> 2;
+    const uint tx = tid.x;
+    const uint ty = tid.y;
+    const uint t = ty * 16 + tx;
+    const uint m0 = gid.y * 64;
+    const uint n0 = gid.x * 32;
+    const uint ar = t >> 2;
+    const uint aq = t & 3;
+    const uint br = t >> 5;
+    const uint bc = t & 31;
+
+    half4 c00 = half4(0), c01 = half4(0);
+    half4 c10 = half4(0), c11 = half4(0);
+    half4 c20 = half4(0), c21 = half4(0);
+    half4 c30 = half4(0), c31 = half4(0);
+
+    #pragma clang loop unroll(disable)
+    for (uint k0 = 0; k0 < K; k0 += 16) {
+        As[aq][ar] = A[(m0 + ar) * K4 + (k0 >> 2) + aq];
+        Bs[br][bc] = B[(k0 + br) * N4 + n0 + bc];
+        Bs[br + 8][bc] = B[(k0 + br + 8) * N4 + n0 + bc];
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(disable)
+        for (uint q = 0; q < 4; ++q) {
+            const half4 a0 = As[q][ty];
+            const half4 a1 = As[q][ty + 16];
+            const half4 a2 = As[q][ty + 32];
+            const half4 a3 = As[q][ty + 48];
+
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < 4; ++s) {
+                const half4 b0 = Bs[q * 4 + s][tx];
+                const half4 b1 = Bs[q * 4 + s][tx + 16];
+
+                c00 = fma(half4(a0[s]), b0, c00);
+                c01 = fma(half4(a0[s]), b1, c01);
+                c10 = fma(half4(a1[s]), b0, c10);
+                c11 = fma(half4(a1[s]), b1, c11);
+                c20 = fma(half4(a2[s]), b0, c20);
+                c21 = fma(half4(a2[s]), b1, c21);
+                c30 = fma(half4(a3[s]), b0, c30);
+                c31 = fma(half4(a3[s]), b1, c31);
+            }
+        }
+
+        if (k0 + 16 < K)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint out = (m0 + ty) * N4 + n0 + tx;
+    C[out]                = c00;
+    C[out + 16]           = c01;
+    C[out + 16 * N4]      = c10;
+    C[out + 16 * N4 + 16] = c11;
+    C[out + 32 * N4]      = c20;
+    C[out + 32 * N4 + 16] = c21;
+    C[out + 48 * N4]      = c30;
+    C[out + 48 * N4 + 16] = c31;
+}
+
+kernel void nm_ml_gemm_f32_k16(
+    device const float4 *A [[buffer(0)]],
+    device const float4 *B [[buffer(1)]],
+    device float4 *C [[buffer(2)]],
+    constant uint4 &dims [[buffer(3)]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]])
+{
+    threadgroup float4 As[4][64];
+    threadgroup float4 Bs[16][32];
+
+    const uint K = dims.z;
+    const uint K4 = K >> 2;
+    const uint N4 = dims.y >> 2;
+    const uint tx = tid.x;
+    const uint ty = tid.y;
+    const uint t = ty * 16 + tx;
+    const uint m0 = gid.y * 64;
+    const uint n0 = gid.x * 32;
+    const uint ar = t >> 2;
+    const uint aq = t & 3;
+    const uint br = t >> 5;
+    const uint bc = t & 31;
+
+    float4 c00 = float4(0), c01 = float4(0);
+    float4 c10 = float4(0), c11 = float4(0);
+    float4 c20 = float4(0), c21 = float4(0);
+    float4 c30 = float4(0), c31 = float4(0);
+
+    #pragma clang loop unroll(disable)
+    for (uint k0 = 0; k0 < K; k0 += 16) {
+        As[aq][ar] = A[(m0 + ar) * K4 + (k0 >> 2) + aq];
+        Bs[br][bc] = B[(k0 + br) * N4 + n0 + bc];
+        Bs[br + 8][bc] = B[(k0 + br + 8) * N4 + n0 + bc];
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(disable)
+        for (uint q = 0; q < 4; ++q) {
+            const float4 a0 = As[q][ty];
+            const float4 a1 = As[q][ty + 16];
+            const float4 a2 = As[q][ty + 32];
+            const float4 a3 = As[q][ty + 48];
+
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < 4; ++s) {
+                const float4 b0 = Bs[q * 4 + s][tx];
+                const float4 b1 = Bs[q * 4 + s][tx + 16];
+
+                c00 = fma(float4(a0[s]), b0, c00);
+                c01 = fma(float4(a0[s]), b1, c01);
+                c10 = fma(float4(a1[s]), b0, c10);
+                c11 = fma(float4(a1[s]), b1, c11);
+                c20 = fma(float4(a2[s]), b0, c20);
+                c21 = fma(float4(a2[s]), b1, c21);
+                c30 = fma(float4(a3[s]), b0, c30);
+                c31 = fma(float4(a3[s]), b1, c31);
+            }
+        }
+
+        if (k0 + 16 < K)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint out = (m0 + ty) * N4 + n0 + tx;
+    C[out]                = c00;
+    C[out + 16]           = c01;
+    C[out + 16 * N4]      = c10;
+    C[out + 16 * N4 + 16] = c11;
+    C[out + 32 * N4]      = c20;
+    C[out + 32 * N4 + 16] = c21;
+    C[out + 48 * N4]      = c30;
+    C[out + 48 * N4 + 16] = c31;
+}
+)MSL";
+
+static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> ucb, const NMV2MTL4MLDispatch &d) {
+    if (!dev || !ucb) return false;
+    const char *dis = getenv("NM_MTL4_ML_DISABLE_GPU_GEMM");
+    if (dis && dis[0] != '\0' && dis[0] != '0') return false;
+    NMV2MTL4MachineLearningPipelineState *pso = d.pso;
+    if (!pso || pso->_opKind != NM_V2_ML_OP_MATMUL || !pso->_postOps.empty()) return false;
+    if (d.tensorCount < 3u || !d.tensors[0] || !d.tensors[1] || !d.tensors[2]) return false;
+    NMV2Tensor *tA = d.tensors[0];
+    NMV2Tensor *tB = d.tensors[1];
+    NMV2Tensor *tY = d.tensors[2];
+    if (!tA->_backingBuffer || !tB->_backingBuffer || !tY->_backingBuffer) return false;
+    if ((tA->_bufferOffset & 15u) || (tB->_bufferOffset & 15u) || (tY->_bufferOffset & 15u)) return false;
+
+    const uint32_t K = (uint32_t)pso->_bindings[0].dims[0];
+    const uint32_t M = (uint32_t)pso->_bindings[0].dims[1];
+    const uint32_t N = (uint32_t)pso->_bindings[1].dims[0];
+    if (M == 0u || N == 0u || K == 0u) return false;
+    if ((M & 63u) || (N & 127u) || (K & 15u)) return false;
+
+    const bool isF16 = (tA->_dataType == MTLTensorDataTypeFloat16 &&
+                        tB->_dataType == MTLTensorDataTypeFloat16 &&
+                        tY->_dataType == MTLTensorDataTypeFloat16);
+    const bool isF32 = (tA->_dataType == MTLTensorDataTypeFloat32 &&
+                        tB->_dataType == MTLTensorDataTypeFloat32 &&
+                        tY->_dataType == MTLTensorDataTypeFloat32);
+    if (!isF16 && !isF32) return false;
+
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static __unsafe_unretained id<MTLDevice> sDev = nil;
+    static __strong id<MTLComputePipelineState> sPsoF16 = nil;
+    static __strong id<MTLComputePipelineState> sPsoF32 = nil;
+    static bool sCompiled = false;
+    id<MTLComputePipelineState> gemmPso = nil;
+    os_unfair_lock_lock(&sLock);
+    if (sDev != dev) {
+        sDev = dev;
+        sPsoF16 = nil;
+        sPsoF32 = nil;
+        sCompiled = false;
+    }
+    if (!sCompiled) {
+        sCompiled = true;
+        NSError *err = nil;
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        opts.mathMode = MTLMathModeFast;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:@(kNmMlGpuGemmMSL) options:opts error:&err];
+        if (lib) {
+            id<MTLFunction> f16 = [lib newFunctionWithName:@"nm_ml_gemm_f16_k16"];
+            id<MTLFunction> f32 = [lib newFunctionWithName:@"nm_ml_gemm_f32_k16"];
+            if (f16) sPsoF16 = [dev newComputePipelineStateWithFunction:f16 error:&err];
+            if (f32) sPsoF32 = [dev newComputePipelineStateWithFunction:f32 error:&err];
+        }
+    }
+    gemmPso = isF16 ? sPsoF16 : sPsoF32;
+    os_unfair_lock_unlock(&sLock);
+    if (!gemmPso) return false;
+
+    id<MTLComputeCommandEncoder> ce = [ucb computeCommandEncoder];
+    if (!ce) return false;
+    uint32_t dims[4] = { M, N, K, 0u };
+    [ce setComputePipelineState:gemmPso];
+    [ce setBuffer:tA->_backingBuffer offset:tA->_bufferOffset atIndex:0];
+    [ce setBuffer:tB->_backingBuffer offset:tB->_bufferOffset atIndex:1];
+    [ce setBuffer:tY->_backingBuffer offset:tY->_bufferOffset atIndex:2];
+    [ce setBytes:dims length:sizeof(dims) atIndex:3];
+    [ce dispatchThreadgroups:MTLSizeMake(N / 128u, M / 64u, 1u)
+       threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+    [ce endEncoding];
+
+    nm_v2_mtl4_htp_runtime().gpuGemmDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+    if (getenv("NM_MTL4_ML_LOG")) {
+        fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) dispatched on Adreno GPU (K-major 4x8 vec4)\n",
+                M, K, N, isF16 ? "FP16" : "FP32");
+    }
+    return true;
+}
 
 @interface NMV2MTL4MachineLearningCommandEncoder : NMV2Object <MTL4MachineLearningCommandEncoder> {
 @public
