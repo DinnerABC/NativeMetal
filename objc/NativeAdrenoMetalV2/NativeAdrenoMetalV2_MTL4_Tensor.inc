@@ -332,6 +332,8 @@ static inline NMV2Tensor *nm_v2_mtl4_lookup_tensor_rid(uint64_t rid) {
             return nil;
         }
         words[2+i] = (uint32_t)(strides[i] * elemSize);
+        // Rank-two matrix operands need bounds for K and partial edge tiles.
+        if (rank == 2) words[10+i] = (uint32_t)dims[i];
     }
     _gpuRid = _airDescriptor.gpuAddress;
     nm_v2_mtl4_register_tensor(_gpuRid, self);

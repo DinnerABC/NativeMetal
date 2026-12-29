@@ -7964,11 +7964,17 @@ private:
 
 #include "air_imageblock.inc"
 
+#include "tensor_ops.inc"
+
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
                               AirVal &out) {
         out.type_id = inst.type_id;
+
+        if (starts_with(name, "__tensorops_impl_matmul2d_op_") ||
+            name == "air.get_descriptor_size_tensor" || name.find("_private_tensor.") != std::string::npos)
+            return lower_tensor_ops(name, args, out);
 
         // Tensor resource IDs bind a read-only descriptor. The data VA
         // includes the offset of a wrapped Metal buffer view.
@@ -11049,6 +11055,19 @@ private:
                         alloc_count = static_cast<uint32_t>(nc->int_val);
                     }
                 }
+                if (!inst.operands.empty() && !cur_mod_->lookup_constant(&fn, inst.operands[0])) {
+                    for (const auto &block : fn.blocks) for (const auto &producer : block.insts) {
+                        if (producer.value_id != inst.operands[0] || producer.kind != InstKind::Call) continue;
+                        const auto *fnSize = cur_mod_->lookup_function(producer.callee_val_id);
+                        if (!fnSize || fnSize->name.find(".MTL_SIZEAS") == std::string::npos) continue;
+                        // AIR may omit the helper body. Both storage classes use
+                        // byte arrays and are owned by the TensorOps lowering.
+                        if (starts_with(fnSize->name, "_ZN5metal18cooperative_tensorIDh"))
+                            alloc_count=64;
+                        else if (starts_with(fnSize->name, "_ZN5metal6tensorIU14MTLthreadgroupDh"))
+                            alloc_count=20;
+                    }
+                }
                 if (alloc_count == 1u && atid < cur_mod_->types.size()) {
                     const AirType &at = cur_mod_->types[atid];
                     if (pure_array_uses && at.kind == TypeKind::Array && at.count > 0 && at.count <= 256) {
@@ -11242,7 +11261,8 @@ private:
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
                         return true;
                     }
-                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
+                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.") ||
+                        starts_with(callee->name, "__tensorops_impl_matmul2d_op_")) {
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
                         return true;
