@@ -46,3 +46,30 @@
   [render endEncoding];CHECK(finish());
  }
  puts("PASS Apple Triangle 4 offscreen commits");
+
+// Alternate three distinct rings, including wraparound and nonzero offsets.
+{
+ const MTLGPUAddress bases[]={src.gpuAddress,rhs.gpuAddress,buf.gpuAddress};
+ uint64_t samples[11];
+ for(auto &ns:samples){
+  auto begin=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  for(unsigned i=0;i<16384;i++)
+   for(unsigned k=0;k<3;k++)[args setAddress:bases[k]+256*((i+k)%16) atIndex:k];
+  ns=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
+ }
+ std::sort(samples,samples+11);
+ printf("ring ns_per_bind=%.3f\n",samples[5]/49152.);
+ for(int i=0;i<1024;i++){((float*)src.contents)[i]=i;((float*)rhs.contents)[i]=2*i;((float*)buf.contents)[i]=-1;}
+ [a reset];[cb beginCommandBufferWithAllocator:a];
+ auto ring=[cb computeCommandEncoder];CHECK(ring);
+ [ring setComputePipelineState:sum];[ring setArgumentTable:args];
+ for(unsigned i=0;i<16;i++){
+  for(unsigned k=0;k<3;k++)[args setAddress:bases[k]+256*((i+k)%16) atIndex:k];
+  [ring dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+ }
+ [ring endEncoding];CHECK(finish());
+ for(int i=0;i<16;i++)for(int j=0;j<64;j++)
+  CHECK(((float*)buf.contents)[64*((i+2)%16)+j]==64*i+128*((i+1)%16)+3*j);
+ for(unsigned k=0;k<3;k++)[args setAddress:bases[k] atIndex:k];
+ puts("PASS Apple ring 1024/1024");
+}

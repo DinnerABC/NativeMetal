@@ -5201,6 +5201,9 @@ static inline void nm_v2_mtl4_bump_buf_epoch(void) {
     entry.owner = owner;
     os_unfair_lock_lock(&_bufVaMapLock);
     _bufVaMap.emplace(gpuVa, entry);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    nm_v2_mtl4_bump_buf_epoch();
+#endif
     os_unfair_lock_unlock(&_bufVaMapLock);
 }
 - (void)_unregisterBufferVa:(uint64_t)gpuVa tokenId:(uint64_t)tokenId {

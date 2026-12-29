@@ -153,13 +153,17 @@ static inline NMV2Buffer *nm_v2_mtl4_lookup_buf_va_ex(NMV2DeviceState *st,
     uint64_t baseVa = 0ULL, endVa = 0ULL;
     os_unfair_lock_lock(&st->_bufVaMapLock);
     auto it = st->_bufVaMap.upper_bound(gpuVa);
+    auto upper = it;
     while (it != st->_bufVaMap.begin()) {
         --it;
         if (gpuVa >= it->first && gpuVa < it->second.endVa && it->second.owner != nil) {
             found = it->second.owner;
             foundOff = (NSUInteger)(gpuVa - it->first);
             baseVa = it->first;
-            endVa = it->second.endVa;
+            // Do not reuse a range across a second allocation or a nested alias.
+            endVa = upper == st->_bufVaMap.end() ? it->second.endVa
+                                                  : std::min(it->second.endVa, upper->first);
+            if (std::next(it) != upper) endVa = baseVa;
             break;
         }
         if (gpuVa - it->first > (1ULL << 32)) break;
@@ -232,6 +236,7 @@ static constexpr NSUInteger kNmV2Mtl4MaxSmps = 16u;
 
 struct NMV2MTL4BufBinding {
     uint64_t resolvedEpoch = 0ULL;
+    uint64_t rangeEnd = 0ULL;
     uint64_t gpuAddress = 0ULL;
     NSUInteger offset = 0u;
     NSUInteger attributeStride = 0u;
@@ -307,6 +312,18 @@ struct NMV2MTL4SmpBinding {
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
     if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
         (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
+    // Interleaved ring buffers advance independently. Reuse the resolved
+    // slot before consulting the shared last-buffer cache or locking the VA map.
+    if (slot.cachedBuf && slot.resolvedEpoch == curEpoch && gpuAddress &&
+        gpuAddress < slot.rangeEnd && gpuAddress >= slot.gpuAddress - slot.offset) {
+        slot.offset = gpuAddress - (slot.gpuAddress - slot.offset);
+        slot.gpuAddress = gpuAddress;
+        slot.attributeStride = stride;
+        ++_bufGen;
+        ++_gen;
+        return;
+    }
+    slot.rangeEnd = 0;
     slot.resolvedEpoch = curEpoch;
     slot.gpuAddress = gpuAddress;
     slot.attributeStride = stride;
@@ -318,12 +335,14 @@ struct NMV2MTL4SmpBinding {
         if (_lastBuf && _lastBufEpoch == curEpoch &&
             gpuAddress >= _lastBufBaseVa && gpuAddress < _lastBufEndVa) {
             if (slot.cachedBuf != _lastBuf) slot.cachedBuf = _lastBuf;
+            slot.rangeEnd = _lastBufEndVa;
             slot.offset = (NSUInteger)(gpuAddress - _lastBufBaseVa);
         } else {
             NSUInteger off = 0u;
             uint64_t bva = 0ULL, eva = 0ULL;
             NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va_ex(_devState, gpuAddress, &off, &bva, &eva);
             if (slot.cachedBuf != buf) slot.cachedBuf = buf;
+            slot.rangeEnd = eva;
             slot.offset = off;
             if (buf) {
                 if (_lastBuf != buf) _lastBuf = buf;
