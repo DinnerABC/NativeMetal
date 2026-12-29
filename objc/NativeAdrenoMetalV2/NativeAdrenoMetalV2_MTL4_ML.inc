@@ -811,7 +811,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             os_unfair_lock_lock(&htp.lock);
             // Serialize packing and RPC together. Large operands are written
             // directly into the mapped pool, avoiding two staging copies.
-            const bool htpReady = htp.ensureOpenLocked() && (!panel || (htp.features & 16u));
+            bool htpReady = htp.ensureOpenLocked() && (!panel || (htp.features & 16u));
             auto packBuffer = [&](NMV2HtpDmaBuf &slot, std::vector<uint16_t> &scratch, size_t count) -> uint16_t * {
                 if (!htpReady) return nullptr;
                 if (count > 32768u && htp.rpcAlloc)
@@ -848,8 +848,8 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                     }
                     // Avoid repeating a failed device transaction on this session.
                     htp.features &= ~32u;
-                    os_unfair_lock_unlock(&htp.lock);
-                    return false;
+                    htp.weightKey={};
+                    htpReady=false; // skip the unpacked retry, use the CPU reference below
                 }
             }
             uint16_t *a16 = packBuffer(htp.dmaX, htp.scratchA16, (size_t)M * K);
