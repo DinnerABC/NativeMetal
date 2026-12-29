@@ -1278,14 +1278,18 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             const uint16_t *ha = (const uint16_t *)pA;
             const uint16_t *hb = (const uint16_t *)pB;
             uint16_t *hy = (uint16_t *)pY;
+            std::vector<float> rowAcc(N, 0.0f);
             for (uint32_t r = 0u; r < M; ++r) {
-                for (uint32_t c = 0u; c < N; ++c) {
-                    float acc = 0.0f;
-                    for (uint32_t k = 0u; k < K; ++k) {
-                        acc += nm_v2_f16_to_f32(ha[(size_t)r * K + k]) * nm_v2_f16_to_f32(hb[(size_t)k * N + c]);
+                std::fill_n(rowAcc.data(), N, 0.0f);
+                for (uint32_t k = 0u; k < K; ++k) {
+                    const float av = nm_v2_f16_to_f32(ha[(size_t)r * K + k]);
+                    const uint16_t *rhs = hb + (size_t)k * N;
+                    for (uint32_t c = 0u; c < N; ++c) {
+                        rowAcc[c] += av * nm_v2_f16_to_f32(rhs[c]);
                     }
-                    hy[(size_t)r * N + c] = nm_v2_f32_to_f16(acc);
                 }
+                uint16_t *dst = hy + (size_t)r * N;
+                for (uint32_t c = 0u; c < N; ++c) dst[c] = nm_v2_f32_to_f16(rowAcc[c]);
             }
         }
         return true;
