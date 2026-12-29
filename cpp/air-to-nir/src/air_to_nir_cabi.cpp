@@ -1795,6 +1795,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     for (const auto &raw_a : entry->inputs) {
         if (raw_a.kind != nm::air::AirArgKind::Buffer &&
             raw_a.kind != nm::air::AirArgKind::AccelerationStructure &&
+            raw_a.kind != nm::air::AirArgKind::IntersectionFunctionTable &&
             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
             raw_a.kind != nm::air::AirArgKind::Texture &&
             raw_a.kind != nm::air::AirArgKind::Sampler &&
@@ -1853,6 +1854,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             ra.threadgroup_data_size = sz;
         } else if (raw_a.kind == nm::air::AirArgKind::Buffer ||
                    raw_a.kind == nm::air::AirArgKind::AccelerationStructure ||
+                   raw_a.kind == nm::air::AirArgKind::IntersectionFunctionTable ||
                    raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) {
             ra.type = (raw_a.is_by_val_constant || is_by_val_constant)
                           ? 22u /* MTLArgumentTypeConstant (0x16) */

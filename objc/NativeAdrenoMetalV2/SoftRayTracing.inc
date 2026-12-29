@@ -254,22 +254,24 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
                 }
             }
         }
+        std::vector<uint8_t> gpuBytes;
         if (sawCurve) {
             nm::rt::build_curve_blas(as->_blas);
+            nm::rt::serialize_curve_blas_gpu(as->_blas, gpuBytes);
         } else if (sawMotion) {
             nm::rt::build_motion_triangle_blas(as->_blas);
+            nm::rt::serialize_motion_triangle_blas_gpu(as->_blas, gpuBytes);
         } else {
             nm::rt::build_triangle_blas(as->_blas);
-            std::vector<uint8_t> gpuBytes;
             nm::rt::serialize_triangle_blas_gpu(as->_blas, gpuBytes);
-            if (gpuBytes.size() > as->_storage.length && as->_device) {
-                id<MTLBuffer> bigger = [as->_device newBufferWithLength:gpuBytes.size()
-                                                                options:MTLResourceStorageModeShared];
-                if (bigger) { as->_storage = bigger; as->_size = gpuBytes.size(); }
-            }
-            if (as->_storage.contents && gpuBytes.size() <= as->_storage.length) {
-                memcpy(as->_storage.contents, gpuBytes.data(), gpuBytes.size());
-            }
+        }
+        if (gpuBytes.size() > as->_storage.length && as->_device) {
+            id<MTLBuffer> bigger = [as->_device newBufferWithLength:gpuBytes.size()
+                                                            options:MTLResourceStorageModeShared];
+            if (bigger) { as->_storage = bigger; as->_size = gpuBytes.size(); }
+        }
+        if (as->_storage.contents && gpuBytes.size() <= as->_storage.length) {
+            memcpy(as->_storage.contents, gpuBytes.data(), gpuBytes.size());
         }
         return true;
     }

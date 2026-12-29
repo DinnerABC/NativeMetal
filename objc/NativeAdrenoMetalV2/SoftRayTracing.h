@@ -775,16 +775,19 @@ static inline Hit trace_tlas(const Tlas &tlas, const Ray &ray, const IftCallback
 // pre-reordered by primIndices / instanceOrder so leaf traversal on GPU needs
 // zero indirection.
 
-static constexpr uint32_t kGpuBlasMagic = 0x53414C42u; // 'BLAS'
-static constexpr uint32_t kGpuTlasMagic = 0x53414C54u; // 'TLAS'
+static constexpr uint32_t kGpuBlasMagic      = 0x53414C42u; // 'BLAS' (static triangles)
+static constexpr uint32_t kGpuMotionTriMagic = 0x4952544Du; // 'MTRI' (motion triangles)
+static constexpr uint32_t kGpuCurveMagic     = 0x56525543u; // 'CURV' (round curves)
+static constexpr uint32_t kGpuTlasMagic      = 0x53414C54u; // 'TLAS'
 
 struct alignas(16) GpuBlasHeader {
     uint32_t magic = kGpuBlasMagic;
     uint32_t nodeCount = 0;
-    uint32_t triCount = 0;
+    uint32_t triCount = 0;       // primCount (triangles, motionTriangles, or curves)
     uint32_t nodesOffset = 64u;
-    uint32_t trisOffset = 64u;
-    uint32_t pad[11] = {0};
+    uint32_t trisOffset = 64u;   // primsOffset
+    uint32_t extraOffset = 64u;  // MTRI: motionVerts vec4 array offset
+    uint32_t pad[10] = {0};
 };
 static_assert(sizeof(GpuBlasHeader) == 64, "GpuBlasHeader must be 64 bytes");
 
@@ -797,17 +800,56 @@ struct alignas(16) GpuTri {
 };
 static_assert(sizeof(GpuTri) == 64, "GpuTri must be 64 bytes");
 
+// 32 bytes = 2 x vec4. Indexes into GpuBlasHeader::extraOffset (vec4 verts: 3 per keyframe).
+struct alignas(16) GpuMotionTri {
+    uint32_t firstKeyframe; // in units of 3 vec4s
+    uint32_t keyframeCount;
+    uint32_t geomIndex;
+    uint32_t primIndex;
+    float motionStartTime;
+    float motionEndTime;
+    uint32_t startBorderMode;
+    uint32_t endBorderMode;
+};
+static_assert(sizeof(GpuMotionTri) == 32, "GpuMotionTri must be 32 bytes");
+
+// 80 bytes = 5 x vec4. Each cp[k] packed as (x, y, z, radius).
+struct alignas(16) GpuCurve {
+    float cp0[4]; // x, y, z, r0
+    float cp1[4]; // x, y, z, r1
+    float cp2[4]; // x, y, z, r2
+    float cp3[4]; // x, y, z, r3
+    uint32_t cpCount;
+    uint32_t basis;
+    uint32_t geomIndex;
+    uint32_t primIndex;
+};
+static_assert(sizeof(GpuCurve) == 80, "GpuCurve must be 80 bytes");
+
 struct alignas(16) GpuTlasHeader {
     uint32_t magic = kGpuTlasMagic;
     uint32_t nodeCount = 0;
     uint32_t instCount = 0;
     uint32_t nodesOffset = 64u;
     uint32_t instsOffset = 64u;
-    uint32_t pad[11] = {0};
+    uint32_t xformsOffset = 64u; // array of GpuMotionXf (48 bytes = 3 x vec4 fwdRow0..2)
+    uint32_t pad[10] = {0};
 };
 static_assert(sizeof(GpuTlasHeader) == 64, "GpuTlasHeader must be 64 bytes");
 
-// 96 bytes = 6 x vec4. invRow0..2 are rows of the world->object 3x4 affine inverse.
+// 48 bytes = 3 x vec4 (object->world 3x4 affine rows).
+struct alignas(16) GpuMotionXf {
+    float fwdRow0[4];
+    float fwdRow1[4];
+    float fwdRow2[4];
+};
+static_assert(sizeof(GpuMotionXf) == 48, "GpuMotionXf must be 48 bytes");
+
+// 160 bytes = 10 x vec4.
+// Bytes 0..31: metadata
+// Bytes 32..79: static world->object invRow0..2
+// Bytes 80..127: static object->world fwdRow0..2
+// Bytes 128..159: motion keyframe metadata
 struct alignas(16) GpuInstance {
     uint32_t blasVaLo;
     uint32_t blasVaHi;
@@ -820,9 +862,18 @@ struct alignas(16) GpuInstance {
     float invRow0[4];
     float invRow1[4];
     float invRow2[4];
-    uint32_t pad1[4];
+    float fwdRow0[4];
+    float fwdRow1[4];
+    float fwdRow2[4];
+    uint32_t firstTransform;
+    uint32_t transformCount;
+    uint32_t startBorderMode;
+    uint32_t endBorderMode;
+    float motionStartTime;
+    float motionEndTime;
+    uint32_t pad1[2];
 };
-static_assert(sizeof(GpuInstance) == 96, "GpuInstance must be 96 bytes");
+static_assert(sizeof(GpuInstance) == 160, "GpuInstance must be 160 bytes");
 
 static inline void serialize_triangle_blas_gpu(const Blas &blas, std::vector<uint8_t> &out) {
     const uint32_t nodeCount = static_cast<uint32_t>(blas.nodes.size());
@@ -838,6 +889,7 @@ static inline void serialize_triangle_blas_gpu(const Blas &blas, std::vector<uin
     hdr.triCount = triCount;
     hdr.nodesOffset = nodesOff;
     hdr.trisOffset = trisOff;
+    hdr.extraOffset = static_cast<uint32_t>(total);
     memcpy(out.data(), &hdr, sizeof(hdr));
     if (nodeCount > 0u) {
         memcpy(out.data() + nodesOff, blas.nodes.data(), nodeCount * sizeof(BvhNode));
@@ -852,14 +904,93 @@ static inline void serialize_triangle_blas_gpu(const Blas &blas, std::vector<uin
     }
 }
 
+static inline void serialize_motion_triangle_blas_gpu(const Blas &blas, std::vector<uint8_t> &out) {
+    const uint32_t nodeCount = static_cast<uint32_t>(blas.nodes.size());
+    const uint32_t triCount = static_cast<uint32_t>(blas.primIndices.size());
+    const uint32_t vertCount = static_cast<uint32_t>(blas.motionVerts.size());
+    const uint32_t nodesOff = sizeof(GpuBlasHeader);
+    const uint32_t trisOff = nodesOff + nodeCount * static_cast<uint32_t>(sizeof(BvhNode));
+    const uint32_t vertsOff = trisOff + triCount * static_cast<uint32_t>(sizeof(GpuMotionTri));
+    const size_t total = vertsOff + static_cast<size_t>(vertCount) * 16u;
+    out.assign(total, 0u);
+
+    GpuBlasHeader hdr{};
+    hdr.magic = kGpuMotionTriMagic;
+    hdr.nodeCount = nodeCount;
+    hdr.triCount = triCount;
+    hdr.nodesOffset = nodesOff;
+    hdr.trisOffset = trisOff;
+    hdr.extraOffset = vertsOff;
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    if (nodeCount > 0u) {
+        memcpy(out.data() + nodesOff, blas.nodes.data(), nodeCount * sizeof(BvhNode));
+    }
+    auto *dstTris = reinterpret_cast<GpuMotionTri *>(out.data() + trisOff);
+    for (uint32_t i = 0; i < triCount; ++i) {
+        const auto &src = blas.motionTriangles[blas.primIndices[i]];
+        GpuMotionTri &gm = dstTris[i];
+        gm.firstKeyframe = src.firstKeyframeOffset;
+        gm.keyframeCount = src.keyframeCount;
+        gm.geomIndex = src.geomIndex;
+        gm.primIndex = src.primIndex;
+        gm.motionStartTime = src.motionStartTime;
+        gm.motionEndTime = src.motionEndTime;
+        gm.startBorderMode = src.startBorderMode;
+        gm.endBorderMode = src.endBorderMode;
+    }
+    auto *dstVerts = reinterpret_cast<float *>(out.data() + vertsOff);
+    for (uint32_t i = 0; i < vertCount; ++i) {
+        dstVerts[4u * i + 0u] = blas.motionVerts[i].x;
+        dstVerts[4u * i + 1u] = blas.motionVerts[i].y;
+        dstVerts[4u * i + 2u] = blas.motionVerts[i].z;
+        dstVerts[4u * i + 3u] = 0.f;
+    }
+}
+
+static inline void serialize_curve_blas_gpu(const Blas &blas, std::vector<uint8_t> &out) {
+    const uint32_t nodeCount = static_cast<uint32_t>(blas.nodes.size());
+    const uint32_t curveCount = static_cast<uint32_t>(blas.primIndices.size());
+    const uint32_t nodesOff = sizeof(GpuBlasHeader);
+    const uint32_t curvesOff = nodesOff + nodeCount * static_cast<uint32_t>(sizeof(BvhNode));
+    const size_t total = curvesOff + static_cast<size_t>(curveCount) * sizeof(GpuCurve);
+    out.assign(total, 0u);
+
+    GpuBlasHeader hdr{};
+    hdr.magic = kGpuCurveMagic;
+    hdr.nodeCount = nodeCount;
+    hdr.triCount = curveCount;
+    hdr.nodesOffset = nodesOff;
+    hdr.trisOffset = curvesOff;
+    hdr.extraOffset = static_cast<uint32_t>(total);
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    if (nodeCount > 0u) {
+        memcpy(out.data() + nodesOff, blas.nodes.data(), nodeCount * sizeof(BvhNode));
+    }
+    auto *dstCurves = reinterpret_cast<GpuCurve *>(out.data() + curvesOff);
+    for (uint32_t i = 0; i < curveCount; ++i) {
+        const auto &src = blas.curves[blas.primIndices[i]];
+        GpuCurve &gc = dstCurves[i];
+        gc.cp0[0] = src.cp[0].x; gc.cp0[1] = src.cp[0].y; gc.cp0[2] = src.cp[0].z; gc.cp0[3] = src.rad[0];
+        gc.cp1[0] = src.cp[1].x; gc.cp1[1] = src.cp[1].y; gc.cp1[2] = src.cp[1].z; gc.cp1[3] = src.rad[1];
+        gc.cp2[0] = src.cp[2].x; gc.cp2[1] = src.cp[2].y; gc.cp2[2] = src.cp[2].z; gc.cp2[3] = src.rad[2];
+        gc.cp3[0] = src.cp[3].x; gc.cp3[1] = src.cp[3].y; gc.cp3[2] = src.cp[3].z; gc.cp3[3] = src.rad[3];
+        gc.cpCount = src.cpCount;
+        gc.basis = src.basis;
+        gc.geomIndex = src.geomIndex;
+        gc.primIndex = src.primIndex;
+    }
+}
+
 static inline void serialize_tlas_gpu(const Tlas &tlas,
                                       const std::vector<uint64_t> &blasGpuVas,
                                       std::vector<uint8_t> &out) {
     const uint32_t nodeCount = static_cast<uint32_t>(tlas.nodes.size());
     const uint32_t instCount = static_cast<uint32_t>(tlas.instanceOrder.size());
+    const uint32_t xfCount = static_cast<uint32_t>(tlas.transforms.size());
     const uint32_t nodesOff = sizeof(GpuTlasHeader);
     const uint32_t instsOff = nodesOff + nodeCount * static_cast<uint32_t>(sizeof(BvhNode));
-    const size_t total = instsOff + static_cast<size_t>(instCount) * sizeof(GpuInstance);
+    const uint32_t xfsOff = instsOff + instCount * static_cast<uint32_t>(sizeof(GpuInstance));
+    const size_t total = xfsOff + static_cast<size_t>(xfCount) * sizeof(GpuMotionXf);
     out.assign(total, 0u);
 
     GpuTlasHeader hdr{};
@@ -868,6 +999,7 @@ static inline void serialize_tlas_gpu(const Tlas &tlas,
     hdr.instCount = instCount;
     hdr.nodesOffset = nodesOff;
     hdr.instsOffset = instsOff;
+    hdr.xformsOffset = xfsOff;
     memcpy(out.data(), &hdr, sizeof(hdr));
     if (nodeCount > 0u) {
         memcpy(out.data() + nodesOff, tlas.nodes.data(), nodeCount * sizeof(BvhNode));
@@ -884,17 +1016,35 @@ static inline void serialize_tlas_gpu(const Tlas &tlas,
         gi.userId = src.instanceId;
         gi.iftOffset = src.iftOffset;
         gi.options = src.options;
-        Mat4x3 inv{};
-        if (src.firstTransform < tlas.transforms.size() &&
-            invert_mat4x3(tlas.transforms[src.firstTransform], inv)) {
-            gi.invRow0[0] = inv.col[0][0]; gi.invRow0[1] = inv.col[1][0]; gi.invRow0[2] = inv.col[2][0]; gi.invRow0[3] = inv.col[3][0];
-            gi.invRow1[0] = inv.col[0][1]; gi.invRow1[1] = inv.col[1][1]; gi.invRow1[2] = inv.col[2][1]; gi.invRow1[3] = inv.col[3][1];
-            gi.invRow2[0] = inv.col[0][2]; gi.invRow2[1] = inv.col[1][2]; gi.invRow2[2] = inv.col[2][2]; gi.invRow2[3] = inv.col[3][2];
-        } else {
-            // Degenerate transform -> mark BLAS VA 0 so GPU skips it cleanly
-            gi.blasVaLo = 0u;
-            gi.blasVaHi = 0u;
+        gi.firstTransform = src.firstTransform;
+        gi.transformCount = src.transformCount;
+        gi.startBorderMode = src.startBorderMode;
+        gi.endBorderMode = src.endBorderMode;
+        gi.motionStartTime = src.motionStartTime;
+        gi.motionEndTime = src.motionEndTime;
+        if (src.firstTransform < tlas.transforms.size()) {
+            const Mat4x3 &fwd = tlas.transforms[src.firstTransform];
+            gi.fwdRow0[0] = fwd.col[0][0]; gi.fwdRow0[1] = fwd.col[1][0]; gi.fwdRow0[2] = fwd.col[2][0]; gi.fwdRow0[3] = fwd.col[3][0];
+            gi.fwdRow1[0] = fwd.col[0][1]; gi.fwdRow1[1] = fwd.col[1][1]; gi.fwdRow1[2] = fwd.col[2][1]; gi.fwdRow1[3] = fwd.col[3][1];
+            gi.fwdRow2[0] = fwd.col[0][2]; gi.fwdRow2[1] = fwd.col[1][2]; gi.fwdRow2[2] = fwd.col[2][2]; gi.fwdRow2[3] = fwd.col[3][2];
+            Mat4x3 inv{};
+            if (invert_mat4x3(fwd, inv)) {
+                gi.invRow0[0] = inv.col[0][0]; gi.invRow0[1] = inv.col[1][0]; gi.invRow0[2] = inv.col[2][0]; gi.invRow0[3] = inv.col[3][0];
+                gi.invRow1[0] = inv.col[0][1]; gi.invRow1[1] = inv.col[1][1]; gi.invRow1[2] = inv.col[2][1]; gi.invRow1[3] = inv.col[3][1];
+                gi.invRow2[0] = inv.col[0][2]; gi.invRow2[1] = inv.col[1][2]; gi.invRow2[2] = inv.col[2][2]; gi.invRow2[3] = inv.col[3][2];
+            } else if (src.transformCount <= 1u) {
+                gi.blasVaLo = 0u;
+                gi.blasVaHi = 0u;
+            }
         }
+    }
+    auto *dstXfs = reinterpret_cast<GpuMotionXf *>(out.data() + xfsOff);
+    for (uint32_t i = 0; i < xfCount; ++i) {
+        const Mat4x3 &fwd = tlas.transforms[i];
+        GpuMotionXf &gx = dstXfs[i];
+        gx.fwdRow0[0] = fwd.col[0][0]; gx.fwdRow0[1] = fwd.col[1][0]; gx.fwdRow0[2] = fwd.col[2][0]; gx.fwdRow0[3] = fwd.col[3][0];
+        gx.fwdRow1[0] = fwd.col[0][1]; gx.fwdRow1[1] = fwd.col[1][1]; gx.fwdRow1[2] = fwd.col[2][1]; gx.fwdRow1[3] = fwd.col[3][1];
+        gx.fwdRow2[0] = fwd.col[0][2]; gx.fwdRow2[1] = fwd.col[1][2]; gx.fwdRow2[2] = fwd.col[2][2]; gx.fwdRow2[3] = fwd.col[3][2];
     }
 }
 

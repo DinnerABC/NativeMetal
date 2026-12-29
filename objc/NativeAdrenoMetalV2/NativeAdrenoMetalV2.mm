@@ -37778,6 +37778,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _cmdBuf->_hasGpuCommands = YES;
     return YES;
 }
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                       atBufferIndex:(NSUInteger)bufferIndex {
+    if ([intersectionFunctionTable isKindOfClass:[NMV2IntersectionFunctionTable class]]) {
+        auto *ift = (NMV2IntersectionFunctionTable *)intersectionFunctionTable;
+        [self setBuffer:ift->_storage offset:0 atIndex:bufferIndex];
+    } else {
+        [self setBuffer:nil offset:0 atIndex:bufferIndex];
+    }
+}
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
                    atBufferIndex:(NSUInteger)bufferIndex {
     if ([accelerationStructure isKindOfClass:[NMV2AccelerationStructure class]]) {
