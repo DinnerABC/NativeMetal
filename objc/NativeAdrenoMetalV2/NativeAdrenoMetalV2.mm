@@ -48783,6 +48783,11 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
             case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
             case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
             case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
+            // MTLB TYPE preserves these stages even on devices that cannot
+            // create the corresponding pipelines. Reflection is independent.
+            case 6u: fn->_functionType = MTLFunctionTypeIntersection; break;
+            case 7u: fn->_functionType = MTLFunctionTypeMesh; break;
+            case 8u: fn->_functionType = MTLFunctionTypeObject; break;
             case NM_AIR_STAGE_EXTERN:
                 fn->_functionType = MTLFunctionTypeVisible;
                 [lib->_externFunctionNames addObject:fnName];
