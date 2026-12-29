@@ -7,3 +7,8 @@ for f in blit sun; do
  xcrun metal -std=metal4.0 -I sun -c "$file" -o "$f.air"
  xcrun metallib "$f.air" -o "$f.metallib"
 done
+mkdir -p tone
+unzip -jo apple/processing-hdr-images-with-metal.zip 'Renderer/AAPLShaders.metal' 'Renderer/*.h' -d tone >/dev/null
+unzip -jo apple/improving-edge-rendering-quality-with-multisample-antialiasing-msaa.zip 'Renderer/AAPLShaderCommon.*' -d tone >/dev/null
+xcrun metal -std=metal4.0 -I tone -c tone.metal -o tone.air
+xcrun metallib tone.air -o tone.metallib

@@ -79,3 +79,33 @@ for(int i=0;i<16;i++){
  }
 }
 printf("Apple deferred sun bad=%d/64 first=%f\n",bad,*(float*)rhs.contents);faults+=bad;
+
+{
+ auto tone=makePSO(@"tone.metallib",@"checkTone");CHECK(tone);
+ auto input=(float*)src.contents,output=(float*)rhs.contents;
+ for(int i=0;i<64;i++){
+  float l=ldexpf(1.f,i%16-9);
+  input[4*i]=i<16?0:l; input[4*i+1]=(i&16)?l*.5f:0;
+  input[4*i+2]=(i&32)?l*.25f:0;input[4*i+3]=i%9-4;
+ }
+ memset(output,0xff,4096);
+ [a reset];[cb beginCommandBufferWithAllocator:a];
+ auto enc=[cb computeCommandEncoder];CHECK(enc);
+ [enc setComputePipelineState:tone];[enc setArgumentTable:args];
+ [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+ [enc endEncoding];CHECK(finish());
+ int misses=0;
+ for(int i=0;i<64;i++){
+  auto v=input+4*i;
+  float y=v[0]*.2126f+v[1]*.7152f+v[2]*.0722f;
+  for(int t=0;t<3;t++)for(int k=0;k<4;k++){
+   float expected=k==3?(t==0?exp2f(v[3]):t==1?.5f/expf(v[3]):1.f):
+     v[k]*(t==2?1+(y+.001f)/16:1)/(1+y+(t?.001f:0));
+   float actual=output[i*12+t*4+k];
+   if(!(fabsf(actual-expected)<=.002f*fabsf(expected)+.000002f)){
+    if(misses++<4)printf("tone i=%d t=%d k=%d got=%g expected=%g\n",i,t,k,actual,expected);
+   }
+  }
+ }
+ printf("Apple HDR + MSAA tonemap bad=%d/768\n",misses);faults+=misses;
+}
