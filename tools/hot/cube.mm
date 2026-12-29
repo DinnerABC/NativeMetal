@@ -55,15 +55,21 @@ int main(int argc, char **argv) { @autoreleasepool {
     for(id<MTLAllocation> x in @[cfg,out,dst,cubes[0],cubes[1]]) [rs addAllocation:x];
     [rs commit];[q addResidencySet:rs];
     auto ev=[d newSharedEvent]; REQUIRE(ev);
+    double feedbackUs=0,eventUs=0;
     auto finish=[&](int serial){
         [cb endCommandBuffer];auto opts=[MTL4CommitOptions new];
         auto done=dispatch_semaphore_create(0); __block NSError *failure=nil;
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> f){failure=f.error;dispatch_semaphore_signal(done);}];
+        auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [q commit:&cb count:1 options:opts];
         [q signalEvent:ev value:serial];
         if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5000000000LL)) || failure){
             NSLog(@"feedback %@",failure);return false;}
-        return (bool)[ev waitUntilSignaledValue:serial timeoutMS:5000];
+        auto feedback=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        feedbackUs=(feedback-start)/1000.;
+        bool success=[ev waitUntilSignaledValue:serial timeoutMS:5000];
+        eventUs=(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-feedback)/1000.;
+        return success;
     };
     [cb beginCommandBufferWithAllocator:a];
     for(int t=0;t<2;t++)for(int face=0;face<6;face++)for(int m=0;m<5;m++){
@@ -116,15 +122,17 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         printf("\n");
     }
-    for(int j=0;j<8;j++){
+    for(int j=0;j<16;j++){
+        int count=(j%4==0||j%4==3)?1:64;
         [a reset];[cb beginCommandBufferWithAllocator:a];
         auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         auto cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-        for(int i=0;i<64;i++) [q waitForEvent:ev value:j+2];
-        double ns=(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-cpu)/64.;
+        for(int i=0;i<count;i++) [q waitForEvent:ev value:j+2];
+        double ns=(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-cpu)/count;
         REQUIRE(finish(j+3));
-        printf("wait %.2f\n",ns);
-        printf("sync %.2f\n",(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1000.);
+        double total=(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1000.;
+        printf("phase %d %.2f %.2f %.2f\n",count,feedbackUs,eventUs,total);
+        if(count==64) printf("wait %.2f\nsync %.2f\n",ns,total);
     }
     // A duplicate must not consume a later, distinct dependency.
     auto gate=[d newSharedEvent], done=[d newSharedEvent]; REQUIRE(gate&&done);
