@@ -9408,7 +9408,9 @@ static void test_metal4_tensor_lifecycle_slices_and_copies(id<MTLDevice> dev) {
     assert(tB != nil && err == nil);
     assert(tB.buffer == backing && tB.bufferOffset == 16u);
     assert(tB.strides != nil && [tB.strides extentAtDimensionIndex:1] == 8);
-    assert(tB.gpuResourceID._impl == backing.gpuAddress + 16u);
+    assert(tB.gpuResourceID._impl && tB.bufferOffset == 16u);
+    id<MTLTensor> alias = [backing newTensorWithDescriptor:tdPad offset:16u error:&err];
+    assert(alias && alias.gpuResourceID._impl != tB.gpuResourceID._impl);
 
     // 3. Invalid descriptors rejected cleanly
     MTLTensorDescriptor *tdBad = [MTLTensorDescriptor new];

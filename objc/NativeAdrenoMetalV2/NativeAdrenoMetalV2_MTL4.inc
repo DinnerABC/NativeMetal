@@ -237,6 +237,7 @@ static constexpr NSUInteger kNmV2Mtl4MaxTexs = 128u;
 static constexpr NSUInteger kNmV2Mtl4MaxSmps = 16u;
 
 struct NMV2MTL4BufBinding {
+    __strong NMV2Tensor *tensor = nil;
     uint64_t resolvedEpoch = 0ULL;
     uint64_t rangeEnd = 0ULL;
     uint64_t gpuAddress = 0ULL;
@@ -311,6 +312,7 @@ struct NMV2MTL4SmpBinding {
            atIndex:(NSUInteger)bindingIndex {
     if (bindingIndex >= kNmV2Mtl4MaxBufs) return;
     NMV2MTL4BufBinding &slot = _buffers[bindingIndex];
+    if (slot.gpuAddress != gpuAddress) slot.tensor = nil;
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
     if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
         (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
@@ -364,7 +366,9 @@ struct NMV2MTL4SmpBinding {
 }
 
 - (void)setResource:(MTLResourceID)resourceID atBufferIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex >= kNmV2Mtl4MaxBufs) return;
     [self setAddress:resourceID._impl attributeStride:0u atIndex:bindingIndex];
+    _buffers[bindingIndex].tensor = nm_v2_mtl4_lookup_tensor_rid(resourceID._impl);
 }
 
 - (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
@@ -641,6 +645,10 @@ static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
             const unsigned i = (unsigned)__builtin_ctz(bm);
             bm &= bm - 1u;
             const NMV2MTL4BufBinding &b = table->_buffers[i];
+            if (b.tensor) {
+                nm_v2_cb_retain_fast(ucb, b.tensor->_backingBuffer);
+                [re useResource:b.tensor->_backingBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            }
             NMV2Buffer *buf = b.cachedBuf;
             if (!buf) {
                 if (cache->bufMask & (1u << i)) unbindBuf(i);
@@ -1387,6 +1395,10 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
             const unsigned i = (unsigned)__builtin_ctz(bm);
             bm &= bm - 1u;
             const NMV2MTL4BufBinding &b = table->_buffers[i];
+            if (b.tensor) {
+                nm_v2_cb_retain_fast(ucb, b.tensor->_backingBuffer);
+                [ce useResource:b.tensor->_backingBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            }
             NMV2Buffer *buf = b.cachedBuf;
             if (!buf) {
                 if (cache->bufMask & (1u << i)) {

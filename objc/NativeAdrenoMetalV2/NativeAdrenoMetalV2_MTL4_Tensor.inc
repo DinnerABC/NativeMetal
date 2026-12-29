@@ -229,6 +229,7 @@ static inline NMV2Tensor *nm_v2_mtl4_lookup_tensor_rid(uint64_t rid) {
 @public
     __weak id<MTLDevice> _device;
     __strong NMV2Buffer *_backingBuffer;
+    __strong NMV2Buffer *_airDescriptor;
     __strong id<MTLBuffer> _wrappedBuffer; // non-nil only when buffer-backed
     NSUInteger _bufferOffset;
     NSUInteger _byteSize;
@@ -310,7 +311,29 @@ static inline NMV2Tensor *nm_v2_mtl4_lookup_tensor_rid(uint64_t rid) {
         : nil;
     _dataType = descriptor.dataType;
     _usage = descriptor.usage;
-    _gpuRid = backing.gpuAddress + offset;
+    // A view needs its own identity even if another view shares its VA.
+    // Words 0..1 hold the base GPU address, words 2..9 the byte strides.
+    if (rank > 8 || byteSize > UINT32_MAX) {
+        if (error) *error = nm_v2_tensor_error(MTLTensorErrorInvalidDescriptor, @"Unsupported AIR tensor span");
+        return nil;
+    }
+    _airDescriptor = (NMV2Buffer *)[device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    uint32_t *words = (uint32_t *)_airDescriptor.contents;
+    if (!words || !backing.gpuAddress || !_airDescriptor.gpuAddress) {
+        if (error) *error = nm_v2_tensor_error(MTLTensorErrorInternalError, @"Tensor descriptor allocation failed");
+        return nil;
+    }
+    const uint64_t dataVA = backing.gpuAddress + offset;
+    memset(words, 0, 64);
+    memcpy(words, &dataVA, sizeof(dataVA));
+    for (NSUInteger i = 0; i < rank; ++i) {
+        if ((NSUInteger)strides[i] > UINT32_MAX / elemSize) {
+            if (error) *error = nm_v2_tensor_error(MTLTensorErrorInvalidDescriptor, @"Tensor stride overflow");
+            return nil;
+        }
+        words[2+i] = (uint32_t)(strides[i] * elemSize);
+    }
+    _gpuRid = _airDescriptor.gpuAddress;
     nm_v2_mtl4_register_tensor(_gpuRid, self);
     return self;
 }

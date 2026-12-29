@@ -7931,6 +7931,41 @@ private:
                               AirVal &out) {
         out.type_id = inst.type_id;
 
+        // Tensor resource IDs bind a read-only descriptor. The data VA
+        // includes the offset of a wrapped Metal buffer view.
+        if (name == "air.get_data_pointer_global_tensor.s.i32.global") {
+            if (args.size()!=5 || !args[0].is_ptr || !args[2].is_ptr)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid tensor access");
+            uint64_t rank=0, flags=0, extra=0;
+            if (!args[1].ssa || !eval_const_u64(args[1].ssa,rank) || !rank || rank>8 ||
+                !args[3].ssa || !eval_const_u64(args[3].ssa,flags) || flags!=1 ||
+                !args[4].ssa || !eval_const_u64(args[4].ssa,extra) || extra)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported tensor access layout");
+            uint32_t tid=0;
+            for (;tid<cur_mod_->types.size();++tid)
+                if (cur_mod_->types[tid].kind==TypeKind::Integer && cur_mod_->types[tid].bit_width==32) break;
+            if (tid==cur_mod_->types.size()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"missing tensor index type");
+            auto word = [&](PointerRef ref, unsigned i, AirVal &v) {
+                ref.byte_offset = ref.byte_offset ? nir_iadd_imm(&b_,ref.byte_offset,4*i) : nir_imm_int(&b_,4*i);
+                return lower_load(ref,tid,4,v) && v.ssa;
+            };
+            AirVal lo{},hi{};
+            if (!word(args[0].ptr,0,lo) || !word(args[0].ptr,1,hi)) return false;
+            nir_def *offset=nir_imm_int(&b_,0);
+            for (unsigned i=0;i<rank;++i) {
+                AirVal stride{},coord{};
+                if (!word(args[0].ptr,2+i,stride) || !word(args[2].ptr,i,coord)) return false;
+                offset=nir_iadd(&b_,offset,nir_imul(&b_,stride.ssa,coord.ssa));
+            }
+            out.is_ptr=true;
+            out.ptr.kind=PtrKind::GlobalAddr;
+            out.ptr.global_va=nir_pack_64_2x32_split(&b_,lo.ssa,hi.ssa);
+            out.ptr.byte_offset=offset;
+            out.ptr.address_space=1;
+            out.ptr.access=args[0].ptr.access;
+            return true;
+        }
+
         if (bf16_lowering_enabled()) {
             bool any_bf16 = is_bf16_type(inst.type_id);
             for (size_t i = 0; !any_bf16 && i < args.size(); ++i) {

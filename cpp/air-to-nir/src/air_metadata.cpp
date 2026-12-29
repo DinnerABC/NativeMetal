@@ -145,7 +145,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         std::string key;
         if (!md_is_string(mod, node.operands[i], key)) { ++i; continue; }
         ++i;
-        if (key == "air.buffer") {
+        if (key == "air.buffer" || key == "air.tensor") {
             arg.kind = AirArgKind::Buffer;
         } else if (key == "air.constant") {
             arg.kind = AirArgKind::Buffer;
