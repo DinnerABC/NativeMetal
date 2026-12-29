@@ -13549,7 +13549,8 @@ static inline BOOL nm_v2_f32_bits_eq(float a, float b) {
     return ua == ub;
 }
 
-static constexpr uint32_t kNMV2SamplerLodCacheSize = 4u;
+static constexpr uint32_t kNMV2SamplerLodCacheSize = 8u;
+static_assert((kNMV2SamplerLodCacheSize & (kNMV2SamplerLodCacheSize - 1)) == 0);
 
 @interface NMV2SamplerState : NMV2Object <MTLSamplerState> {
 @public
@@ -13572,7 +13573,7 @@ static constexpr uint32_t kNMV2SamplerLodCacheSize = 4u;
 
 // Metal's set*SamplerState:lodMinClamp:lodMaxClamp:[lodBias:] override the sampler's LOD range for this
 // binding only. Returns `sampler` itself when nothing changes, otherwise caches a re-packed clone in a
-// 4-slot inline cache on the source sampler (inspired by ios-on-switch-lmao clampedSampler cache).
+// bounded inline cache on the source sampler (inspired by ios-on-switch-lmao clampedSampler cache).
 static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, float lodMin, float lodMax,
                                                   const float *lodBias) {
     if (!sampler) return nil;
@@ -13609,6 +13610,7 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
     o->_params = sp;
     o->_hasParams = YES;
     o->_label = src->_label;
+    __attribute__((objc_precise_lifetime)) NMV2SamplerState *victim = nil;
     NMV2_LOCK_RAW(src->_lodCacheLock) {
         const uint32_t n = src->_lodCacheCount;
         for (uint32_t i = 0; i < n; ++i) {
@@ -13624,6 +13626,7 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
         src->_lodCacheMin[slot] = lodMin;
         src->_lodCacheMax[slot] = lodMax;
         src->_lodCacheBias[slot] = bias;
+        victim = src->_lodCacheState[slot]; // defer destruction until after unlock
         src->_lodCacheState[slot] = o;
     }
     return o;
@@ -54186,6 +54189,12 @@ extern "C" BOOL nm_v2_host_test_sampler_bias(id<MTLDevice> dev) {
         sd.mipFilter = MTLSamplerMipFilterLinear;
         NMV2SamplerState *base = (NMV2SamplerState *)[dev newSamplerStateWithDescriptor:sd];
         if (!base || base->_params.lod_bias != 0.f) return NO;
+        id<MTLSamplerState> first = nm_v2_sampler_with_lod(base, 0.f, 8.f, nullptr);
+        for (int i = 1; i < 8; ++i)
+            if (!nm_v2_sampler_with_lod(base, (float)i, 8.f, nullptr)) return NO;
+        if (first != nm_v2_sampler_with_lod(base, 0.f, 8.f, nullptr)) return NO;
+        if (!nm_v2_sampler_with_lod(base, 8.f, 8.f, nullptr) ||
+            first == nm_v2_sampler_with_lod(base, 0.f, 8.f, nullptr)) return NO;
         for (float bias : {-1.25f, 1.5f}) {
             sd.lodBias = bias;
             NMV2SamplerState *state = (NMV2SamplerState *)[dev newSamplerStateWithDescriptor:sd];
