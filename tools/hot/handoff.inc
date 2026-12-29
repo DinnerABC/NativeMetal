@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Offscreen IOSurface. Check handoff ordering only, without publishing to a display.
 if(!mac){
+ memcpy(src.contents,v,sizeof(v));memcpy(rhs.contents,&size,sizeof(size));
  NSDictionary *props=@{(id)kIOSurfaceWidth:@256,(id)kIOSurfaceHeight:@256,
   (id)kIOSurfaceBytesPerRow:@1024,(id)kIOSurfaceBytesPerElement:@4,
   (id)kIOSurfacePixelFormat:@((uint32_t)'BGRA')};

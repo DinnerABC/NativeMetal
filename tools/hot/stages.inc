@@ -109,3 +109,32 @@ printf("Apple deferred sun bad=%d/64 first=%f\n",bad,*(float*)rhs.contents);faul
  }
  printf("Apple HDR + MSAA tonemap bad=%d/768\n",misses);faults+=misses;
 }
+
+// Installed metal5 ignores linkage. Exercise the two real library implementations
+// only on the native Mac and in the isolated candidate process.
+if(mac || hot){
+ auto l=[d newLibraryWithURL:[NSURL fileURLWithPath:@"link.metallib"] error:&err];CHECK(l);
+ auto f=[MTL4LibraryFunctionDescriptor new];f.name=@"checkLink";f.library=l;
+ auto config=[MTL4ComputePipelineDescriptor new];config.computeFunctionDescriptor=f;
+ for(int mode=0;mode<2;mode++){
+  NSString *file=mode?@"libOverride.metallib":@"libUserDylib.metallib";
+  auto library=[compiler newDynamicLibraryWithURL:[NSURL fileURLWithPath:file] error:&err];CHECK(library);
+  auto stage=[MTL4PipelineStageDynamicLinkingDescriptor new];stage.preloadedLibraries=@[library];
+  auto ps=[compiler newComputePipelineStateWithDescriptor:config dynamicLinkingDescriptor:stage compilerTaskOptions:lookup error:&err];CHECK(ps);
+  float *in=(float*)src.contents,*out=(float*)rhs.contents;
+  for(int i=0;i<64;i++){in[4*i]=i/64.f;in[4*i+1]=.25f;in[4*i+2]=.5f;in[4*i+3]=.25f;}
+  memset(out,0xff,1024);
+  [a reset];[cb beginCommandBufferWithAllocator:a];
+  auto enc=[cb computeCommandEncoder];CHECK(enc);
+  [enc setComputePipelineState:ps];[enc setArgumentTable:args];
+  [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+  [enc endEncoding];CHECK(finish());
+  int missed=0;
+  for(int i=0;i<64;i++)for(int k=0;k<4;k++){
+   float y=in[4*i]*.2126f+.25f*.7152f+.5f*.0722f;
+   float want=k==3?mode:mode?y:in[4*i+k];
+   if(!(fabsf(out[4*i+k]-want)<.0005f))missed++;
+  }
+  printf("Apple dynamic mode=%d bad=%d/256 first=%g\n",mode,missed,out[0]);faults+=missed;
+ }
+}

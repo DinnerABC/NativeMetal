@@ -2745,6 +2745,22 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(nullable MTL4CompilerDescriptor *)descriptor;
 @end
 
+static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *stage,
+                                   id<MTLDevice> device, NSError **error) {
+    if (stage.binaryLinkedFunctions.count) {
+        if (error) *error = nm_v2_archive_unavailable(@"Metal 4 binary linked functions unavailable");
+        return false;
+    }
+    for (id library in stage.preloadedLibraries) {
+        if (![library isKindOfClass:[NMV2DynamicLibrary class]] ||
+            [(NMV2DynamicLibrary *)library device] != device) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Incompatible preloaded library");
+            return false;
+        }
+    }
+    return true;
+}
+
 @implementation NMV2MTL4Compiler
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(nullable MTL4CompilerDescriptor *)descriptor {
     self = [super init];
@@ -2781,6 +2797,14 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
                                                           compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                         error:(NSError **)error {
+    return [self newComputePipelineStateWithDescriptor:descriptor
+                         dynamicLinkingDescriptor:nil compilerTaskOptions:compilerTaskOptions error:error];
+}
+
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                        error:(NSError **)error {
     if (!descriptor) return nil;
     auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
         ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
@@ -2800,22 +2824,24 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         cpd.requiredThreadsPerThreadgroup = reqTg;
     }
     cpd.supportIndirectCommandBuffers = (descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
+    if (!nm_validate_stage_link(dynamicLinkingDescriptor, _device, error)) return nil;
+    cpd.preloadedLibraries = dynamicLinkingDescriptor.preloadedLibraries;
+    if (dynamicLinkingDescriptor.maxCallStackDepth)
+        cpd.maxCallStackDepth = dynamicLinkingDescriptor.maxCallStackDepth;
     auto built = [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
     if (built && recording.records) [serializer record:&recording];
     return built;
 }
 
-- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
-                                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
-                                                                        error:(NSError **)error {
-    (void)dynamicLinkingDescriptor;
-    return [self newComputePipelineStateWithDescriptor:descriptor
-                                   compilerTaskOptions:compilerTaskOptions
-                                                 error:error];
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                        compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                      error:(NSError **)error {
+    return [self newRenderPipelineStateWithDescriptor:descriptor
+                         dynamicLinkingDescriptor:nil compilerTaskOptions:compilerTaskOptions error:error];
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                   dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
                                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                       error:(NSError **)error {
     if (![descriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
@@ -2865,19 +2891,19 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
         dst.alphaBlendOperation = src.alphaBlendOperation;
         dst.writeMask = src.writeMask;
     }
+    if (dynamicLinkingDescriptor) {
+        auto vertex = dynamicLinkingDescriptor.vertexLinkingDescriptor;
+        auto fragment = dynamicLinkingDescriptor.fragmentLinkingDescriptor;
+        if (!nm_validate_stage_link(vertex, _device, error) ||
+            !nm_validate_stage_link(fragment, _device, error)) return nil;
+        rpd.vertexPreloadedLibraries = vertex.preloadedLibraries;
+        rpd.fragmentPreloadedLibraries = fragment.preloadedLibraries;
+        if (vertex.maxCallStackDepth) rpd.maxVertexCallStackDepth = vertex.maxCallStackDepth;
+        if (fragment.maxCallStackDepth) rpd.maxFragmentCallStackDepth = fragment.maxCallStackDepth;
+    }
     auto built = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
     if (built && recording.records) [serializer record:&recording];
     return built;
-}
-
-- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                                                   dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
-                                                        compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
-                                                                      error:(NSError **)error {
-    (void)dynamicLinkingDescriptor;
-    return [self newRenderPipelineStateWithDescriptor:descriptor
-                                  compilerTaskOptions:compilerTaskOptions
-                                                error:error];
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor

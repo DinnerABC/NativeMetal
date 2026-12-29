@@ -12,3 +12,8 @@ unzip -jo apple/processing-hdr-images-with-metal.zip 'Renderer/AAPLShaders.metal
 unzip -jo apple/improving-edge-rendering-quality-with-multisample-antialiasing-msaa.zip 'Renderer/AAPLShaderCommon.*' -d tone >/dev/null
 xcrun metal -std=metal4.0 -I tone -c tone.metal -o tone.air
 xcrun metallib tone.air -o tone.metallib
+mkdir -p link
+unzip -jo apple/creating-a-metal-dynamic-library.zip 'Renderer/AAPLUser*' -d link >/dev/null
+xcrun metal -std=metal4.0 -dynamiclib -fvisibility=hidden link/AAPLUserDylib.metal -o libUserDylib.metallib -install_name '@executable_path/libUserDylib.metallib'
+xcrun metal -std=metal4.0 -dynamiclib link/AAPLUserCompiledFunction.metal -o libOverride.metallib -install_name '@executable_path/libOverride.metallib'
+xcrun metal -std=metal4.0 -I link -L. -lUserDylib link.metal -o link.metallib
