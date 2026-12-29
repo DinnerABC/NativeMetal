@@ -119,9 +119,22 @@ int main(int argc, char **argv) { @autoreleasepool {
     for(int j=0;j<8;j++){
         [a reset];[cb beginCommandBufferWithAllocator:a];
         auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        auto cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         for(int i=0;i<64;i++) [q waitForEvent:ev value:j+2];
+        double ns=(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-cpu)/64.;
         REQUIRE(finish(j+3));
+        printf("wait %.2f\n",ns);
         printf("sync %.2f\n",(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1000.);
     }
+    // A duplicate must not consume a later, distinct dependency.
+    auto gate=[d newSharedEvent], done=[d newSharedEvent]; REQUIRE(gate&&done);
+    auto producer=[d newMTL4CommandQueue];REQUIRE(producer);
+    [q waitForEvent:gate value:1];[q waitForEvent:gate value:1];[q waitForEvent:gate value:2];
+    [q signalEvent:done value:1];
+    [producer signalEvent:gate value:1];
+    REQUIRE([gate waitUntilSignaledValue:1 timeoutMS:5000]);
+    bool early=[done waitUntilSignaledValue:1 timeoutMS:20];
+    [producer signalEvent:gate value:2];
+    REQUIRE([done waitUntilSignaledValue:1 timeoutMS:5000] && !early);
     return 0;
 }}
