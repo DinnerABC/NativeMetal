@@ -66,10 +66,14 @@ int main(int argc,char**argv){@autoreleasepool{
   cd.pipelineDataSetSerializer=[d newPipelineDataSetSerializerWithDescriptor:config];
   CHECK(cd.pipelineDataSetSerializer);
  }
+ MTL4CompilerTaskOptions *lookup=nil;
+ if(replay && getenv("NM_TASK_LOOKUP")){
+  lookup=[MTL4CompilerTaskOptions new];lookup.lookupArchives=@[archive,archive];
+ }
  auto compiler=[d newCompilerWithDescriptor:cd error:&err]; CHECK(compiler);
  auto fn=[MTL4LibraryFunctionDescriptor new];fn.library=lib;fn.name=@"hotProbe";
  auto pd=[MTL4ComputePipelineDescriptor new];pd.computeFunctionDescriptor=fn;
- auto pso=replay?[archive newComputePipelineStateWithDescriptor:pd error:&err]:[compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&err];CHECK(pso);
+ auto pso=replay&&!lookup?[archive newComputePipelineStateWithDescriptor:pd error:&err]:[compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:lookup error:&err];CHECK(pso);
  auto q=[d newMTL4CommandQueue];auto cb=[d newCommandBuffer];auto a=[d newCommandAllocator];
  auto buf=[d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
  auto td=[MTL4ArgumentTableDescriptor new];td.maxBufferBindCount=1;

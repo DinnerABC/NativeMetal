@@ -6,7 +6,7 @@
  [args setAddress:src.gpuAddress atIndex:0];[args setAddress:rhs.gpuAddress atIndex:1];
  [args setAddress:buf.gpuAddress atIndex:2];
  fn.name=@"add_arrays";pd.computeFunctionDescriptor=fn;
- auto sum=replay?[archive newComputePipelineStateWithDescriptor:pd error:&err]:[compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&err];CHECK(sum);
+ auto sum=replay&&!lookup?[archive newComputePipelineStateWithDescriptor:pd error:&err]:[compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:lookup error:&err];CHECK(sum);
  auto finish=[&](){
   [cb endCommandBuffer];
   auto sem=dispatch_semaphore_create(0); auto opts=[MTL4CommitOptions new];
@@ -29,7 +29,7 @@
  vs.library=lib;vs.name=@"vertexShader";fs.library=lib;fs.name=@"fragmentShader";
  auto rp=[MTL4RenderPipelineDescriptor new];rp.vertexFunctionDescriptor=vs;rp.fragmentFunctionDescriptor=fs;
  rp.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
- auto pipeline=replay?[archive newRenderPipelineStateWithDescriptor:rp error:&err]:[compiler newRenderPipelineStateWithDescriptor:rp compilerTaskOptions:nil error:&err];CHECK(pipeline);
+ auto pipeline=replay&&!lookup?[archive newRenderPipelineStateWithDescriptor:rp error:&err]:[compiler newRenderPipelineStateWithDescriptor:rp compilerTaskOptions:lookup error:&err];CHECK(pipeline);
  auto desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:256 height:256 mipmapped:NO];
  desc.storageMode=MTLStorageModePrivate;desc.usage=MTLTextureUsageRenderTarget;
  auto dst=[d newTextureWithDescriptor:desc];CHECK(dst);

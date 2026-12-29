@@ -2781,11 +2781,11 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
                                                           compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                         error:(NSError **)error {
-    (void)compilerTaskOptions;
     if (!descriptor) return nil;
     auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
         ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
-    NMArchiveScope recording(serializer && serializer->_binaries);
+    NMArchiveScope recording(serializer && serializer->_binaries, nil,
+                             nm_task_tables(compilerTaskOptions, _device));
     id<MTLFunction> fn = nm_v2_mtl4_resolve_function(descriptor.computeFunctionDescriptor, error);
     if (!fn) return nil;
     MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
@@ -2818,14 +2818,14 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
                                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                       error:(NSError **)error {
-    (void)compilerTaskOptions;
     if (![descriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
         return nil;
     }
     auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
         ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
-    NMArchiveScope recording(serializer && serializer->_binaries);
+    NMArchiveScope recording(serializer && serializer->_binaries, nil,
+                             nm_task_tables(compilerTaskOptions, _device));
     MTL4RenderPipelineDescriptor *d4 = (MTL4RenderPipelineDescriptor *)descriptor;
     id<MTLFunction> vs = nm_v2_mtl4_resolve_function(d4.vertexFunctionDescriptor, error);
     if (!vs) return nil;

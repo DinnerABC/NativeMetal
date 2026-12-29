@@ -78,11 +78,15 @@ static constexpr NSUInteger kNMArchiveLimit = 256u << 20;
     NSDictionary *_data;
     id<MTL4Compiler> _compiler;
 }
+- (NSDictionary *)shaderTableForDevice:(id<MTLDevice>)device;
 @property (nullable,copy,atomic) NSString *label;
 - (instancetype)initWithDevice:(id<MTLDevice>)device url:(NSURL *)url error:(NSError **)error;
 @end
 
 @implementation NMV2MTL4Archive
+- (NSDictionary *)shaderTableForDevice:(id<MTLDevice>)device {
+    return _compiler.device == device ? _data[@"shaders"] : nil;
+}
 - (instancetype)initWithDevice:(id<MTLDevice>)device url:(NSURL *)url error:(NSError **)error {
     self = [super init]; if (!self) return nil;
     if (error) *error = nm_v2_archive_unavailable(@"Invalid, incompatible or corrupt Metal 4 archive");
@@ -133,3 +137,16 @@ static constexpr NSUInteger kNMArchiveLimit = 256u << 20;
     return nil;
 }
 @end
+
+static NSArray<NSDictionary *> *nm_task_tables(MTL4CompilerTaskOptions *options, id<MTLDevice> device) {
+    if (!options) return nil;
+    NSArray *archives = options.lookupArchives;
+    if (!archives.count) return nil;
+    NSMutableArray *tables = [NSMutableArray arrayWithCapacity:archives.count];
+    for (id entry in archives) {
+        if (![entry isKindOfClass:[NMV2MTL4Archive class]]) continue;
+        NSDictionary *table = [(NMV2MTL4Archive *)entry shaderTableForDevice:device];
+        if (table) [tables addObject:table];
+    }
+    return tables;
+}

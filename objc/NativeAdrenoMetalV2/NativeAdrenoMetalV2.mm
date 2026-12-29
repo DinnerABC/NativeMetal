@@ -540,9 +540,10 @@ struct NMArchiveScope {
     NSDictionary *source;
     NSMutableDictionary *records;
     NSString *pipeline;
-    explicit NMArchiveScope(bool capture, NSDictionary *input = nil)
-        : previous(nmArchive), source(input), records(capture ? [NSMutableDictionary new] : nil), pipeline(nil) {
-        nmArchive = (capture || input) ? this : previous;
+    NSArray<NSDictionary *> *lookups;
+    explicit NMArchiveScope(bool capture, NSDictionary *input = nil, NSArray<NSDictionary *> *tables = nil)
+        : previous(nmArchive), source(input), records(capture ? [NSMutableDictionary new] : nil), pipeline(nil), lookups(tables) {
+        nmArchive = (capture || input || tables.count) ? this : previous;
     }
     ~NMArchiveScope() { nmArchive = previous; }
     bool accepts(NSString *key) {
@@ -23007,6 +23008,23 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             cacheHit = true;
             ast = NM_AIR_OK;
             if (nm_v2_log_cache_enabled()) fprintf(stderr,"NM archive IR3 hit %.16s\n",cacheKey.hex);
+        }
+        // Task options are advisory, unlike new*PipelineState on an archive.
+        if (!cacheHit && haveKey && nmArchive && nmArchive->lookups.count) {
+            NSString *name = [NSString stringWithUTF8String:cacheKey.hex];
+            NSUInteger index = 0;
+            for (NSDictionary *table in nmArchive->lookups) {
+                NSData *blob = table[name];
+                if (blob && nm_air_cache_restore((const uint8_t *)blob.bytes, blob.length,
+                        cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                    cacheHit = true;
+                    ast = NM_AIR_OK;
+                    if (nm_v2_log_cache_enabled())
+                        fprintf(stderr,"NM task archive hit index=%lu %.16s\n",(unsigned long)index,cacheKey.hex);
+                    break;
+                }
+                ++index;
+            }
         }
         if (!cacheHit && haveKey && cacheDir) {
             if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,

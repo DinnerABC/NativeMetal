@@ -4,7 +4,7 @@ auto makePSO=[&](NSString *file,NSString *name){
  auto l=[d newLibraryWithURL:[NSURL fileURLWithPath:file] error:&error];
  auto f=[MTL4LibraryFunctionDescriptor new];f.name=name;f.library=l;
  auto desc=[MTL4ComputePipelineDescriptor new];desc.computeFunctionDescriptor=f;
- auto ps=l?[compiler newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil error:&error]:nil;
+ auto ps=l?[compiler newComputePipelineStateWithDescriptor:desc compilerTaskOptions:lookup error:&error]:nil;
  if(!ps)NSLog(@"%@ %@",name,error);
  return ps;
 };
