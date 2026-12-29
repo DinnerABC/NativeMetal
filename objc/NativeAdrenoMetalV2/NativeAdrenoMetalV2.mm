@@ -51550,13 +51550,38 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
-            NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
-            if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
-                nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
-                                fsFn->_name.UTF8String ?: "", pipelineSamples,
-                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
-                return nil;
+            // Reuse only ordinary library entries. Linked functions, mutable
+            // specialization metadata and archive lookups need their own resolution.
+            NMV2Library *owner = fsFn->_parentLibrary;
+            NSString *key = nil;
+            if (needSampleClone && owner && fsFn->_metallibData.length &&
+                !fsFn->_isStitched && !fsFn->_constantValuesSnapshot && !fsFn->_specializedName &&
+                !fsFn->_options && !fsFn->_uboSpecCount && !fsFn->_glirData &&
+                !fsResolvedLinked.count && !fsMissingLinked && !descriptor.fragmentLinkedFunctions &&
+                !fsPreloaded.count && !fsFn->_dependentLibraries.count &&
+                (!nmArchive || (!nmArchive->source && !nmArchive->lookups.count))) {
+                uint32_t flags = nm_v2_air_compile_flags(nm_v2_state_chip_id(st), fsFn->_device, YES, pipelineSamples);
+                key = [NSString stringWithFormat:@"msaa/%u/%u/%@",pipelineSamples,flags,fsFn->_name];
+            }
+            NMV2Function *specializedFs = key ? [owner _newCachedSpecializedFunctionForKey:key] : nil;
+            if (specializedFs) {
+#if NM_V2_HAS_AIR_CACHE
+                if (nmArchive && specializedFs->_hasAirCacheKey)
+                    nmArchive->save(specializedFs->_airCacheKey, &specializedFs->_airCompiled);
+#endif
+            } else {
+                specializedFs = nm_v2_clone_function_for_compile(fsFn);
+                if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+                                                   NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
+                    nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
+                                    fsFn->_name.UTF8String ?: "", pipelineSamples,
+                                    (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                    return nil;
+                }
+                if (key && specializedFs->_hasAirCompiled) {
+                    [owner _storeCachedSpecializedFunction:specializedFs forKey:key];
+                    specializedFs = nm_v2_clone_compiled_function(specializedFs);
+                }
             }
             fsFn = specializedFs;
         } else if (fsHasAirSource) {

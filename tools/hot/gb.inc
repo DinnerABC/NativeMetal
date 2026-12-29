@@ -97,6 +97,15 @@ if(mac||hot){
   col.sourceRGBBlendFactor=MTLBlendFactorSourceAlpha;col.destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
   col.sourceAlphaBlendFactor=MTLBlendFactorOne;col.destinationAlphaBlendFactor=MTLBlendFactorZero;
   auto p=[compiler newRenderPipelineStateWithDescriptor:draw compilerTaskOptions:nil error:&err];CHECK(p);
+  if(hot&&!replay){
+   uint64_t us[15];
+   for(auto &t:us)@autoreleasepool{
+    auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    auto state=[compiler newRenderPipelineStateWithDescriptor:draw compilerTaskOptions:nil error:&err];CHECK(state);
+    t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
+   }
+   std::sort(us,us+15);printf("MSAA cached samples=%d p50_us=%.2f p93_us=%.2f\n",samples,us[7]/1e3,us[13]/1e3);
+  }
   auto passMS=[MTL4RenderPassDescriptor new];color(passMS,0,ms,MTLClearColorMake(.25,.5,0,1));
   passMS.colorAttachments[0].resolveTexture=rt[0];passMS.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
   [a reset];[cb beginCommandBufferWithAllocator:a];
