@@ -442,10 +442,17 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
     if (![jsonObj isKindOfClass:[NSDictionary class]]) return nil;
     NSDictionary *pkg = jsonObj[@"mtlpackage"];
     if (![pkg isKindOfClass:[NSDictionary class]]) return nil;
-    if (![pkg[@"pkgtype"] isEqualToString:@"MLLibrary"]) return nil;
+    if (![pkg[@"pkgtype"] isEqual:@"MLLibrary"] ||
+        ![pkg[@"content"] isKindOfClass:[NSDictionary class]] ||
+        ![pkg[@"version"] isKindOfClass:[NSDictionary class]] ||
+        ![pkg[@"version"][@"major"] isEqual:@1]) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unknown ML package type or version");
+        return nil;
+    }
 
     NSString *mpsPkgName = pkg[@"content"][@"mpspkgname"];
-    if (![mpsPkgName isKindOfClass:[NSString class]] || mpsPkgName.length == 0u) {
+    if (![mpsPkgName isKindOfClass:[NSString class]] || ![mpsPkgName.pathExtension isEqual:@"mpsgraphpackage"] ||
+        ![mpsPkgName.lastPathComponent isEqual:mpsPkgName]) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MLLibrary manifest missing mpspkgname");
         return nil;
     }
@@ -467,7 +474,16 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         }
     }
 
+    if (![modelFile.pathExtension isEqual:@"mpsgraph"] || ![modelFile.lastPathComponent isEqual:modelFile]) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid MPSGraph model filename");
+        return nil;
+    }
     NSURL *modelURL = [mpsDir URLByAppendingPathComponent:modelFile];
+    if (![modelURL.URLByResolvingSymlinksInPath.path.stringByDeletingLastPathComponent
+          isEqual:[url.URLByResolvingSymlinksInPath.path stringByAppendingPathComponent:mpsPkgName]]) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Unexpected ML package model location");
+        return nil;
+    }
     NSData *modelData = [NSData dataWithContentsOfURL:modelURL];
     if (!modelData || modelData.length == 0u) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MLLibrary missing .mpsgraph payload");
@@ -475,10 +491,29 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
     }
 
     NMV2MLOpKind opKind = NM_V2_ML_OP_UNKNOWN;
-    if (nm_v2_bytes_contains(modelData, "matmul")) opKind = NM_V2_ML_OP_MATMUL;
-    else if (nm_v2_bytes_contains(modelData, "relu")) opKind = NM_V2_ML_OP_RELU;
-    else if (nm_v2_bytes_contains(modelData, "add")) opKind = NM_V2_ML_OP_ADD;
-    else if (nm_v2_bytes_contains(modelData, "mul")) opKind = NM_V2_ML_OP_MUL;
+    // Match complete operation names in the MLIR string table. Substrings
+    // such as "mul" in "matmul" or "add" in an argument name are ambiguous.
+    const auto *bytes = static_cast<const uint8_t *>(modelData.bytes);
+    auto isName = [](uint8_t c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    unsigned operations = 0;
+    for (size_t i = 0; i < modelData.length;) {
+        if (!isName(bytes[i])) { ++i; continue; }
+        size_t start = i++;
+        while (i < modelData.length && isName(bytes[i])) ++i;
+        auto matches = [&](const char *name) {
+            return i - start == strlen(name) && !memcmp(bytes + start, name, i - start);
+        };
+        if (matches("matmul")) opKind = NM_V2_ML_OP_MATMUL;
+        else if (matches("relu")) opKind = NM_V2_ML_OP_RELU;
+        else if (matches("add")) opKind = NM_V2_ML_OP_ADD;
+        else if (matches("mul")) opKind = NM_V2_ML_OP_MUL;
+        else continue;
+        ++operations;
+    }
+    if (operations != 1) opKind = NM_V2_ML_OP_UNKNOWN;
 
     if (opKind == NM_V2_ML_OP_UNKNOWN) {
         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unsupported MPSGraph op in MLLibrary package");
@@ -902,7 +937,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
 - (instancetype)initWithDevice:(id<MTLDevice>)device commandBuffer:(NMV2MTL4CommandBuffer *)cb4;
 @end
 
-// Forward declaration for CB ML dispatch vector helper (defined after NMV2MTL4CommandBuffer)
+// Forward declaration for the ordered ML segment helper (defined after NMV2MTL4CommandBuffer)
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d);
 
 @implementation NMV2MTL4MachineLearningCommandEncoder

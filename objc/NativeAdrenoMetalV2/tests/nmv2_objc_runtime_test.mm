@@ -9485,6 +9485,12 @@ static void test_metal4_ml_pipeline_and_encoder_e2e(id<MTLDevice> dev) {
     assert([plist writeToFile:[mpsDir stringByAppendingPathComponent:@"manifest.plist"]
                    atomically:YES encoding:NSUTF8StringEncoding error:&err]);
     NSString *mpsBody = @"MLIR20.0.0git mps builtin module func matmul return mps.arg0 inputA mps.arg1 inputB mps.output0 output main";
+    for (NSString *invalid in @[@"func matmul relu return", @"func my_address return", @"func matmul_bias return"]) {
+        assert([invalid writeToFile:[mpsDir stringByAppendingPathComponent:@"model_0.mpsgraph"]
+                         atomically:YES encoding:NSUTF8StringEncoding error:&err]);
+        NSError *bad = nil;
+        assert(![dev newLibraryWithURL:[NSURL fileURLWithPath:tmpRoot] error:&bad] && bad);
+    }
     assert([mpsBody writeToFile:[mpsDir stringByAppendingPathComponent:@"model_0.mpsgraph"]
                      atomically:YES encoding:NSUTF8StringEncoding error:&err]);
 
