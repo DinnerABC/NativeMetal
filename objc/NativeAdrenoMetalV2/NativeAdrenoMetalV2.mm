@@ -14770,9 +14770,9 @@ struct NMV2SingleSampleResolveCopy {
 };
 
 @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+@public
     id<MTLRasterizationRateMap> _rateAttachment;
     NSMutableArray<id<MTLBuffer>> *_icbResources;
-@public
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
     NMV2DepthStencilState *_depthStencil;
