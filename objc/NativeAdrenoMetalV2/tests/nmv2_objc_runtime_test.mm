@@ -8928,6 +8928,18 @@ static void test_metal4_compute_and_counter_fences(id<MTLDevice> dev) {
     MTL4BufferRange outRange = { outBuf.gpuAddress, sizeof(MTL4TimestampHeapEntry) };
     [cb4 resolveCounterHeap:ch withRange:NSMakeRange(0, 1) intoBuffer:outRange waitFence:fBlit updateFence:fCounter];
     assert(nm_v2_test_mtl4_fence_last_signal_stages(fCounter) == nm_v2_test_mtl4_fence_last_signal_stages(fBlit));
+    id<MTLFence> fML = [dev newFence];
+    id<MTL4MachineLearningCommandEncoder> ml = [cb4 machineLearningCommandEncoder];
+    assert(ml && fML);
+    [ml waitForFence:fCounter beforeEncoderStages:MTLStageMachineLearning];
+    [ml barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageMachineLearning
+              visibilityOptions:MTL4VisibilityOptionDevice];
+    [ml updateFence:fML afterEncoderStages:MTLStageMachineLearning];
+    [ml endEncoding];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fML) == nm_v2_test_mtl4_fence_last_signal_stages(fBlit));
+    id<MTLFence> unused = [dev newFence];
+    [ml updateFence:unused afterEncoderStages:MTLStageMachineLearning];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(unused) == 0u);
     [cb4 endCommandBuffer];
 
     printf("PASS: Metal 4 compute encoder and counter-heap fence synchronization\n");

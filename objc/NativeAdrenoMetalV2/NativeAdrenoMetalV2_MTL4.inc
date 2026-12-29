@@ -2260,6 +2260,25 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
 
+// ML runs as an ordered CPU/DSP segment. Its completion is guaranteed by
+// the segment executor. Flush the adjacent GPU batch, including non-SP caches.
+// Use the transfer domain for ML fences to avoid compute-only shortcuts.
+static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL update) {
+    if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cb4->_underlyingCB;
+    if (fence && nm_v2_mtl4_emit_fence_sync(cb, fence, update, MTLStageMachineLearning,
+                                            NM_V2_STAGE_BLIT)) return;
+    const int32_t rc = (!fence && cb->_batch) ? nm_v2_batch_barrier(cb->_batch, 1u, 1u)
+                                             : NM_V2_ERR_INVALID_ARG;
+    if (rc == NM_V2_OK) {
+        cb->_hasGpuCommands = YES;
+    } else {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(rc, @"Metal 4 ML synchronization failed");
+        }
+    }
+}
+
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d) {
     if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
     // Seal prior GPU work and retain the bindings in the command segment.

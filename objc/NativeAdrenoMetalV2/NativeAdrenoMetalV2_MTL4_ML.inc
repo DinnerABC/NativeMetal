@@ -1022,6 +1022,8 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
 // Forward declaration for the ordered ML segment helper (defined after NMV2MTL4CommandBuffer)
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d);
 
+static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL update);
+
 @implementation NMV2MTL4MachineLearningCommandEncoder
 - (instancetype)initWithDevice:(id<MTLDevice>)device commandBuffer:(NMV2MTL4CommandBuffer *)cb4 {
     self = [super init];
@@ -1039,16 +1041,23 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+    (void)visibilityOptions;
+    if (!_ended && afterStages && beforeStages) nm_v2_ml_sync(_cb4, nil, NO);
 }
 - (void)barrierAfterStages:(MTLStages)afterStages beforeQueueStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+    (void)visibilityOptions;
+    if (!_ended && afterStages && beforeStages) nm_v2_ml_sync(_cb4, nil, NO);
 }
 - (void)barrierAfterEncoderStages:(MTLStages)afterStages beforeEncoderStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+    (void)visibilityOptions;
+    if (!_ended && afterStages && beforeStages) nm_v2_ml_sync(_cb4, nil, NO);
 }
-- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages { (void)fence; (void)stages; }
-- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages { (void)fence; (void)stages; }
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
+    if (!_ended && fence && stages) nm_v2_ml_sync(_cb4, fence, YES);
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
+    if (!_ended && fence && stages) nm_v2_ml_sync(_cb4, fence, NO);
+}
 
 - (void)setPipelineState:(id<MTL4MachineLearningPipelineState>)pipelineState {
     if (_ended) return;

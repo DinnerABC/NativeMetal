@@ -170,10 +170,14 @@ static bool run_matmul_case(id<MTLDevice> dev,
         [alloc reset];
         uint64_t t0 = now_ns();
         [cb4 beginCommandBufferWithAllocator:alloc];
+        id<MTLFence> ready = mixed ? [dev newFence] : nil;
+        id<MTLFence> done = mixed ? [dev newFence] : nil;
         if (mixed) {
+            if (!ready || !done) return false;
             id<MTL4ComputeCommandEncoder> pre = [cb4 computeCommandEncoder];
             [pre copyFromTensor:tA sourceOrigin:eOrig0 sourceDimensions:tA.dimensions
                        toTensor:input destinationOrigin:eOrig0 destinationDimensions:input.dimensions];
+            [pre updateFence:ready afterEncoderStages:MTLStageBlit];
             [pre endEncoding];
         }
         id<MTL4MachineLearningCommandEncoder> mlEnc = [cb4 machineLearningCommandEncoder];
@@ -181,14 +185,17 @@ static bool run_matmul_case(id<MTLDevice> dev,
             fprintf(stderr, "machineLearningCommandEncoder returned nil\n");
             return false;
         }
+        if (mixed) [mlEnc waitForFence:ready beforeEncoderStages:MTLStageMachineLearning];
         if (mixed) [mlEnc barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageMachineLearning
                                   visibilityOptions:MTL4VisibilityOptionDevice];
         [mlEnc setPipelineState:pso];
         [mlEnc setArgumentTable:at];
         [mlEnc dispatchNetworkWithIntermediatesHeap:heap];
+        if (mixed) [mlEnc updateFence:done afterEncoderStages:MTLStageMachineLearning];
         [mlEnc endEncoding];
         if (mixed) {
             id<MTL4ComputeCommandEncoder> copy = [cb4 computeCommandEncoder];
+            [copy waitForFence:done beforeEncoderStages:MTLStageBlit];
             [copy barrierAfterQueueStages:MTLStageMachineLearning beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
             [copy copyFromTensor:tY sourceOrigin:eOrig0 sourceDimensions:tY.dimensions
                        toTensor:output destinationOrigin:eOrig0 destinationDimensions:output.dimensions];
