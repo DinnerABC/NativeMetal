@@ -42143,6 +42143,44 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     return [self _flushDrawStateAndCommitDraw:nullptr];
 }
 
+- (void)_commitRateMappedDraw:(const NMV2DrawTail *)drawTail {
+    // Opt-in, single viewport, full-screen direct/indexed draws. Each
+    // physical tile gets its own affine viewport and disjoint scissor.
+    NMRateMap *map = (NMRateMap *)_rateAttachment;
+    const auto vp = _slots->viewports[0];
+    const auto sc = _slots->scissors[0];
+    auto phys = [map physicalSizeForLayer:0];
+    if (_viewportCount != 1 || _scissorCount != 1 || sc.x || sc.y ||
+        sc.width < map.screenSize.width || sc.height < map.screenSize.height ||
+        phys.width > _renderWidth || phys.height > _renderHeight) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported rate-map viewport or attachment"];
+        return;
+    }
+    for (NSUInteger y = 0; y < phys.height; y += 32) {
+        for (NSUInteger x = 0; x < phys.width; x += 32) {
+            const auto *u = map->_axes[0] + 2 + x / 32;
+            const auto *v = map->_axes[1] + 2 + y / 32;
+            NSUInteger w = std::min<NSUInteger>(32, phys.width - x);
+            NSUInteger h = std::min<NSUInteger>(32, phys.height - y);
+            double sx = w / (u[1] - u[0]);
+            double sy = h / (v[1] - v[0]);
+            [self setViewport:MTLViewport{x + (vp.originX - u[0]) * sx, y + (vp.originY - v[0]) * sy,
+                vp.width * sx, vp.height * sy, vp.znear, vp.zfar}];
+            [self setScissorRect:MTLScissorRect{x, y, w, h}];
+            if (![self _flushDrawStateAndCommitDraw:drawTail]) {
+                [self setViewport:vp];
+                [self setScissorRect:sc];
+                return;
+            }
+            _hasDrawnInPass = YES;
+            _cmdBuf->_diagDrawCount++;
+            _cmdBuf->_hasGpuCommands = YES;
+        }
+    }
+    [self setViewport:vp];
+    [self setScissorRect:sc];
+}
+
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount
@@ -42161,34 +42199,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
-    if(_rateAttachment) {
-        // Opt-in, single viewport, full-screen direct draws only. Each
-        // physical tile gets its own affine viewport and disjoint scissor.
-        NMRateMap *map=(NMRateMap *)_rateAttachment;
-        const auto vp=_slots->viewports[0];
-        const auto sc=_slots->scissors[0];
-        auto phys=[map physicalSizeForLayer:0];
-        if(_viewportCount!=1 || _scissorCount!=1 || sc.x || sc.y ||
-           sc.width<map.screenSize.width || sc.height<map.screenSize.height ||
-           phys.width>_renderWidth || phys.height>_renderHeight) {
-            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported rate-map viewport or attachment"];
-            return;
-        }
-        for(NSUInteger y=0;y<phys.height;y+=32) for(NSUInteger x=0;x<phys.width;x+=32) {
-            const auto *u=map->_axes[0]+2+x/32,*v=map->_axes[1]+2+y/32;
-            NSUInteger w=std::min<NSUInteger>(32,phys.width-x),h=std::min<NSUInteger>(32,phys.height-y);
-            double sx=w/(u[1]-u[0]),sy=h/(v[1]-v[0]);
-            [self setViewport:MTLViewport{x+(vp.originX-u[0])*sx,y+(vp.originY-v[0])*sy,
-                vp.width*sx,vp.height*sy,vp.znear,vp.zfar}];
-            [self setScissorRect:MTLScissorRect{x,y,w,h}];
-            if(![self _flushDrawStateAndCommitDraw:&drawTail]) {
-                [self setViewport:vp]; [self setScissorRect:sc]; return;
-            }
-            _hasDrawnInPass=YES;
-            _cmdBuf->_diagDrawCount++;
-            _cmdBuf->_hasGpuCommands=YES;
-        }
-        [self setViewport:vp]; [self setScissorRect:sc];
+    if (_rateAttachment) {
+        [self _commitRateMappedDraw:&drawTail];
         return;
     }
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
@@ -42302,7 +42314,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          _pipeline->_fsReflectedSlotMask[2] | _pipeline->_fsReflectedSlotMask[3]) == 0ULL &&
         _pipeline->_fsInlineSamplerCount == 0u && _pipeline->_fsArgbufTpPtrCount == 0u &&
         _pipeline->_fsFbFetchMask == 0u;
-    if (!nm_v2_disable_multi_draw() && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
+    if (!nm_v2_disable_multi_draw() && !_rateAttachment && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
         _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
         !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
         !_depthBiasDirty && !_depthStencilDirty &&
@@ -42401,6 +42413,10 @@ regularIndexed:
     drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
     drawTail.draw_prim_restart_flags = prFlags;
     drawTail.draw_prim_restart_index = _primitiveRestartIndex;
+    if (_rateAttachment) {
+        [self _commitRateMappedDraw:&drawTail];
+        return;
+    }
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;

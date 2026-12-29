@@ -9604,6 +9604,176 @@ static void test_metal4_ml_pipeline_and_encoder_e2e(id<MTLDevice> dev) {
     [fm removeItemAtPath:tmpRoot error:nil];
     printf("PASS: Metal 4 MLLibrary (.mtlpackage), MTL4MachineLearningPipelineState, and MTL4MachineLearningCommandEncoder E2E\n");
 }
+
+static void test_metal4_rate_map_invariants(id<MTLDevice> dev) {
+    const char *prevEnc = getenv("NM_V2_TEST_ENCODERS");
+    std::string savedEnc = prevEnc ? prevEnc : "";
+    setenv("NM_V2_TEST_ENCODERS", "1", 1);
+
+    const NSUInteger widths[] = {512, 768, 1024, 1920};
+    const NSUInteger expectedPhys[] = {360, 536, 689, 1264};
+    const float quality[5] = {0.3f, 0.6f, 1.0f, 0.6f, 0.3f};
+    for (size_t wi = 0; wi < 4; ++wi) {
+        const NSUInteger w = widths[wi];
+        auto layer = [[MTLRasterizationRateLayerDescriptor alloc]
+            initWithSampleCount:MTLSizeMake(5, 5, 1)
+                     horizontal:quality
+                       vertical:quality];
+        auto desc = [MTLRasterizationRateMapDescriptor
+            rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(w, w, 1)
+                                                   layer:layer];
+        id<MTLRasterizationRateMap> map = [dev newRasterizationRateMapWithDescriptor:desc];
+        assert(map != nil);
+        MTLSize phys = [map physicalSizeForLayer:0];
+        assert(phys.width == expectedPhys[wi] && phys.height == expectedPhys[wi]);
+
+        auto paramInfo = map.parameterBufferSizeAndAlign;
+        assert(paramInfo.size > 0 && paramInfo.align == 16);
+        id<MTLBuffer> pbuf = [dev newBufferWithLength:paramInfo.size options:MTLResourceStorageModeShared];
+        assert(pbuf != nil);
+        [map copyParameterDataToBuffer:pbuf offset:0];
+
+        float prevPhysX = -1.0f;
+        for (NSUInteger i = 0; i < w; ++i) {
+            MTLCoordinate2D pt = {(float)i + 0.5f, (float)(w - i) - 0.5f};
+            MTLCoordinate2D p = [map mapScreenToPhysicalCoordinates:pt forLayer:0];
+            MTLCoordinate2D back = [map mapPhysicalToScreenCoordinates:p forLayer:0];
+            assert(p.x >= prevPhysX);
+            prevPhysX = p.x;
+            assert(fabsf(back.x - pt.x) < 1e-3f && fabsf(back.y - pt.y) < 1e-3f);
+        }
+
+        // Verify conservative rate invariant: physical_tile_width / logical_step >= requested_rate
+        auto rateAt = [&](double x) {
+            double f = fmin(4.0, fmax(0.0, x * 4.0 / (double)w));
+            size_t a = (size_t)f, b = a + 1 < 5 ? a + 1 : a;
+            return (double)quality[a] + ((double)quality[b] - (double)quality[a]) * (f - (double)a);
+        };
+        for (NSUInteger px = 0; px < phys.width; px += 32) {
+            NSUInteger pw = std::min<NSUInteger>(32, phys.width - px);
+            double s0 = [map mapPhysicalToScreenCoordinates:MTLCoordinate2D{(float)px, 0.f} forLayer:0].x;
+            double s1 = [map mapPhysicalToScreenCoordinates:MTLCoordinate2D{(float)(px + pw), 0.f} forLayer:0].x;
+            double actualRate = (double)pw / (s1 - s0);
+            assert(actualRate + 1e-5 >= rateAt(s0 + 0.5));
+            assert(actualRate + 1e-5 >= rateAt(s1 - 0.5));
+        }
+    }
+
+    if (prevEnc) setenv("NM_V2_TEST_ENCODERS", savedEnc.c_str(), 1);
+    else unsetenv("NM_V2_TEST_ENCODERS");
+    printf("PASS: Metal 4 NMRateMap invariants (512/768/1024/1920 monotonicity, roundtrip, conservative rate)\n");
+}
+
+static void test_metal4_ml_fp16_prewarm_and_fallback(id<MTLDevice> dev) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"nmv2-fp16-pkg-%u.mtlpackage", arc4random()]];
+    NSString *mpsDir = [tmpRoot stringByAppendingPathComponent:@"library.mpsgraphpackage"];
+    NSError *err = nil;
+    assert([fm createDirectoryAtPath:mpsDir withIntermediateDirectories:YES attributes:nil error:&err]);
+    NSString *manifestJson = @"{\"mtlpackage\":{\"version\":{\"major\":1,\"minor\":0,\"patch\":0},\"pkgtype\":\"MLLibrary\",\"content\":{\"mpspkgname\":\"library.mpsgraphpackage\"}}}";
+    assert([manifestJson writeToFile:[tmpRoot stringByAppendingPathComponent:@"manifest.json"]
+                          atomically:YES encoding:NSUTF8StringEncoding error:&err]);
+    NSString *plist = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Package Version</key><dict><key>6.0.10</key><dict><key>Original</key><string>model_0.mpsgraph</string></dict></dict></dict></plist>";
+    assert([plist writeToFile:[mpsDir stringByAppendingPathComponent:@"manifest.plist"]
+                   atomically:YES encoding:NSUTF8StringEncoding error:&err]);
+    NSString *mpsBody = @"MLIR20.0.0git mps builtin module func matmul return tensor<*xf16> mps.arg0 inputA mps.arg1 inputB mps.output0 output main";
+    assert([mpsBody writeToFile:[mpsDir stringByAppendingPathComponent:@"model_0.mpsgraph"]
+                     atomically:YES encoding:NSUTF8StringEncoding error:&err]);
+
+    const char *prevPw = getenv("NM_MTL4_HMX_PREWARM");
+    std::string savedPw = prevPw ? prevPw : "";
+    setenv("NM_MTL4_HMX_PREWARM", "1", 1);
+
+    id<MTLLibrary> mlLib = [dev newLibraryWithURL:[NSURL fileURLWithPath:tmpRoot] error:&err];
+    assert(mlLib != nil && err == nil);
+    MTL4LibraryFunctionDescriptor *lfd = [MTL4LibraryFunctionDescriptor new];
+    lfd.library = mlLib;
+    lfd.name = @"main";
+    MTL4MachineLearningPipelineDescriptor *mlDesc = [MTL4MachineLearningPipelineDescriptor new];
+    mlDesc.machineLearningFunctionDescriptor = lfd;
+    const NSInteger M = 32, N = 64, K = 64;
+    NSInteger dimsA[2] = {K, M}, dimsB[2] = {N, K}, dimsY[2] = {N, M};
+    [mlDesc setInputDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:dimsA] atBufferIndex:0];
+    [mlDesc setInputDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:dimsB] atBufferIndex:1];
+
+    id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+    assert(comp != nil && err == nil);
+    id<MTL4MachineLearningPipelineState> pso = [comp newMachineLearningPipelineStateWithDescriptor:mlDesc error:&err];
+    assert(pso != nil && err == nil);
+    id<MTLTensorBinding> outB = (id<MTLTensorBinding>)pso.reflection.bindings[2];
+    assert(outB.tensorDataType == MTLTensorDataTypeFloat16);
+
+    MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+    td.dataType = MTLTensorDataTypeFloat16;
+    td.usage = MTLTensorUsageMachineLearning;
+    td.resourceOptions = MTLResourceStorageModeShared;
+    td.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dimsA];
+    id<MTLTensor> tA = [dev newTensorWithDescriptor:td error:&err];
+    td.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dimsB];
+    id<MTLTensor> tB = [dev newTensorWithDescriptor:td error:&err];
+    td.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dimsY];
+    id<MTLTensor> tY = [dev newTensorWithDescriptor:td error:&err];
+    assert(tA && tB && tY);
+
+    auto f32ToF16 = [](float f) -> uint16_t { __fp16 h = (__fp16)f; uint16_t b; memcpy(&b, &h, 2); return b; };
+    auto f16ToF32 = [](uint16_t b) -> float { __fp16 h; memcpy(&h, &b, 2); return (float)h; };
+    std::vector<uint16_t> hA((size_t)(M * K)), hB((size_t)(K * N)), hY((size_t)(M * N));
+    for (size_t i = 0; i < hA.size(); ++i) hA[i] = f32ToF16(((int)(i % 7) - 3) * 0.125f);
+    for (size_t i = 0; i < hB.size(); ++i) hB[i] = f32ToF16(((int)(i % 5) - 2) * 0.125f);
+
+    NSInteger orig0[2] = {0, 0}, strA[2] = {1, K}, strB[2] = {1, N}, strY[2] = {1, N};
+    MTLTensorExtents *eOrig0 = [[MTLTensorExtents alloc] initWithRank:2 values:orig0];
+    [tA replaceSliceOrigin:eOrig0 sliceDimensions:tA.dimensions withBytes:hA.data()
+                   strides:[[MTLTensorExtents alloc] initWithRank:2 values:strA]];
+    [tB replaceSliceOrigin:eOrig0 sliceDimensions:tB.dimensions withBytes:hB.data()
+                   strides:[[MTLTensorExtents alloc] initWithRank:2 values:strB]];
+
+    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+    atd.maxBufferBindCount = 4u;
+    id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+    [at setResource:tA.gpuResourceID atBufferIndex:0];
+    [at setResource:tB.gpuResourceID atBufferIndex:1];
+    [at setResource:tY.gpuResourceID atBufferIndex:2];
+
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.size = pso.intermediatesHeapSize;
+    hd.storageMode = MTLStorageModePrivate;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+
+    id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    [cb4 beginCommandBufferWithAllocator:alloc];
+    id<MTL4MachineLearningCommandEncoder> mlEnc = [cb4 machineLearningCommandEncoder];
+    [mlEnc setPipelineState:pso];
+    [mlEnc setArgumentTable:at];
+    [mlEnc dispatchNetworkWithIntermediatesHeap:heap];
+    [mlEnc endEncoding];
+    [cb4 endCommandBuffer];
+    [q4 commit:&cb4 count:1];
+    [q4 signalEvent:ev value:1];
+    assert([ev waitUntilSignaledValue:1 timeoutMS:2000]);
+
+    [tY getBytes:hY.data() strides:[[MTLTensorExtents alloc] initWithRank:2 values:strY]
+ fromSliceOrigin:eOrig0 sliceDimensions:tY.dimensions];
+    for (NSInteger m = 0; m < M; ++m) {
+        for (NSInteger n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (NSInteger k = 0; k < K; ++k)
+                acc += f16ToF32(hA[(size_t)(m * K + k)]) * f16ToF32(hB[(size_t)(k * N + n)]);
+            float got = f16ToF32(hY[(size_t)(m * N + n)]);
+            float exp = f16ToF32(f32ToF16(acc));
+            assert(fabsf(got - exp) <= 1e-3f);
+        }
+    }
+
+    if (prevPw) setenv("NM_MTL4_HMX_PREWARM", savedPw.c_str(), 1);
+    else unsetenv("NM_MTL4_HMX_PREWARM");
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS: Metal 4 FP16 ML .mtlpackage E2E with NM_MTL4_HMX_PREWARM=1 and fallback\n");
+}
 #endif
 
 
@@ -9629,6 +9799,8 @@ int main() {
         NMV2_RUN_TEST(test_metal4_reference_workflows_e2e, dev);
         NMV2_RUN_TEST(test_metal4_tensor_lifecycle_slices_and_copies, dev);
         NMV2_RUN_TEST(test_metal4_ml_pipeline_and_encoder_e2e, dev);
+        NMV2_RUN_TEST(test_metal4_rate_map_invariants, dev);
+        NMV2_RUN_TEST(test_metal4_ml_fp16_prewarm_and_fallback, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
