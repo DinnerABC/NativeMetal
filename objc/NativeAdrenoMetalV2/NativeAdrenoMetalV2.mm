@@ -14723,6 +14723,9 @@ struct NMV2CsTexSnap {
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
     std::vector<NMV2CsTexSnap> _scratchCsTexSnaps; // Lazily allocated when active textures are bound.
     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
+    // A useResource: declaration lasts beyond the dispatch that first registered
+    // the resource. Argument-buffer pointees are absent from ordinary slot tracking.
+    BOOL _pendingDeclaredBufferWrite;
     NSMutableArray<NMV2Heap *> *_declaredHeaps;
     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
@@ -25634,6 +25637,10 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_directUboRefBufMask = src->_directUboRefBufMask;
     fn->_uboSlotMask = src->_uboSlotMask;
     memcpy(fn->_uboSlotSizes, src->_uboSlotSizes, sizeof(fn->_uboSlotSizes));
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
     fn->_usedBufSlotMask = src->_usedBufSlotMask;
     fn->_directBindlessBufMask = src->_directBindlessBufMask;
     fn->_rwBufSlotMask = src->_rwBufSlotMask;
@@ -37537,6 +37544,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
             return;
         }
+        if (scope & MTLBarrierScopeBuffers) _pendingDeclaredBufferWrite = NO;
         _cmdBuf->_hasGpuCommands = YES;
     }
 }
@@ -38032,6 +38040,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 }
 - (void)_resetComputeBatchStateOnSplit {
+    _pendingDeclaredBufferWrite = NO;
     if (_pipeline) _computePipelineDirty = YES;
     _csBindlessDirty = YES;
     _csHasEmittedBindless = NO;
@@ -38564,7 +38573,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if ((preActiveTexLo | preActiveTexHi) != 0ULL && _scratchCsTexSnaps.size() < 128u) {
         _scratchCsTexSnaps.resize(128u);
     }
+    bool declaresWritableBuffer = false;
     auto buildCsTexSnapsAndAcc = [&]() -> BOOL {
+        declaresWritableBuffer = false;
         _scratchPhysAcc.clear();
         auto snapOne = [&](uint32_t t) -> BOOL {
             __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
@@ -38650,6 +38661,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const BOOL dw = (entry->_usage & MTLResourceUsageWrite) != 0;
                 if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
                     NMV2Buffer *db = (NMV2Buffer *)entry->_resource;
+                    declaresWritableBuffer |= dw;
                     if (db->_physRange.byteExtent != 0ULL) {
                         nm_v2_append_buffer_subrange_access(_scratchPhysAcc, db, 0ULL, (uint64_t)db->_length, dw);
                     }
@@ -38716,6 +38728,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return;
         }
         nm_v2_cb_retain_fast(_cmdBuf, indirectBuf);
+    }
+
+    // Serial dispatches must see writes through persistent useResource: buffers
+    // even when the next argument table has a different token. One buffer
+    // barrier covers all such pointees. Keep concurrent encoders caller-ordered.
+    if (_pendingDeclaredBufferWrite) {
+        [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (_pendingDeclaredBufferWrite) return; // barrier failed, command buffer carries the error
     }
 
     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
@@ -39513,6 +39533,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastDpVec4 = dpVec4;
         _hasLastDpWords = YES;
     }
+    _pendingDeclaredBufferWrite = declaresWritableBuffer && _dispatchType == MTLDispatchTypeSerial;
     if (nm_v2_prof_enabled() && _pipeline) {
         const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
             ? _pipeline->_function->_name.UTF8String : "<unnamed>";
