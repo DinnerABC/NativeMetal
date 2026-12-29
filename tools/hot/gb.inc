@@ -40,7 +40,13 @@ if(mac||hot){
   [e endEncoding];
  };
  [rs commit];
- for(int tilt=0;tilt<2;tilt++){
+ auto same=[MTL4RenderPipelineDescriptor new];same.vertexFunctionDescriptor=shader(@"sunVertex");
+ same.fragmentFunctionDescriptor=shader(@"deferred_directional_lighting_fragment_single_pass");
+ for(int i=0;i<4;i++)same.colorAttachments[i].pixelFormat=rt[i].pixelFormat;
+ auto fetch=[compiler newRenderPipelineStateWithDescriptor:same compilerTaskOptions:nil error:&err];CHECK(fetch);
+ auto frameArgs=[d newArgumentTableWithDescriptor:argsDesc error:&err];CHECK(frameArgs);
+ [frameArgs setAddress:src.gpuAddress atIndex:2];
+ for(int single=0;single<2;single++)for(int tilt=0;tilt<2;tilt++){
   memset(rhs.contents,0xff,4096);
   [a reset];[cb beginCommandBufferWithAllocator:a];
   auto init=[MTL4RenderPassDescriptor new];
@@ -50,13 +56,19 @@ if(mac||hot){
   init.depthAttachment.texture=maps[3];init.depthAttachment.clearDepth=.5;
   init.depthAttachment.loadAction=MTLLoadActionClear;init.depthAttachment.storeAction=MTLStoreActionStore;
   auto clear=[cb renderCommandEncoderWithDescriptor:init];CHECK(clear);[clear endEncoding];
-  for(int j=0;j<2;j++){
+  for(int j=0;j<(single?1:2);j++){
    auto passGB=[MTL4RenderPassDescriptor new];
    for(int i=0;i<(j?1:4);i++)color(passGB,i,rt[i],MTLClearColorMake(0,0,0,0));
    auto e=[cb renderCommandEncoderWithDescriptor:passGB];CHECK(e);
    [e barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
    [e setRenderPipelineState:j?lit:geo];[e setArgumentTable:j?lighting:inputs atStages:MTLRenderStageFragment];
-   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
+   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   if(single){
+    [e barrierAfterEncoderStages:MTLStageFragment beforeEncoderStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [e setRenderPipelineState:fetch];[e setArgumentTable:frameArgs atStages:MTLRenderStageFragment];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   }
+   [e endEncoding];
   }
   for(int i=0;i<4;i++)read(rt[i],i);
   CHECK(finish());
@@ -73,7 +85,7 @@ if(mac||hot){
      }
     }
    }
-   printf("Apple GBuffer tilt=%d slot=%d bad=%d\n",tilt,n,m);faults+=m;
+   printf(single?"Apple fetch tilt=%d slot=%d bad=%d\n":"Apple GBuffer tilt=%d slot=%d bad=%d\n",tilt,n,m);faults+=m;
   }
  }
  for(int samples:{2,4}){
@@ -124,5 +136,20 @@ if(mac||hot){
  int badIndirect=0;
  for(int i=0;i<1024;i++)if(((float*)buf.contents)[i]!=i*1.5f)badIndirect++;
  printf("Apple indirect groups gpu=%d bad=%d/1024\n",gpu,badIndirect);faults+=badIndirect;
+ }
+ if(hot){
+  MTLDispatchThreadsIndirectArguments shape={{1023,1,1},{64,1,1}};
+  memcpy(indirect.contents,&shape,sizeof(shape));
+  [a reset];[cb beginCommandBufferWithAllocator:a];
+  auto e=[cb computeCommandEncoder];CHECK(e);
+  [e setComputePipelineState:sum];[e setArgumentTable:args];
+  [e dispatchThreadsWithIndirectBuffer:indirect.gpuAddress];[e endEncoding];[cb endCommandBuffer];
+  auto completion=dispatch_semaphore_create(0);auto options=[MTL4CommitOptions new];
+  __block NSError *reason=nil;
+  [options addFeedbackHandler:^(id<MTL4CommitFeedback> f){reason=f.error;dispatch_semaphore_signal(completion);}];
+  [q commit:&cb count:1 options:options];
+  CHECK(dispatch_semaphore_wait(completion,dispatch_time(DISPATCH_TIME_NOW,3000000000LL))==0);
+  CHECK(reason && [reason.localizedDescription containsString:@"GPU-provided local sizes"]);
+  puts("PASS explicit unsupported indirect grid feedback");
  }
 }
