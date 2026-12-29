@@ -911,6 +911,10 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable atStages:(MTLRenderStages)stages {
+    // Contents remain generation-checked at draw time, even for the same table.
+    if ((!(stages & MTLRenderStageVertex) || argumentTable == _vt) &&
+        (!(stages & MTLRenderStageFragment) || argumentTable == _ft) &&
+        (!(stages & MTLRenderStageTile) || argumentTable == _tt)) return;
     NMV2MTL4ArgumentTable *t = [argumentTable isKindOfClass:[NMV2MTL4ArgumentTable class]]
         ? (NMV2MTL4ArgumentTable *)argumentTable : nil;
     if (stages & MTLRenderStageVertex) _vt = t;
@@ -2328,7 +2332,7 @@ struct NMV2MTL4PendingWait {
     BOOL _hasCustomFeedbackQueue;
     NSString *_label;
     os_unfair_lock _lock;
-    __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
+    BOOL _nativeResidency;
     __strong NSHashTable<id<MTLDrawable>> *_acquiredDrawables;
     __weak id<MTLDrawable> _preparedDrawable;
     __weak NMV2CommandBuffer *_preparedCB;
@@ -2357,7 +2361,7 @@ struct NMV2MTL4PendingWait {
     _hasCustomFeedbackQueue = (_feedbackQueue != nil);
     if (!_feedbackQueue) _feedbackQueue = dispatch_queue_create("org.unixnu.nativemetal.mtl4.feedback", DISPATCH_QUEUE_SERIAL);
     _lock = OS_UNFAIR_LOCK_INIT;
-    _residencySets = [[NSMutableArray alloc] init];
+    _nativeResidency = [underlyingQueue isKindOfClass:[NMV2CommandQueue class]];
     _hasPendingWaits.store(false, std::memory_order_relaxed);
     return self;
 }
@@ -2605,12 +2609,9 @@ struct NMV2MTL4PendingWait {
 
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet {
     if (!residencySet) return;
-    os_unfair_lock_lock(&_lock);
-    if (![_residencySets containsObject:residencySet]) {
-        [_residencySets addObject:residencySet];
-    }
-    os_unfair_lock_unlock(&_lock);
-    if ([_underlyingQueue respondsToSelector:@selector(addResidencySet:)]) {
+    // The underlying queue owns the locked identity set and snapshots it
+    // for submission. Mirroring it under another lock can reorder add/remove.
+    if (_nativeResidency || [_underlyingQueue respondsToSelector:@selector(addResidencySet:)]) {
         [_underlyingQueue addResidencySet:residencySet];
     }
 }
@@ -2622,10 +2623,7 @@ struct NMV2MTL4PendingWait {
 
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet {
     if (!residencySet) return;
-    os_unfair_lock_lock(&_lock);
-    [_residencySets removeObject:residencySet];
-    os_unfair_lock_unlock(&_lock);
-    if ([_underlyingQueue respondsToSelector:@selector(removeResidencySet:)]) {
+    if (_nativeResidency || [_underlyingQueue respondsToSelector:@selector(removeResidencySet:)]) {
         [_underlyingQueue removeResidencySet:residencySet];
     }
 }

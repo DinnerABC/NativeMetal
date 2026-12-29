@@ -42,6 +42,15 @@
   [a reset];[cb beginCommandBufferWithAllocator:a];
   auto render=[cb renderCommandEncoderWithDescriptor:pass];CHECK(render);
   [render setRenderPipelineState:pipeline];[render setArgumentTable:args atStages:MTLRenderStageVertex];
+  if(!i){
+   uint64_t ns[9];
+   for(auto &sample:ns){
+    auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for(int j=0;j<8192;j++)[render setArgumentTable:args atStages:MTLRenderStageVertex];
+    sample=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
+   }
+   std::sort(ns,ns+9);printf("render rebind ns=%.3f\n",ns[4]/8192.);
+  }
   [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   [render endEncoding];CHECK(finish());
  }
