@@ -954,8 +954,15 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
 
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
     if (!mapping) return;
-    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 setColorAttachmentMap: is not implemented");
+    for (NSUInteger i = 0; i < 8; ++i) {
+        if ([mapping getPhysicalIndexForLogicalIndex:i] != i) {
+            nm_v2_mtl4_report_cb_error(
+                _rawEnc ? _rawEnc->_cmdBuf : nil,
+                NM_V2_ERR_UNSUPPORTED,
+                @"MTL4 non-identity setColorAttachmentMap: is not implemented");
+            return;
+        }
+    }
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     [_enc setRenderPipelineState:pipelineState];
