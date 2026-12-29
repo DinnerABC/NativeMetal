@@ -13269,6 +13269,8 @@ struct NMV2ArgBufTable {
     // Compiled entry points by (name, function-constant hash), see -newFunctionWithName:constantValues:error:.
     NMV2Lock _specCacheLock;
     NSMutableDictionary<NSString *, NMV2Function *> *_specializedFuncCache;
+    NSMutableArray<NSString *> *_specializedKeys;
+    NSUInteger _nextSpecVictim;
     uint64_t _diagSpecCacheHits;
     uint64_t _diagSpecCacheMisses;
 }
@@ -25675,7 +25677,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     return [NSString stringWithFormat:@"%@\x1f%s", name, hex];
 }
 
-// Bound on compiled specializations a library keeps; the whole map is dropped when it is full.
+// Bound on compiled specializations a library keeps; evict only the oldest entry at capacity.
 static constexpr NSUInteger kNMV2LibraryMaxSpecializedCacheEntries = 512u;
 
 static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
@@ -25704,13 +25706,22 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 // Keep `fn` (a finished compile that is never handed out itself) for later clones.
 - (void)_storeCachedSpecializedFunction:(NMV2Function *)fn forKey:(NSString *)cacheKey {
     if (!fn || !cacheKey || fn->_ir3Bytecode.length == 0) return;
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropped = nil;
+    __attribute__((objc_precise_lifetime)) NMV2Function *dropped = nil;
     NMV2_LOCK_RAW(_specCacheLock) {
-        if (!_specializedFuncCache) _specializedFuncCache = [[NSMutableDictionary alloc] init];
+        if (!_specializedFuncCache) {
+            _specializedFuncCache = [[NSMutableDictionary alloc] init];
+            _specializedKeys = [[NSMutableArray alloc] init];
+        }
         if (!_specializedFuncCache[cacheKey]) {
-            if (_specializedFuncCache.count >= kNMV2LibraryMaxSpecializedCacheEntries) {
-                dropped = _specializedFuncCache; // released after the lock is dropped
-                _specializedFuncCache = [[NSMutableDictionary alloc] init];
+            NSString *key = [cacheKey copy];
+            if (_specializedKeys.count == kNMV2LibraryMaxSpecializedCacheEntries) {
+                NSString *victim = _specializedKeys[_nextSpecVictim];
+                dropped = _specializedFuncCache[victim]; // release outside the lock
+                [_specializedFuncCache removeObjectForKey:victim];
+                _specializedKeys[_nextSpecVictim] = key;
+                _nextSpecVictim = (_nextSpecVictim + 1) % kNMV2LibraryMaxSpecializedCacheEntries;
+            } else {
+                [_specializedKeys addObject:key];
             }
             _specializedFuncCache[cacheKey] = fn;
         }
@@ -54212,6 +54223,19 @@ extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib,
     if (c1->_ir3Bytecode != compiled->_ir3Bytecode || c2->_constlenVec4s != 12u || c2->_fullRegs != 8u ||
         memcmp(c1->_fcHash, fcHash, 32) != 0 || compiled->_specializedName != nil || compiled.label != nil) {
         return NO;
+    }
+    // Repeated keys must not consume slots. Cross two wrap points and check both boundaries.
+    const NSUInteger cap = kNMV2LibraryMaxSpecializedCacheEntries;
+    for (NSUInteger i = 0; i < 2 * cap + 1; ++i) {
+        NSString *k = [NSString stringWithFormat:@"msaa/test/%lu", (unsigned long)i];
+        [nvLib _storeCachedSpecializedFunction:compiled forKey:k];
+        [nvLib _storeCachedSpecializedFunction:compiled forKey:k];
+    }
+    if (nvLib->_specializedFuncCache.count != cap || nvLib->_specializedKeys.count != cap ||
+        nvLib->_specializedFuncCache[key] != nil) return NO;
+    for (NSUInteger i = 0; i < 2 * cap + 1; ++i) {
+        NSString *k = [NSString stringWithFormat:@"msaa/test/%lu", (unsigned long)i];
+        if ((nvLib->_specializedFuncCache[k] != nil) != (i > cap)) return NO;
     }
     if (outHits) *outHits = nvLib->_diagSpecCacheHits;
     if (outMisses) *outMisses = nvLib->_diagSpecCacheMisses;
