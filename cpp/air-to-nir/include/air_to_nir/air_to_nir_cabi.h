@@ -573,6 +573,7 @@ typedef enum NmAirArgBufFieldKind {
     NM_AIR_ARGBUF_TEXTURE  = 2,
     NM_AIR_ARGBUF_SAMPLER  = 3,
     NM_AIR_ARGBUF_VFT      = 4,
+    NM_AIR_ARGBUF_ICB      = 5,
 } NmAirArgBufFieldKind;
 
 typedef struct NmAirArgBufSlot {

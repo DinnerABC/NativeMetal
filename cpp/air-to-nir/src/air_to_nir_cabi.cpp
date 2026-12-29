@@ -614,8 +614,8 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        // v129 adds view bounds and cooperative TensorOps lowering.
-        std::string tag = "air-to-nir-v129-tensor-simd-tpcap" + std::to_string(fstpcap) +
+        // v134 lowers runtime air.is_null_texture_* via bindless txs width==0 check.
+        std::string tag = "air-to-nir-v134-nulltex-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -1561,6 +1561,8 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
+                        } else if (ik == "air.command_buffer") {
+                            kind = NM_AIR_ARGBUF_ICB; have_kind = true;
                         } else if (ik == "air.visible_function_table") {
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
@@ -1792,6 +1794,8 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
 
     for (const auto &raw_a : entry->inputs) {
         if (raw_a.kind != nm::air::AirArgKind::Buffer &&
+            raw_a.kind != nm::air::AirArgKind::AccelerationStructure &&
+            raw_a.kind != nm::air::AirArgKind::IntersectionFunctionTable &&
             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
             raw_a.kind != nm::air::AirArgKind::Texture &&
             raw_a.kind != nm::air::AirArgKind::Sampler &&
@@ -1849,6 +1853,8 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             ra.threadgroup_alignment = std::max<uint32_t>(1u, align);
             ra.threadgroup_data_size = sz;
         } else if (raw_a.kind == nm::air::AirArgKind::Buffer ||
+                   raw_a.kind == nm::air::AirArgKind::AccelerationStructure ||
+                   raw_a.kind == nm::air::AirArgKind::IntersectionFunctionTable ||
                    raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) {
             ra.type = (raw_a.is_by_val_constant || is_by_val_constant)
                           ? 22u /* MTLArgumentTypeConstant (0x16) */

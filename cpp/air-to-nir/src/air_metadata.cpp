@@ -145,6 +145,9 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         std::string key;
         if (!md_is_string(mod, node.operands[i], key)) { ++i; continue; }
         ++i;
+        if (key == "air.origin" || key == "air.direction" || key == "air.distance" ||
+            key == "air.payload" || key == "air.primitive_id" || key == "air.curve_parameter" ||
+            key == "air.barycentric_coord") arg.intersection_semantic = key;
         if (key == "air.buffer" || key == "air.tensor") {
             arg.kind = AirArgKind::Buffer;
         } else if (key == "air.constant") {
@@ -156,6 +159,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ArgumentBuffer;
         } else if (key == "air.visible_function_table") {
             arg.kind = AirArgKind::VisibleFunctionTable;
+        } else if (key == "air.instance_acceleration_structure" ||
+                   key == "air.primitive_acceleration_structure") {
+            arg.kind = AirArgKind::AccelerationStructure;
+        } else if (key == "air.intersection_function_table") {
+            arg.kind = AirArgKind::IntersectionFunctionTable;
         } else if (key == "air.struct_type_info") {
             if (i < node.operands.size()) {
                 const uint32_t md_id = node.operands[i++];
@@ -642,6 +650,7 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     parse_entry_list(mod, "air.fragment", AirStage::Fragment);
     parse_entry_list(mod, "air.kernel", AirStage::Compute);
     parse_entry_list(mod, "air.visible", AirStage::Visible);
+    parse_entry_list(mod, "air.intersection", AirStage::Visible);
 
     return true;
 }

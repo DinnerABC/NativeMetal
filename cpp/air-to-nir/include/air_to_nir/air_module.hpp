@@ -241,6 +241,8 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    AccelerationStructure,
+    IntersectionFunctionTable,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -267,6 +269,7 @@ struct AirArgBufField {
 };
 
 struct AirArgMeta {
+    std::string intersection_semantic;
     uint32_t arg_index = 0;
     AirArgKind kind = AirArgKind::Unknown;
     uint32_t location_index = 0;

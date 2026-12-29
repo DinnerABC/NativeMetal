@@ -9,6 +9,7 @@
 #include <math.h>
 #include <atomic>
 #include <vector>
+#include "HmxPacked.h"
 
 // ---------------------------------------------------------------------------
 // Hexagon HTP FastRPC dynamic bridge (libcdsprpc.dylib -> libbaldur_htp_skel.so)
@@ -74,8 +75,12 @@ struct NMV2HtpRuntime {
     uint32_t features = 0;
     bool triedLoad = false;
     bool live = false;
+    bool warmed = false;
 
     // Persistent SMMU DMA pool + reusable pack scratch (eliminates per-dispatch mmap/unmap & heap churn)
+    NMV2HtpDmaBuf packedWeights;
+    std::vector<uint16_t> weightSnapshot;
+    NMHmxKey weightKey{};
     NMV2HtpDmaBuf dmaX;
     NMV2HtpDmaBuf dmaW;
     NMV2HtpDmaBuf dmaY;
@@ -108,6 +113,10 @@ struct NMV2HtpRuntime {
     }
 
     void freeDmaLocked() {
+        if (packedWeights.ptr && rpcFree) rpcFree(packedWeights.ptr);
+        packedWeights={};
+        weightKey={};
+        std::vector<uint16_t>().swap(weightSnapshot);
         if (dmaX.ptr && rpcFree) rpcFree(dmaX.ptr);
         if (dmaW.ptr && rpcFree) rpcFree(dmaW.ptr);
         if (dmaY.ptr && rpcFree) rpcFree(dmaY.ptr);
@@ -227,6 +236,27 @@ struct NMV2HtpRuntime {
         return rc;
     }
 
+    // Optional preparation during pipeline creation. Exercise one small
+    // reduction and release both hardware locks before returning to the app.
+    void prewarm() {
+        os_unfair_lock_lock(&lock);
+        if(!warmed && ensureOpenLocked() && (features&32u) && rpcAlloc && rpcFree) {
+            void *x=ensureDmaLocked(dmaX,4096);
+            void *w=ensureDmaLocked(dmaW,8192);
+            void *y=ensureDmaLocked(dmaY,4096);
+            if(x && w && y) {
+                memset(x,0,4096); memset(w,0,8192);
+                NMV2HtpOp op{}; op.op=NM_V2_HTP_OP_MM; op.m=32; op.n=64; op.k=64;
+                NMV2HtpRemoteArg a[4]{};
+                a[0].buf={&op,sizeof(op)}; a[1].buf={x,4096};
+                a[2].buf={w,8192}; a[3].buf={y,4096};
+                warmed=invoke64(skelHandle,0x0a030100u,a)==0;
+                if(!warmed) features &= ~32u;
+            }
+        }
+        os_unfair_lock_unlock(&lock);
+    }
+
     void release() {
         os_unfair_lock_lock(&lock);
         freeDmaLocked();
@@ -235,6 +265,7 @@ struct NMV2HtpRuntime {
         }
         skelHandle = 0ULL;
         live = false;
+        warmed = false;
         if (rpcDeinit) rpcDeinit();
         os_unfair_lock_unlock(&lock);
     }
@@ -649,6 +680,11 @@ struct NMV2MLConcreteBinding {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ML output exceeds RPC allocation limit");
             return nil;
         }
+        const char *warm=getenv("NM_MTL4_HMX_PREWARM");
+        if(warm && !strcmp(warm,"1") && out.dataType==MTLTensorDataTypeFloat16 &&
+           a.dims[1]<=2048 && b.dims[0]<=2048 && a.dims[0]<=1024 &&
+           !(a.dims[1]%32 || b.dims[0]%64 || a.dims[0]%64))
+            nm_v2_mtl4_htp_runtime().prewarm();
         const NSUInteger elemSz = nm_v2_tensor_elem_size(out.dataType);
         _intermediatesHeapSize = std::max<NSUInteger>(4096u, (NSUInteger)(out.dims[0] * out.dims[1] * (NSInteger)elemSz));
     } else if ((_opKind == NM_V2_ML_OP_ADD || _opKind == NM_V2_ML_OP_MUL) && _bindings.size() == 3u) {
@@ -775,7 +811,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             os_unfair_lock_lock(&htp.lock);
             // Serialize packing and RPC together. Large operands are written
             // directly into the mapped pool, avoiding two staging copies.
-            const bool htpReady = htp.ensureOpenLocked() && (!panel || (htp.features & 16u));
+            bool htpReady = htp.ensureOpenLocked() && (!panel || (htp.features & 16u));
             auto packBuffer = [&](NMV2HtpDmaBuf &slot, std::vector<uint16_t> &scratch, size_t count) -> uint16_t * {
                 if (!htpReady) return nullptr;
                 if (count > 32768u && htp.rpcAlloc)
@@ -783,6 +819,39 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
                 scratch.resize(count);
                 return scratch.data();
             };
+            if(htpReady && isF16 && (htp.features & 32u) && htp.rpcAlloc && htp.rpcFree &&
+               M>=32 && M<=2048 && N>=64 && N<=2048 && K>=64 && K<=1024 &&
+               !(M%32 || N%64 || K%64)) {
+                const size_t wa=(size_t)N*K, xa=(size_t)M*K, ny=(size_t)M*N*2;
+                if(htp.packedWeights.cap < wa*2) htp.weightKey={};
+                auto *dst=(uint16_t *)htp.ensureDmaLocked(htp.packedWeights,wa*2);
+                void *xp=htp.ensureDmaLocked(htp.dmaX,xa*2);
+                void *yp=htp.ensureDmaLocked(htp.dmaY,ny);
+                if(dst && xp && yp) {
+                    htp.weightSnapshot.resize(wa);
+                    int hit=nm_hmx_pack(&htp.weightKey,htp.weightSnapshot.data(),dst,
+                                        (const uint16_t *)pB,N,K);
+                    memcpy(xp,pA,xa*2);
+                    NMV2HtpOp op{};
+                    op.op=NM_V2_HTP_OP_MM; op.m=M; op.n=N; op.k=K;
+                    NMV2HtpRemoteArg args[4]{};
+                    args[0].buf={&op,sizeof(op)};
+                    args[1].buf={xp,xa*2}; args[2].buf={dst,wa*2}; args[3].buf={yp,ny};
+                    int rc=htp.invoke64(htp.skelHandle,0x0a030100u,args);
+                    if(getenv("NM_MTL4_ML_LOG"))
+                        fprintf(stderr,"HMX %ux%ux%u hit=%d rc=%d\n",M,K,N,hit,rc);
+                    if(!rc) {
+                        memcpy(pY,yp,ny);
+                        htp.htpDispatches.fetch_add(1ULL,std::memory_order_relaxed);
+                        os_unfair_lock_unlock(&htp.lock);
+                        return true;
+                    }
+                    // Avoid repeating a failed device transaction on this session.
+                    htp.features &= ~32u;
+                    htp.weightKey={};
+                    htpReady=false; // skip the unpacked retry, use the CPU reference below
+                }
+            }
             uint16_t *a16 = packBuffer(htp.dmaX, htp.scratchA16, (size_t)M * K);
             uint16_t *bt16 = packBuffer(htp.dmaW, htp.scratchBt16, (size_t)N * K);
             if (a16 && bt16) {
@@ -953,6 +1022,8 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
 // Forward declaration for the ordered ML segment helper (defined after NMV2MTL4CommandBuffer)
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d);
 
+static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL update);
+
 @implementation NMV2MTL4MachineLearningCommandEncoder
 - (instancetype)initWithDevice:(id<MTLDevice>)device commandBuffer:(NMV2MTL4CommandBuffer *)cb4 {
     self = [super init];
@@ -970,16 +1041,23 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+    (void)visibilityOptions;
+    if (!_ended && afterStages && beforeStages) nm_v2_ml_sync(_cb4, nil, NO);
 }
 - (void)barrierAfterStages:(MTLStages)afterStages beforeQueueStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+    (void)visibilityOptions;
+    if (!_ended && afterStages && beforeStages) nm_v2_ml_sync(_cb4, nil, NO);
 }
 - (void)barrierAfterEncoderStages:(MTLStages)afterStages beforeEncoderStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+    (void)visibilityOptions;
+    if (!_ended && afterStages && beforeStages) nm_v2_ml_sync(_cb4, nil, NO);
 }
-- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages { (void)fence; (void)stages; }
-- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages { (void)fence; (void)stages; }
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
+    if (!_ended && fence && stages) nm_v2_ml_sync(_cb4, fence, YES);
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
+    if (!_ended && fence && stages) nm_v2_ml_sync(_cb4, fence, NO);
+}
 
 - (void)setPipelineState:(id<MTL4MachineLearningPipelineState>)pipelineState {
     if (_ended) return;
