@@ -4270,6 +4270,23 @@ private:
 
             const uint32_t vid = fn.arg_value_ids[arg.arg_index];
             const uint32_t tid = fn.arg_type_ids[arg.arg_index];
+            // Implicit imageblock loads encode their attachment as an
+            // intrinsic, not necessarily as an SSA use of the argument.
+            // Elide a declaration only if both forms of use are absent.
+            if (arg.kind == AirArgKind::Imageblock &&
+                arg.type_name.find("layout_implicit") != std::string::npos) {
+                bool referenced = false;
+                for (const auto &block : fn.blocks) {
+                    for (const auto &inst : block.insts) {
+                        if (std::find(inst.operands.begin(), inst.operands.end(), vid) != inst.operands.end())
+                            referenced = true;
+                    }
+                }
+                for (const auto &callee : cur_mod_->functions)
+                    if (callee.name.find("implicit_imageblock") != std::string::npos)
+                        referenced = true;
+                if (!referenced) continue;
+            }
             if (!arg.unused && arg.kind == AirArgKind::Buffer &&
                 arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
                 arg.buffer_size == 0u) {
