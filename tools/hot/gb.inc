@@ -114,6 +114,7 @@ if(mac||hot){
   printf("MSAA samples=%d blend resolve bad=%d/64\n",samples,m);faults+=m;
  }
 #include "tier.inc"
+#include "mip.inc"
  auto indirect=[d newBufferWithLength:256 options:MTLResourceStorageModeShared];CHECK(indirect);
  [rs addAllocation:indirect];[rs commit];
  auto write=makePSO(@"gb.metallib",@"writeGroups");CHECK(write);

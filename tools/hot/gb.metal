@@ -24,3 +24,25 @@ kernel void writeGrid(device uint *args [[buffer(0)]]) {
 kernel void gridCheck(device uint *out [[buffer(0)]],uint3 pos [[thread_position_in_grid]]) {
  out[pos.x+24*(pos.y+6*pos.z)]=1+pos.x+100*pos.y+10000*pos.z;
 }
+fragment half4 mipFeedback(texture2d<half> t [[texture(0)]]) {
+ constexpr sampler s(coord::normalized,filter::linear,mip_filter::nearest,lod_clamp(0.f,0.f));
+ return t.sample(s,float2(.5f),level(0.f))+half4(.125h,0.h,0.h,0.h);
+}
+kernel void pcfCheck(depth2d<float> depth [[texture(0)]],device float4 *out [[buffer(0)]],uint i [[thread_position_in_grid]]){
+ constexpr sampler lt(coord::normalized,filter::linear,address::clamp_to_edge,compare_func::less);
+ constexpr sampler gt(coord::normalized,filter::linear,address::clamp_to_edge,compare_func::greater);
+ float2 p=float2((float(i)+.5f)/8.f,.5f);
+ out[i]=float4(depth.sample_compare(lt,p,.5f),depth.sample_compare(gt,p,.5f),
+               depth.sample_compare(lt,p,.25f),depth.sample_compare(gt,p,.75f));
+}
+kernel void normalCheck(texture2d<float> normal [[texture(0)]],device float4 *out [[buffer(0)]],uint i [[thread_position_in_grid]]){
+ constexpr sampler s(coord::normalized,filter::linear,address::clamp_to_edge);
+ float2 xy=normal.sample(s,float2((float(i)+.5f)/4.f,.5f),level(0.f)).xy*2.f-1.f;
+ out[i]=float4(xy,sqrt(saturate(1.f-dot(xy,xy))),1.f);
+}
+kernel void lodCheck(texture2d<float> image [[texture(0)]],sampler sam [[sampler(0)]],device float4 *out [[buffer(0)]],uint i [[thread_position_in_grid]]){
+ out[i]=image.sample(sam,float2(.5f),level(float(i)*.5f));
+}
+fragment half4 clampFragment(texture2d<half> tex [[texture(0)]],sampler s [[sampler(0)]]) {
+ return tex.sample(s,float2(.5f),level(0.f));
+}

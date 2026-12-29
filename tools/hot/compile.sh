@@ -24,3 +24,6 @@ xcrun metal -std=metal4.0 stress.metal -o stress.metallib
 mkdir -p tier
 unzip -jo apple/managing-groups-of-resources-with-argument-buffers.zip 'Renderer/AAPLShaders.metal' 'Renderer/AAPLShaderTypes*.h' -d tier >/dev/null
 xcrun metal -std=metal4.0 -DUSE_METAL3=1 tier/AAPLShaders.metal -o tier.metallib
+mkdir -p sample
+unzip -jo apple/creating-and-sampling-textures.zip 'Renderer/AAPLShaders.metal' 'Renderer/AAPLShaderTypes.h' -d sample >/dev/null
+xcrun metal -std=metal4.0 sample/AAPLShaders.metal -o sample.metallib
