@@ -6275,7 +6275,8 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
         nir->info.stage == MESA_SHADER_COMPUTE, false);
     if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "pre-finalize", budget_err)) {
-        if (nir->info.stage != MESA_SHADER_COMPUTE || !reroll_affine_stores(nir)) return false;
+        if (nir->info.stage != MESA_SHADER_COMPUTE) return false;
+        if (!reroll_affine_stores(nir) && !reroll_shared_store_constants(nir)) return false;
         budget_err.clear();
         if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "post-reroll", budget_err)) return false;
     }

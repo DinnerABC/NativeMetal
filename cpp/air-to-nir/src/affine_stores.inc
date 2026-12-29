@@ -45,6 +45,13 @@ struct StoreIteration {
             } else {
                 auto *intr = nir_instr_as_intrinsic(ins);
                 switch (intr->intrinsic) {
+                // Preserve descriptor, byte offset, alignment and access metadata.
+                // Volatile accesses and atomics must never enter this transform.
+                case nir_intrinsic_store_ssbo:
+                case nir_intrinsic_load_ssbo:
+                    if (nir_intrinsic_access(intr) & ACCESS_VOLATILE) return false;
+                    stores += intr->intrinsic == nir_intrinsic_store_ssbo;
+                    break;
                 case nir_intrinsic_store_global: stores++; break;
                 case nir_intrinsic_load_ubo: case nir_intrinsic_load_global:
                 case nir_intrinsic_bindless_resource_ir3: break;
@@ -162,4 +169,35 @@ static bool reroll_affine_stores(nir_shader *shader) {
     nir_opt_copy_prop(shader);
     nir_opt_cse(shader);
     return true;
+}
+
+// CSE may share an offset constant with arithmetic thousands of blocks later.
+// Materialize integer bit patterns at their uses before retrying the closed-SSA
+// matcher. Do not move phi operands, branch conditions or any memory access.
+static bool reroll_shared_store_constants(nir_shader *shader) {
+    auto *impl = nir_shader_get_entrypoint(shader);
+    // Bound the extra work even on adversarially large inputs.
+    unsigned remaining = 262144;
+    auto localize = [](nir_src *src, void *ctx) -> bool {
+        if (!nir_src_is_const(*src) || src->ssa->num_components != 1) return true;
+        unsigned bits = src->ssa->bit_size;
+        if (bits != 32 && bits != 64) return true;
+        auto &state = *static_cast<std::pair<nir_builder *, unsigned *> *>(ctx);
+        if (!*state.second) return false;
+        --*state.second;
+        auto *b = state.first;
+        nir_src_rewrite(src, nir_imm_intN_t(b, nir_src_as_uint(*src), bits));
+        return true;
+    };
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(ins, block) {
+            if (ins->type != nir_instr_type_alu && ins->type != nir_instr_type_intrinsic) continue;
+            auto b = nir_builder_at(nir_before_instr(ins));
+            auto state = std::make_pair(&b, &remaining);
+            if (!nir_foreach_src(ins, localize, &state)) return false;
+        }
+    }
+    nir_progress(true, impl, nir_metadata_control_flow);
+    nir_opt_dce(shader);
+    return reroll_affine_stores(shader);
 }

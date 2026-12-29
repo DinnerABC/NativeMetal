@@ -117,6 +117,7 @@ int main(int argc,char**argv){@autoreleasepool{
  }
 #include "stages.inc"
 #include "gb.inc"
+#include "stress.inc"
 #include "handoff.inc"
  if(hot){
   // A deliberately unrecorded first entry must not be hidden by a valid last one.

@@ -19,3 +19,5 @@ xcrun metal -std=metal4.0 -dynamiclib link/AAPLUserCompiledFunction.metal -o lib
 xcrun metal -std=metal4.0 -I link -L. -lUserDylib link.metal -o link.metallib
 unzip -jo apple/rendering-a-scene-with-deferred-lighting-in-objective-c.zip 'Renderer/Shaders/AAPLGBuffer.metal' -d sun >/dev/null
 xcrun metal -std=metal4.0 -I sun gb.metal -o gb.metallib
+/opt/homebrew/opt/python@3.14/bin/python3.14 stress.py >stress.metal
+xcrun metal -std=metal4.0 stress.metal -o stress.metallib
