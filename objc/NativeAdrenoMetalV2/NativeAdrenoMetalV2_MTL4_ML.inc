@@ -696,12 +696,14 @@ struct NMV2MTL4MLDispatch {
     uint32_t tensorCount = 0u;
 };
 
-static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(void) {
+static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(bool fp32) {
     const char *force = getenv("NM_MTL4_ML_FORCE_HTP");
     if (force && force[0] != '\0' && force[0] != '0') return 0ULL;
     const char *thr = getenv("NM_MTL4_ML_HTP_MIN_MACS");
     if (thr && thr[0] != '\0') return strtoull(thr, nullptr, 10);
-    // Default crossover: >= 128*128*128 (2,097,152 MACs) amortizes ~500us FastRPC RTT cleanly.
+    // The contiguous FP32 CPU path outperforms v73 single-worker MM32
+    // throughout the measured range. Keep FP16 and explicit offload intact.
+    if (fp32) return UINT64_MAX;
     return 2097152ULL;
 }
 
@@ -753,7 +755,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
             }
             return true;
         };
-        const bool tryHtp = macs >= nm_v2_mtl4_ml_htp_min_macs() &&
+        const bool tryHtp = macs >= nm_v2_mtl4_ml_htp_min_macs(isF32) &&
             (isF16 || (isF32 && lossless((const float *)pA, (size_t)M * K) &&
                                lossless((const float *)pB, (size_t)K * N)));
 
