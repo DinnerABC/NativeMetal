@@ -25201,6 +25201,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
 }
 @end
 
+#include "RateAndDraw.inc"
 @implementation NMV2ArgumentEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLArgumentEncoder"; }
 
@@ -25479,8 +25480,9 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     }
 }
 - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index {
-    (void)indirectCommandBuffer;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    NMDrawRecords *records=(NMDrawRecords *)indirectCommandBuffer;
+    uint64_t va=[records isKindOfClass:[NMDrawRecords class]] ? records.storage.gpuAddress : 0;
+    [self _writeHandle:va expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
@@ -38106,6 +38108,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
+    if ([resource isKindOfClass:[NMDrawRecords class]]) resource=((NMDrawRecords *)resource).storage;
     // Normalize declared usage for GPU-read-only resources so dispatch & split replay never resurrect writes.
     const MTLResourceUsage effectiveUsage =
         nm_v2_resource_is_gpu_ro(resource) ? (usage & ~MTLResourceUsageWrite) : usage;
@@ -44436,6 +44439,10 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
     (void)samplingPoint;
     return NO;
+}
+- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)desc {
+    if(!nm_partial_encoders_enabled()) return nil;
+    return [[NMRateMap alloc] initWithDevice:(id<MTLDevice>)self descriptor:desc];
 }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount {
     (void)layerCount;
@@ -53827,14 +53834,21 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {
-    (void)descriptor; (void)maxCount; (void)options;
-    return nil;
+    if(!nm_partial_encoders_enabled() || !maxCount || maxCount>1048576 ||
+       descriptor.commandTypes!=MTLIndirectCommandTypeDraw || descriptor.inheritBuffers ||
+       !descriptor.inheritPipelineState || descriptor.maxVertexBufferBindCount!=3 ||
+       descriptor.maxFragmentBufferBindCount || (options&MTLResourceStorageModeMask)) return nil;
+    NMDrawRecords *records=[NMDrawRecords new];
+    records.storage=[(id<MTLDevice>)self newBufferWithLength:64*(maxCount+1) options:options];
+    if(!records.storage.contents || !records.storage.gpuAddress) return nil;
+    *(uint32_t *)records.storage.contents=(uint32_t)maxCount;
+    [records resetWithRange:NSMakeRange(0,maxCount)];
+    return (id<MTLIndirectCommandBuffer>)records;
 }
 - (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                     maxCount:(NSUInteger)maxCount
                                      options:(MTLResourceOptions)options {
-    (void)descriptor; (void)maxCount; (void)options;
-    return nil;
+    return [(id<MTLDevice>)self newIndirectCommandBufferWithDescriptor:descriptor maxCommandCount:maxCount options:options];
 }
 - (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
     (void)buffer;

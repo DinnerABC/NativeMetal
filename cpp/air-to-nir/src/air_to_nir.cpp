@@ -7966,12 +7966,19 @@ private:
 #include "air_imageblock.inc"
 
 #include "tensor_ops.inc"
+#include "rate_icb.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
                               AirVal &out) {
         out.type_id = inst.type_id;
+
+        if (name=="air.map_screen_to_physical_coordinates.v2f32.p2i8.i32")
+            return lower_rate_map(args,out);
+        if (name=="air.set_vertex_buffer_render_command.p2i8" ||
+            name=="air.set_vertex_buffer_render_command.p1i8") return lower_render_command(args,false);
+        if (name=="air.draw_primitives_render_command") return lower_render_command(args,true);
 
         if (starts_with(name, "__tensorops_impl_matmul2d_op_") ||
             name == "air.get_descriptor_size_tensor" || name.find("_private_tensor.") != std::string::npos)
