@@ -1981,7 +1981,8 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
     static bool sCompiled = false;
     id<MTLComputePipelineState> gemmPso = nil;
     const bool useF16_8x8 = isF16 && !(M & 127u) && !(N & 127u) && (K >= 64u);
-    const bool useF32_k32 = isF32 && !(K & 31u) && (M >= 64u) && (N >= 128u);
+    // Keep FP32 on 4x8-k16 (24 regs, 466.4 GFLOPS e2e at N=1024): 4x8-k32 used 48 regs and regressed to 412.5 GFLOPS.
+    const bool useF32_k32 = false;
     os_unfair_lock_lock(&sLock);
     if (sDev != dev) {
         sDev = dev;
