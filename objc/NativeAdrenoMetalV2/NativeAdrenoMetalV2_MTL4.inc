@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unordered_map>
 
+#include "NativeAdrenoMetalV2_MTL4_Tensor.inc"
+
 // ---------------------------------------------------------------------------
 // Feature toggle & resource-ID reverse lookup tables
 // ---------------------------------------------------------------------------
@@ -1848,8 +1850,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
               toTensor:(id<MTLTensor>)destinationTensor
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions {
-    (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions;
-    (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions;
+    id<MTLBlitCommandEncoder> be = [self _ensureBlit];
+    nm_v2_mtl4_encode_copy_tensor(be, sourceTensor, sourceOrigin, sourceDimensions,
+                                  destinationTensor, destinationOrigin, destinationDimensions);
 }
 
 - (void)copyFromTensor:(id<MTLTensor>)sourceTensor
@@ -1860,8 +1863,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions
       destinationPlane:(MTLTensorPlaneType)destinationPlane {
-    (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)sourcePlane;
-    (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; (void)destinationPlane;
+    if (sourcePlane != MTLTensorPlaneTypeData || destinationPlane != MTLTensorPlaneTypeData) return;
+    [self copyFromTensor:sourceTensor sourceOrigin:sourceOrigin sourceDimensions:sourceDimensions
+                toTensor:destinationTensor destinationOrigin:destinationOrigin destinationDimensions:destinationDimensions];
 }
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
