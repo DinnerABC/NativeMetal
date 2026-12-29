@@ -136,5 +136,37 @@ if(mac || hot){
    if(!(fabsf(out[4*i+k]-want)<.0005f))missed++;
   }
   printf("Apple dynamic mode=%d bad=%d/256 first=%g\n",mode,missed,out[0]);faults+=missed;
+  auto vertex=[MTL4LibraryFunctionDescriptor new],fragment=[MTL4LibraryFunctionDescriptor new];
+  vertex.library=l;vertex.name=@"linkVertex";
+  fragment.library=l;fragment.name=@"linkFragment";
+  auto draw=[MTL4RenderPipelineDescriptor new];
+  draw.vertexFunctionDescriptor=vertex;draw.fragmentFunctionDescriptor=fragment;
+  draw.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA16Float;
+  auto deps=[MTL4RenderPipelineDynamicLinkingDescriptor new];
+  deps.fragmentLinkingDescriptor.preloadedLibraries=@[library];
+  auto renderPS=[compiler newRenderPipelineStateWithDescriptor:draw dynamicLinkingDescriptor:deps compilerTaskOptions:lookup error:&err];CHECK(renderPS);
+  auto format=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:4 height:4 mipmapped:NO];
+  format.usage=MTLTextureUsageRenderTarget;format.storageMode=MTLStorageModePrivate;
+  auto target=[d newTextureWithDescriptor:format];CHECK(target);
+  [rs addAllocation:target];[rs commit];
+  auto renderPass=[MTL4RenderPassDescriptor new];renderPass.colorAttachments[0].texture=target;
+  renderPass.colorAttachments[0].loadAction=MTLLoadActionClear;renderPass.colorAttachments[0].storeAction=MTLStoreActionStore;
+  memset(out,0xff,1024);
+  [a reset];[cb beginCommandBufferWithAllocator:a];
+  auto render=[cb renderCommandEncoderWithDescriptor:renderPass];CHECK(render);
+  [render setRenderPipelineState:renderPS];
+  [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[render endEncoding];
+  auto copy=[cb computeCommandEncoder];CHECK(copy);
+  [copy barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+  [copy copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+   sourceSize:MTLSizeMake(4,4,1) toBuffer:rhs destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:1024];
+  [copy endEncoding];CHECK(finish());
+  int errors=0;
+  for(int y=0;y<4;y++)for(int i=0;i<16;i++){
+   float actual=((__fp16*)rhs.contents)[128*y+i];
+   float expected=i%4==3?mode:mode?.4649f:(1+i%4)*.25f;
+   if(!(fabsf(actual-expected)<.0005f))errors++;
+  }
+  printf("Apple fragment mode=%d bad=%d/64 first=%g\n",mode,errors,(float)*(__fp16*)rhs.contents);faults+=errors;
  }
 }
