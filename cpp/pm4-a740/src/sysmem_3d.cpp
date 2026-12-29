@@ -4043,7 +4043,8 @@ NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInpu
     return NM_EMIT_OK;
 }
 
-NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl) {
+NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl,
+                                      bool z_bounds_enable) {
     const bool ztest = pl.depth_test_enable != 0;
     const bool zwrite = pl.depth_write_enable != 0;
     const bool sten = pl.stencil_enable != 0;
@@ -4054,6 +4055,7 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         .zfunc = map_compare_func(pl.depth_compare_func),
         .z_clamp_enable = true,
         .z_read_enable = ztest,
+        .z_bounds_enable = z_bounds_enable,
     );
     const auto gras_dc = GRAS_SU_DEPTH_CNTL(A7XX, .z_test_enable = ztest);
     // Decode front/back stencil compare func & fail/zpass/zfail ops (#199.4):
@@ -4121,6 +4123,32 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         static_cast<uint32_t>(rb_swmask.value),
     };
     return writer.emit_pkt4(rb_sref.reg, sref_masks, 3);
+}
+
+NmEmitStatus emit_depth_bounds_state(IbWriter &writer, float min_bound, float max_bound,
+                                     bool enable, const NmDepthStencilPayload *ds) {
+    uint32_t min_bits = 0u, max_bits = 0u;
+    std::memcpy(&min_bits, &min_bound, sizeof(min_bits));
+    std::memcpy(&max_bits, &max_bound, sizeof(max_bits));
+    const uint32_t bounds[2] = {min_bits, max_bits};
+    NmEmitStatus st = writer.emit_pkt4(REG_A6XX_RB_DEPTH_BOUND_MIN, bounds, 2);
+    if (st != NM_EMIT_OK) return st;
+    if (ds != nullptr) {
+        const auto rb_dc = A6XX_RB_DEPTH_CNTL(
+            .z_test_enable = ds->depth_test_enable != 0,
+            .z_write_enable = ds->depth_write_enable != 0,
+            .zfunc = map_compare_func(ds->depth_compare_func),
+            .z_clamp_enable = true,
+            .z_read_enable = ds->depth_test_enable != 0,
+            .z_bounds_enable = enable,
+        );
+        return writer.emit_reg32(rb_dc);
+    }
+    const auto rb_dc = A6XX_RB_DEPTH_CNTL(
+        .z_clamp_enable = true,
+        .z_bounds_enable = enable,
+    );
+    return writer.emit_reg32(rb_dc);
 }
 
 // Phase 3 Layer 8A: Dynamic polygon depth bias (GRAS_SU_POLY_OFFSET_{SCALE,OFFSET,CLAMP} +

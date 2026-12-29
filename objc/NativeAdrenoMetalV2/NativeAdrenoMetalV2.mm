@@ -43624,7 +43624,19 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
 // Tessellation, tile shaders and depth-bounds testing are not supported (supportsTessellation,
 // supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
 // dispatches that need them fail the command buffer instead of drawing something else.
-- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound { (void)minBound; (void)maxBound; }
+- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (!std::isfinite(minBound) || !std::isfinite(maxBound) ||
+        minBound < 0.0f || maxBound > 1.0f || minBound > maxBound) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG
+                   message:@"setDepthTestMinBound:maxBound: invalid range"];
+        return;
+    }
+    const int32_t rc = nm_v2_batch_set_depth_bounds(_cmdBuf->_batch, minBound, maxBound);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_set_depth_bounds failed"];
+    }
+}
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
                              offset:(NSUInteger)offset
                      instanceStride:(NSUInteger)instanceStride {

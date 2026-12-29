@@ -11165,6 +11165,35 @@ fn commit_draw_bundle_slow(batch: *mut NmV2CommandBatch, bnd: &NmV2DrawBundle) -
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_bounds(
+    batch: *mut NmV2CommandBatch,
+    min_bound: f32,
+    max_bound: f32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if !min_bound.is_finite()
+            || !max_bound.is_finite()
+            || min_bound < 0.0
+            || max_bound > 1.0
+            || min_bound > max_bound
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_depth_bounds(min_bound, max_bound) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_set_depth_bias(
     batch: *mut NmV2CommandBatch,
     depth_bias: f32,

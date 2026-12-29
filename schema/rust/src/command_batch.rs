@@ -52,6 +52,7 @@ pub enum CommandOpcode {
     DrawIndexedPrimitivesIndirect = 53,
     SetDepthBias = 54,
     SetVisibilityResult = 55,
+    SetDepthBounds = 56,
 }
 
 #[repr(u32)]

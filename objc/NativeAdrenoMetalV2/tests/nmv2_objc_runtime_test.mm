@@ -10379,13 +10379,21 @@ static void test_metal4_ml_sync_and_unsupported_diagnostics(id<MTLDevice> dev) {
             [c endCommandBuffer];
             assert(nm_v2_test_mtl4_cb_error_code(c) == 0);
         }
-        // Non-default depth bounds must set NM_V2_ERR_UNSUPPORTED.
+        // Non-default depth bounds must now succeed via native Adreno 740 RB_DEPTH_BOUND_{MIN,MAX}.
         {
             auto [c, re] = makeRP();
             [re setDepthTestMinBound:0.25f maxBound:0.75f];
             [re endEncoding];
             [c endCommandBuffer];
-            assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_UNSUPPORTED);
+            assert(nm_v2_test_mtl4_cb_error_code(c) == 0);
+        }
+        // Invalid depth bounds (min > max or NaN) must set NM_V2_ERR_INVALID_ARG.
+        {
+            auto [c, re] = makeRP();
+            [re setDepthTestMinBound:0.75f maxBound:0.25f];
+            [re endEncoding];
+            [c endCommandBuffer];
+            assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_INVALID_ARG);
         }
         // Non-zero object threadgroup memory must set NM_V2_ERR_UNSUPPORTED.
         {

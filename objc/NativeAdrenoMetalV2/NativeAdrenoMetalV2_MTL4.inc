@@ -986,9 +986,16 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     [_enc setDepthBias:depthBias slopeScale:slopeScale clamp:clamp];
 }
 - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
-    if (minBound != 0.0f || maxBound != 1.0f) {
-        nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
-                                   @"MTL4 setDepthTestMinBound:maxBound: is not implemented");
+    if (!std::isfinite(minBound) || !std::isfinite(maxBound) ||
+        minBound < 0.0f || maxBound > 1.0f || minBound > maxBound) {
+        nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_INVALID_ARG,
+                                   @"MTL4 setDepthTestMinBound:maxBound: invalid range");
+        return;
+    }
+    if (_rawEnc) {
+        [_rawEnc setDepthTestMinBound:minBound maxBound:maxBound];
+    } else if (_enc && [_enc respondsToSelector:@selector(setDepthTestMinBound:maxBound:)]) {
+        [_enc setDepthTestMinBound:minBound maxBound:maxBound];
     }
 }
 - (void)setScissorRect:(MTLScissorRect)rect { [_enc setScissorRect:rect]; }

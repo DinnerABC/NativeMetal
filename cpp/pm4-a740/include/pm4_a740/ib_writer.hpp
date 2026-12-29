@@ -1033,7 +1033,10 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
 NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl);
-NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
+NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl,
+                                      bool z_bounds_enable = false);
+NmEmitStatus emit_depth_bounds_state(IbWriter &writer, float min_bound, float max_bound,
+                                     bool enable, const NmDepthStencilPayload *ds);
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
                                    uint32_t fallback_cull_mode, bool fallback_front_cw);

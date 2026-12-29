@@ -1659,6 +1659,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         uint64_t last_dbias_a0 = 0ULL;
         uint64_t last_dbias_a1 = 0ULL;
         uint64_t last_dbias_a2 = 0ULL;
+        bool last_dbounds_valid = false;
+        bool dbounds_enabled = false;
+        uint64_t last_dbounds_a0 = 0ULL;
         bool last_pf_valid = false;
         uint32_t last_pf_off = 0u;
         uint32_t last_pf_len = 0u;
@@ -2424,6 +2427,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 case NM_CMD_SET_DEPTH_BIAS:
                     if (!fused) f.sys_words += 16u;
                     f.tile_reset_mask |= NM_DYN_RESET_DEPTH_BIAS;
+                    continue;
+                case NM_CMD_SET_DEPTH_BOUNDS:
+                    if (!fused) f.sys_words += 8u;
                     continue;
                 case NM_CMD_SET_BLEND_COLOR:
                     if (!fused) f.sys_words += 8u;
@@ -3197,13 +3203,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (record_only && pstate.per_draw_sds != nullptr && !pstate.binning_only) {
                     auto &ctx = *pstate.per_draw_sds;
                     rs = ctx.begin_scratch_group(128u, 64u);
-                    if (rs == NM_EMIT_OK) rs = emit_depth_stencil_state(ctx.scratch_gw, ds);
+                    if (rs == NM_EMIT_OK) rs = emit_depth_stencil_state(ctx.scratch_gw, ds, pstate.dbounds_enabled);
                     if (rs == NM_EMIT_OK) {
                         rs = ctx.end_and_emit_scratch_group(
                             dst_writer, PassInnerState::PerDrawSdsCtx::kGidDepthStencil);
                     }
                 } else {
-                    rs = emit_depth_stencil_state(dst_writer, ds);
+                    rs = emit_depth_stencil_state(dst_writer, ds, pstate.dbounds_enabled);
                 }
                 if (rs == NM_EMIT_OK) {
                     if (prof_is_armed()) pstate.dstat.ds_emitted++;
@@ -3215,6 +3221,32 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     if (pstate.has_depth_plane && !pstate.ds_is_s8_only) {
                         pstate.lrz.zmode_dirty = true;
                     }
+                }
+                return rs;
+            }
+            case NM_CMD_SET_DEPTH_BOUNDS: {
+                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                const bool enable = (c.inline_args[1] & 1ULL) != 0ULL;
+                if (pstate.last_dbounds_valid &&
+                    pstate.dbounds_enabled == enable &&
+                    pstate.last_dbounds_a0 == c.inline_args[0]) {
+                    return NM_EMIT_OK;
+                }
+                const uint32_t min_u = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+                const uint32_t max_u = static_cast<uint32_t>(c.inline_args[0] >> 32);
+                float min_b{}, max_b{};
+                std::memcpy(&min_b, &min_u, 4);
+                std::memcpy(&max_b, &max_u, 4);
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(8, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                rs = emit_depth_bounds_state(dst_writer, min_b, max_b, enable,
+                                             pstate.last_ds_valid ? &pstate.last_ds : nullptr);
+                if (rs == NM_EMIT_OK) {
+                    pstate.last_dbounds_valid = true;
+                    pstate.dbounds_enabled = enable;
+                    pstate.last_dbounds_a0 = c.inline_args[0];
                 }
                 return rs;
             }
@@ -8159,6 +8191,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
             case NM_CMD_SET_VERTEX_BUFFERS:
             case NM_CMD_SET_DEPTH_STENCIL_STATE:
             case NM_CMD_SET_DEPTH_BIAS:
+            case NM_CMD_SET_DEPTH_BOUNDS:
             case NM_CMD_SET_VISIBILITY_RESULT:
             case NM_CMD_SET_BLEND_COLOR:
             case NM_CMD_SET_GRAPHICS_CONSTANTS:

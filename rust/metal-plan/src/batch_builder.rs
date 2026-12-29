@@ -409,6 +409,11 @@ enum PlannedOp {
         mode: VisibilityResultMode,
         offset: u64,
     },
+    SetDepthBounds {
+        min_bound: f32,
+        max_bound: f32,
+        enable: bool,
+    },
     SetBlendColor {
         rgba: [f32; 4],
     },
@@ -1174,6 +1179,7 @@ impl CommandPlan {
                 | PlannedOp::SetDepthStencilState { .. }
                 | PlannedOp::SetDepthBias { .. }
                 | PlannedOp::SetVisibilityResult { .. }
+                | PlannedOp::SetDepthBounds { .. }
                 | PlannedOp::SetBlendColor { .. }
                 | PlannedOp::SetGraphicsConstantsIndirect { .. }
                 | PlannedOp::SetShaderUbo { .. }
@@ -2501,6 +2507,27 @@ impl CommandPlan {
         }
         self.ops
             .push(PlannedOp::SetVisibilityResult { mode, offset });
+        Ok(())
+    }
+
+    pub fn set_depth_bounds(&mut self, min_bound: f32, max_bound: f32) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if !min_bound.is_finite()
+            || !max_bound.is_finite()
+            || min_bound < 0.0
+            || max_bound > 1.0
+            || min_bound > max_bound
+        {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let enable = min_bound > 0.0 || max_bound < 1.0;
+        self.ops.push(PlannedOp::SetDepthBounds {
+            min_bound,
+            max_bound,
+            enable,
+        });
         Ok(())
     }
 
@@ -6927,6 +6954,31 @@ impl CommandPlan {
                         ],
                     });
                 }
+                PlannedOp::SetDepthBounds {
+                    min_bound,
+                    max_bound,
+                    enable,
+                } => {
+                    if cur_pass_id == 0 {
+                        return Err(PlanError::PassNotOpen);
+                    }
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetDepthBounds as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            u64::from(min_bound.to_bits()) | (u64::from(max_bound.to_bits()) << 32),
+                            u64::from(u32::from(enable)),
+                            0,
+                            0,
+                            0,
+                        ],
+                    });
+                }
                 PlannedOp::SetVisibilityResult { mode, offset } => {
                     if cur_pass_id == 0 {
                         return Err(PlanError::PassNotOpen);
@@ -10969,6 +11021,9 @@ fn estimate_fused_gmem_ib_budget(
                 reset_bias = true;
             }
             PlannedOp::SetVisibilityResult { .. } => {}
+            PlannedOp::SetDepthBounds { .. } => {
+                body_words = body_words.saturating_add(8);
+            }
             PlannedOp::SetBlendColor { .. } => {
                 body_words = body_words.saturating_add(8);
                 reset_blend = true;

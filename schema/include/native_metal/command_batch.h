@@ -59,6 +59,7 @@ enum NmCommandOpcode {
     NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 53,
     NM_CMD_SET_DEPTH_BIAS             = 54,
     NM_CMD_SET_VISIBILITY_RESULT      = 55,
+    NM_CMD_SET_DEPTH_BOUNDS           = 56,
 };
 
 enum NmVisibilityResultMode {
