@@ -40,18 +40,9 @@ def build(case, root):
     if(!file || fwrite(p,1,t.height*pitch,file)!=t.height*pitch || fclose(file))exit(8);
 }
 @end
-#include <dlfcn.h>
+#include "hot_device.h"
 static id<MTLDevice> load_ray_device(const char *plugin) {
-    if (!plugin || !plugin[0]) return MTLCreateSystemDefaultDevice();
-    if (!dlopen(plugin, RTLD_NOW | RTLD_GLOBAL)) {
-        fprintf(stderr, "dlopen(%s) failed: %s\\n", plugin, dlerror());
-        return nil;
-    }
-    for (id<MTLDevice> cand in MTLCopyAllDevices()) {
-        if ([cand.name containsString:@"Adreno"] || [cand.name containsString:@"Native"])
-            return cand;
-    }
-    return nil;
+    return create_device(plugin, NULL);
 }
 int main(int argc,char **argv){@autoreleasepool{
     if(!getenv("RAY_OUTPUT")) return 2;
@@ -91,7 +82,7 @@ int main(int argc,char **argv){@autoreleasepool{
                 name=Path(tmp)/"data.mm"
                 name.write_text(text)
             files.append(name)
-        sp.run(["xcrun","clang++","-std=c++20","-O2","-fobjc-arc","-I",path,*files,
+        sp.run(["xcrun","clang++","-I",Path(__file__).resolve().parent,"-framework","IOKit","-std=c++20","-O2","-fobjc-arc","-I",path,*files,
                 "-framework","Metal","-framework","Foundation","-framework","MetalKit",
                 "-framework","ModelIO","-framework","AppKit","-framework","QuartzCore",
                 "-o",f"ray{case}"],check=True)
