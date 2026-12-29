@@ -1561,6 +1561,8 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
+                        } else if (ik == "air.command_buffer") {
+                            kind = NM_AIR_ARGBUF_ICB; have_kind = true;
                         } else if (ik == "air.visible_function_table") {
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {

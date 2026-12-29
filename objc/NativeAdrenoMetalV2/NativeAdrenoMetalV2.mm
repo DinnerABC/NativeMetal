@@ -13177,9 +13177,11 @@ enum NMV2ArgBufFieldKind : uint32_t {
     kNMV2ArgBufTexture  = 2u,
     kNMV2ArgBufSampler  = 3u,
     kNMV2ArgBufVft      = 4u,
+    kNMV2ArgBufIcb      = 5u,
 };
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
-static_assert(static_cast<uint32_t>(kNMV2ArgBufConstant) == static_cast<uint32_t>(NM_AIR_ARGBUF_CONSTANT) &&
+static_assert(static_cast<uint32_t>(kNMV2ArgBufIcb) == static_cast<uint32_t>(NM_AIR_ARGBUF_ICB) &&
+              static_cast<uint32_t>(kNMV2ArgBufConstant) == static_cast<uint32_t>(NM_AIR_ARGBUF_CONSTANT) &&
               static_cast<uint32_t>(kNMV2ArgBufBuffer) == static_cast<uint32_t>(NM_AIR_ARGBUF_BUFFER) &&
               static_cast<uint32_t>(kNMV2ArgBufTexture) == static_cast<uint32_t>(NM_AIR_ARGBUF_TEXTURE) &&
               static_cast<uint32_t>(kNMV2ArgBufSampler) == static_cast<uint32_t>(NM_AIR_ARGBUF_SAMPLER) &&
@@ -24647,12 +24649,12 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
     };
     uint64_t scalar = 0ULL, cols = 1ULL, rows = 1ULL;
     switch ((NSUInteger)dt) {
+        case MTLDataTypeIndirectCommandBuffer: return setHandle(kNMV2ArgBufIcb);
         case MTLDataTypePointer: return setHandle(kNMV2ArgBufBuffer);
         case MTLDataTypeTexture: return setHandle(kNMV2ArgBufTexture);
         case MTLDataTypeSampler: return setHandle(kNMV2ArgBufSampler);
         case 78:  // MTLDataTypeComputePipeline
         case 79:  // MTLDataTypeRenderPipeline
-        case 80:  // MTLDataTypeIndirectCommandBuffer
         case 115: // MTLDataTypeVisibleFunctionTable
         case 116: // MTLDataTypeIntersectionFunctionTable
         case 117: // MTLDataTypePrimitiveAccelerationStructure
@@ -25172,7 +25174,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
 - (uint64_t)uniqueIdentifierForIndirectCommandBufferAtIndex:(NSUInteger)index
                                    inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
                                                    atOffset:(NSUInteger)offset {
-    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
+    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufIcb inBuffer:indirectArgumentBuffer atOffset:offset];
 }
 - (uint64_t)uniqueIdentifierForVisibleFunctionTableAtIndex:(NSUInteger)index
                                   inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
@@ -25482,7 +25484,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
 - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index {
     NMDrawRecords *records=(NMDrawRecords *)indirectCommandBuffer;
     uint64_t va=[records isKindOfClass:[NMDrawRecords class]] ? records.storage.gpuAddress : 0;
-    [self _writeHandle:va expectedKind:kNMV2ArgBufVft atIndex:index];
+    [self _writeHandle:va expectedKind:kNMV2ArgBufIcb atIndex:index];
 }
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {

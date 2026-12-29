@@ -30,10 +30,11 @@ int main(int argc,char **argv) { @autoreleasepool {
     if(!ps) {NSLog(@"%@",err);return 4;}
     auto cfg=[MTLIndirectCommandBufferDescriptor new];
     cfg.commandTypes=MTLIndirectCommandTypeDraw;
-    cfg.inheritBuffers=NO; cfg.inheritPipelineState=YES; cfg.maxVertexBufferBindCount=3;
+    cfg.inheritBuffers=NO; cfg.inheritPipelineState=YES; cfg.maxVertexBufferBindCount=3; cfg.maxFragmentBufferBindCount=0;
     auto icb=[d newIndirectCommandBufferWithDescriptor:cfg maxCommandCount:2 options:0];
     auto enc=[fn newArgumentEncoderWithBufferIndex:3];
-    if(!icb||!enc) return 5;
+    if(!icb) return 5;
+    if(!enc) return 10;
     id<MTLBuffer> b[4];
     for(int i=0;i<4;++i) b[i]=[d newBufferWithLength:4096 options:0];
     [enc setArgumentBuffer:b[3] offset:0];
