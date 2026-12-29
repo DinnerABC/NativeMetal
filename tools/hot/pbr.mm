@@ -78,15 +78,19 @@ int main(int argc, char **argv) { @autoreleasepool {
     auto finish=[&](int serial,int kind){
         [cb endCommandBuffer]; auto opt=[MTL4CommitOptions new];
         auto sem=dispatch_semaphore_create(0);
-        __block uint64_t handler=0;__block NSError *failure=nil;
+        __block uint64_t handler=0,begin=0,retired=0;__block NSError *failure=nil;
         [opt addFeedbackHandler:^(id<MTL4CommitFeedback> f){
-            handler=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);failure=f.error;dispatch_semaphore_signal(sem);
+            handler=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);begin=llround(f.GPUStartTime*1e9);retired=llround(f.GPUEndTime*1e9);failure=f.error;dispatch_semaphore_signal(sem);
         }];
         auto start=now();[q commit:&cb count:1 options:opt];auto ret=now();
         [q signalEvent:ev value:serial];auto sig=now();
         if(dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,5000000000LL))||failure){NSLog(@"%@",failure);return false;}
         auto wake=now();if(![ev waitUntilSignaledValue:serial timeoutMS:5000])return false;
         auto end=now();
+        if(argc==2){
+            if(!(begin>=start && retired>=begin && retired<=handler+1))return false;
+            printf("driver %d %llu %llu %llu\n",kind,begin-start,retired-begin,handler>=retired?handler-retired:0);
+        }
         printf("lat %d %llu %llu %llu %llu %llu %llu\n",kind,start,ret,sig,handler,wake,end);
         return true;
     };

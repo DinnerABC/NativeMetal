@@ -2567,8 +2567,13 @@ struct NMV2MTL4PendingWait {
                     fb->_error = earlier.error;
                 }
                 if (!fb->_error) fb->_error = cb.error;
-                fb->_gpuStartTime = startT;
-                fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+                // The callback may sit on a busy queue after retirement. Use the
+                // underlying host submission/retirement estimates, not dispatch time.
+                id<MTLCommandBuffer> firstBuffer = prior.firstObject ?: cb;
+                const CFTimeInterval begin = firstBuffer.GPUStartTime;
+                const CFTimeInterval end = cb.GPUEndTime;
+                fb->_gpuStartTime = begin > 0.0 ? begin : startT;
+                fb->_gpuEndTime = MAX(fb->_gpuStartTime, end);
                 if (fbq) {
                     dispatch_async(fbq, ^{
                         ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);

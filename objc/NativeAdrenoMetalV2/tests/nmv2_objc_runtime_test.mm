@@ -8729,6 +8729,7 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     MTL4CommitOptions *copts = [[MTL4CommitOptions alloc] init];
     [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         fbFired = (fb != nil && fb.error == nil);
+        assert(fb.GPUStartTime > 0 && fb.GPUEndTime >= fb.GPUStartTime);
         fbEnd = fb.GPUEndTime;
         dispatch_semaphore_signal(fbSem);
     }];
