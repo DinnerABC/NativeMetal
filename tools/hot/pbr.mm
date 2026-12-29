@@ -116,6 +116,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         for(int k=0;k<64;k++)printf(" %.8g",(float)p[k]);
         printf("\n");
     }
+    if(getenv("NM_PBR_RENDER_ONLY")) return 0;
     auto control=dispatch_queue_create("nm.pbr.control",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
     // Change only the probe caller, never the driver, system or game policy.
     auto initial=qos_class_self();
