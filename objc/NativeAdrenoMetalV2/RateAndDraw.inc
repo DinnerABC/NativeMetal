@@ -5,7 +5,7 @@ static bool nm_partial_encoders_enabled() {
     return flag && strcmp(flag,"1")==0;
 }
 @interface NMRateMap : NSObject <MTLRasterizationRateMap> {
-    float _axes[2][259];
+    @public float _axes[2][259];
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRasterizationRateMapDescriptor *)desc;
 @end
@@ -20,19 +20,46 @@ static bool nm_partial_encoders_enabled() {
         NSUInteger extent=i?_screenSize.height:_screenSize.width;
         float *rates=i?layer.verticalSampleStorage:layer.horizontalSampleStorage;
         if(!rates||!extent||extent>16384||!count||count>256) return nil;
-        auto *axis=_axes[i];
-        axis[0]=(float)count/extent;
-        axis[1]=(float)count;
-        for(NSUInteger k=0;k<count;k++) {
-            if(!(rates[k]>0 && rates[k]<=1)) return nil;
-            axis[k+3]=axis[k+2]+rates[k]/axis[0];
-            if(axis[k+3]<=axis[k+2]) return nil;
+        // Approximate the hardware's conservative 32-physical-pixel
+        // grid. Samples describe the rate at screen-space control points.
+        for(NSUInteger k=0;k<count;k++) if(!(rates[k]>0 && rates[k]<=1)) return nil;
+        auto rate=[&](double x) {
+            double f=fmin((double)count-1,fmax(0.,x*(count-1)/extent));
+            NSUInteger a=(NSUInteger)f,b=a+1<count?a+1:a;
+            return rates[a]+(rates[b]-rates[a])*(f-a);
+        };
+        float *axis=_axes[i];
+        unsigned pos=0,tiles=0;
+        while(pos<extent) {
+            if(tiles>=256) return nil;
+            unsigned step=32;
+            while(step<128 && pos+step<extent) {
+                double peak=fmax(rate(pos-1.),rate(pos+step+3.));
+                for(NSUInteger j=1;j+1<count;j++) {
+                    double knot=(double)extent*j/(count-1);
+                    if(knot>=pos && knot<=pos+step+1) peak=fmax(peak,rates[j]);
+                }
+                if((step+1)*(1+(unsigned)(512*peak))>32*512) break;
+                ++step;
+            }
+            unsigned remaining=extent-pos;
+            unsigned physical=32;
+            if(remaining<=step) {
+                // Preserve the exact logical edge in the last partial tile.
+                physical=(remaining*32+step-1)/step;
+                if(physical>8 && step>32) physical=(physical+7)&~7u;
+                step=remaining;
+            }
+            axis[1]=tiles*32+physical;
+            pos+=step;
+            axis[3+tiles++]=(float)pos;
         }
+        axis[0]=(float)tiles;
     }
     return self;
 }
 - (NSUInteger)layerCount { return 1; }
-- (MTLSize)physicalGranularity { return MTLSizeMake(1,1,1); }
+- (MTLSize)physicalGranularity { return MTLSizeMake(32,32,1); }
 - (MTLSizeAndAlign)parameterBufferSizeAndAlign { return MTLSizeAndAlign{sizeof(_axes),16}; }
 - (void)copyParameterDataToBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)offset {
     if(buf.device!=_device || !buf.contents || offset%16 || offset>buf.length ||
@@ -41,22 +68,19 @@ static bool nm_partial_encoders_enabled() {
 }
 - (MTLSize)physicalSizeForLayer:(NSUInteger)i {
     if(i) return MTLSizeMake(0,0,0);
-    return MTLSizeMake(ceilf(_axes[0][2+(int)_axes[0][1]]),ceilf(_axes[1][2+(int)_axes[1][1]]),1);
+    return MTLSizeMake((NSUInteger)_axes[0][1],(NSUInteger)_axes[1][1],1);
 }
 static float nm_map_axis(float *axis,float x,bool inverse) {
-    int count=(int)axis[1];
+    unsigned count=(unsigned)axis[0];
     float *t=axis+2;
     if(!(x>0)) return 0;
-    if(inverse) {
-        if(x>=t[count]) return count/axis[0];
-        int i=0;
-        while(i<count-1 && x>=t[i+1]) ++i;
-        return (i+(x-t[i])/(t[i+1]-t[i]))/axis[0];
-    }
-    float pos=x*axis[0];
-    if(pos>=count) return t[count];
-    int i=(int)pos;
-    return t[i]+(pos-i)*(t[i+1]-t[i]);
+    if(x>=(inverse?axis[1]:t[count])) return inverse?t[count]:axis[1];
+    unsigned i=0;
+    if(inverse) i=(unsigned)x/32;
+    else while(i+1<count && x>=t[i+1]) ++i;
+    float len=fminf(32,axis[1]-i*32);
+    if(inverse) return t[i]+(x-i*32)*(t[i+1]-t[i])/len;
+    return i*32+(x-t[i])*len/(t[i+1]-t[i]);
 }
 - (MTLCoordinate2D)mapScreenToPhysicalCoordinates:(MTLCoordinate2D)p forLayer:(NSUInteger)i {
     if(i) return {};

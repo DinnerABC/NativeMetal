@@ -1,5 +1,5 @@
-// One layer, two axes. Each axis holds sample density, count and
-// 257 cumulative physical coordinates in screen order.
+// One layer, two axes. Each axis holds tile count, physical width and
+// 257 logical boundaries in physical order.
 bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out) {
     uint64_t layer=1;
     if(a.size()!=3 || !a[0].ssa || !a[1].is_ptr || !a[2].ssa ||
@@ -20,13 +20,22 @@ bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out) {
             v=val.ssa;
             return true;
         };
-        nir_def *scale,*count,*lo,*hi;
-        if(!read(0,nullptr,scale)||!read(1,nullptr,count)) return false;
-        auto *pos=nir_fmul(&b_,nir_channel(&b_,a[0].ssa,axis),scale);
-        pos=nir_fmax(&b_,nir_imm_float(&b_,0),nir_fmin(&b_,pos,count));
-        auto *idx=nir_umin(&b_,nir_f2u32(&b_,pos),nir_imm_int(&b_,255));
+        nir_def *tiles,*width,*lo,*hi;
+        if(!read(0,nullptr,tiles)||!read(1,nullptr,width)) return false;
+        auto *x=nir_fmax(&b_,nir_channel(&b_,a[0].ssa,axis),nir_imm_float(&b_,0));
+        auto *idx=nir_imm_int(&b_,0);
+        for(int step=128;step;step/=2) {
+            auto *trial=nir_iadd_imm(&b_,idx,step);
+            nir_def *edge;
+            if(!read(2,trial,edge)) return false;
+            auto *take=nir_iand(&b_,nir_flt(&b_,nir_u2f32(&b_,trial),tiles),nir_fge(&b_,x,edge));
+            idx=nir_bcsel(&b_,take,trial,idx);
+        }
         if(!read(2,idx,lo)||!read(3,idx,hi)) return false;
-        result[axis]=nir_flrp(&b_,lo,hi,nir_fsub(&b_,pos,nir_u2f32(&b_,idx)));
+        auto *origin=nir_fmul_imm(&b_,nir_u2f32(&b_,idx),32);
+        auto *len=nir_fmin(&b_,nir_fsub(&b_,width,origin),nir_imm_float(&b_,32));
+        auto *frac=nir_fsat(&b_,nir_fdiv(&b_,nir_fsub(&b_,x,lo),nir_fsub(&b_,hi,lo)));
+        result[axis]=nir_fadd(&b_,origin,nir_fmul(&b_,frac,len));
     }
     out.ssa=nir_vec2(&b_,result[0],result[1]);
     return true;

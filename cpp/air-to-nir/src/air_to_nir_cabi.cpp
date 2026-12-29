@@ -615,7 +615,7 @@ const char *nm_air_compiler_revision(void) {
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
         // v129 adds view bounds and cooperative TensorOps lowering.
-        std::string tag = "air-to-nir-v129-tensor-simd-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v130-rate-grid-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";

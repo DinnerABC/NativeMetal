@@ -14770,6 +14770,7 @@ struct NMV2SingleSampleResolveCopy {
 };
 
 @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+    id<MTLRasterizationRateMap> _rateAttachment;
     NSMutableArray<id<MTLBuffer>> *_icbResources;
 @public
     NMV2CommandBuffer *_cmdBuf;
@@ -34338,6 +34339,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
         enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
     }
+    if(nm_partial_encoders_enabled() && [desc.rasterizationRateMap isKindOfClass:[NMRateMap class]])
+        enc->_rateAttachment=desc.rasterizationRateMap;
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
@@ -34347,6 +34350,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     // pm4-a740 `emit_metal_default_dynamic_state` already emits exact (0,0,W,H,0,1) default
     // viewport/scissor and (0,0,0,0) blend color on pass begin; leave dirty=NO so passes using
     // default dynamic state skip redundant FFI calls and avoid per-tile GMEM viewport resets!
+    if(enc->_rateAttachment) {
+        MTLSize screen=enc->_rateAttachment.screenSize;
+        enc->_slots->viewports[0].width=screen.width;
+        enc->_slots->viewports[0].height=screen.height;
+        enc->_slots->scissors[0]=MTLScissorRect{0,0,screen.width,screen.height};
+    }
     enc->_viewportScissorDirty = NO;
     enc->_cullMode = NM_CULL_NONE;
     // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
@@ -42152,6 +42161,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
+    if(_rateAttachment) {
+        // Opt-in, single viewport, full-screen direct draws only. Each
+        // physical tile gets its own affine viewport and disjoint scissor.
+        NMRateMap *map=(NMRateMap *)_rateAttachment;
+        const auto vp=_slots->viewports[0];
+        const auto sc=_slots->scissors[0];
+        auto phys=[map physicalSizeForLayer:0];
+        if(_viewportCount!=1 || _scissorCount!=1 || sc.x || sc.y ||
+           sc.width<map.screenSize.width || sc.height<map.screenSize.height ||
+           phys.width>_renderWidth || phys.height>_renderHeight) {
+            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported rate-map viewport or attachment"];
+            return;
+        }
+        for(NSUInteger y=0;y<phys.height;y+=32) for(NSUInteger x=0;x<phys.width;x+=32) {
+            const auto *u=map->_axes[0]+2+x/32,*v=map->_axes[1]+2+y/32;
+            NSUInteger w=std::min<NSUInteger>(32,phys.width-x),h=std::min<NSUInteger>(32,phys.height-y);
+            double sx=w/(u[1]-u[0]),sy=h/(v[1]-v[0]);
+            [self setViewport:MTLViewport{x+(vp.originX-u[0])*sx,y+(vp.originY-v[0])*sy,
+                vp.width*sx,vp.height*sy,vp.znear,vp.zfar}];
+            [self setScissorRect:MTLScissorRect{x,y,w,h}];
+            if(![self _flushDrawStateAndCommitDraw:&drawTail]) {
+                [self setViewport:vp]; [self setScissorRect:sc]; return;
+            }
+            _hasDrawnInPass=YES;
+            _cmdBuf->_diagDrawCount++;
+            _cmdBuf->_hasGpuCommands=YES;
+        }
+        [self setViewport:vp]; [self setScissorRect:sc];
+        return;
+    }
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
