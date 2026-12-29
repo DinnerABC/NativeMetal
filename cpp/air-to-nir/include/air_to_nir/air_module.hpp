@@ -241,6 +241,8 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    AccelerationStructure,
+    IntersectionFunctionTable,
 };
 
 enum class AirInterpMode : uint8_t {

@@ -4053,6 +4053,20 @@ private:
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
                 break;
             }
+            case AirArgKind::AccelerationStructure:
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "raytracing acceleration_structure argument arg " +
+                                std::to_string(arg.arg_index) + " (" + arg.arg_name + ")" +
+                                " loc=" + std::to_string(arg.location_index) +
+                                " type=" + arg.type_name +
+                                " (Adreno 740 RT traversal/intersection not yet implemented)");
+            case AirArgKind::IntersectionFunctionTable:
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "raytracing intersection_function_table argument arg " +
+                                std::to_string(arg.arg_index) + " (" + arg.arg_name + ")" +
+                                " loc=" + std::to_string(arg.location_index) +
+                                " type=" + arg.type_name +
+                                " (Adreno 740 RT intersection function table not yet implemented)");
             default:
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             "unsupported AIR entry argument metadata for arg " +

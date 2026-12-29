@@ -40,12 +40,33 @@ def build(case, root):
     if(!file || fwrite(p,1,t.height*pitch,file)!=t.height*pitch || fclose(file))exit(8);
 }
 @end
+#include <dlfcn.h>
+static id<MTLDevice> load_ray_device(const char *plugin) {
+    if (!plugin || !plugin[0]) return MTLCreateSystemDefaultDevice();
+    if (!dlopen(plugin, RTLD_NOW | RTLD_GLOBAL)) {
+        fprintf(stderr, "dlopen(%s) failed: %s\\n", plugin, dlerror());
+        return nil;
+    }
+    for (id<MTLDevice> cand in MTLCopyAllDevices()) {
+        if ([cand.name containsString:@"Adreno"] || [cand.name containsString:@"Native"])
+            return cand;
+    }
+    return nil;
+}
 int main(int argc,char **argv){@autoreleasepool{
     if(!getenv("RAY_OUTPUT")) return 2;
     srand(17);
-    auto d=MTLCreateSystemDefaultDevice();
+    bool motion=false;
+    const char *plugin=getenv("RAY_PLUGIN");
+    for(int i=1;i<argc;++i){
+        if(!strcmp(argv[i],"--plugin") && i+1<argc) plugin=argv[++i];
+        else motion=true;
+    }
+    auto d=load_ray_device(plugin);
+    if(!d){ fprintf(stderr,"ray: failed to acquire Metal device\\n"); return 1; }
+    fprintf(stderr,"ray: device=%s supportsRaytracing=%d motion=%d\\n",
+            d.name.UTF8String,(int)d.supportsRaytracing,(int)motion);
     if(!d.supportsRaytracing)return 3;
-    bool motion=argc>1;
 ''' + ('''    auto scene=[Scene newMotionBlurSceneWithDevice:d usePrimitiveMotion:motion];
     auto renderer=[[Renderer alloc] initWithDevice:d scene:scene usePrimitiveMotion:motion];
 ''' if case==47 else '''    auto renderer=[[Renderer alloc] initWithDevice:d];

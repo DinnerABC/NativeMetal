@@ -54,10 +54,27 @@ s=s[:start]+r'''[compEnc endEncoding];
     if(!lit || !changes || nonfinite) exit(9);
 }
 ''' + s[end:] + '''
-int main(void){ @autoreleasepool {
+#include <dlfcn.h>
+static id<MTLDevice> load_ray_device(const char *plugin) {
+    if (!plugin || !plugin[0]) return MTLCreateSystemDefaultDevice();
+    if (!dlopen(plugin, RTLD_NOW | RTLD_GLOBAL)) {
+        fprintf(stderr, "dlopen(%s) failed: %s\\n", plugin, dlerror());
+        return nil;
+    }
+    for (id<MTLDevice> cand in MTLCopyAllDevices()) {
+        if ([cand.name containsString:@"Adreno"] || [cand.name containsString:@"Native"])
+            return cand;
+    }
+    return nil;
+}
+int main(int argc, char **argv){ @autoreleasepool {
     if(!getenv("RAY_OUTPUT"))return 2;
-    id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
-    if(!dev.supportsRaytracing)return 3;
+    const char *plugin = argc > 1 ? argv[1] : getenv("RAY_PLUGIN");
+    id<MTLDevice> dev = load_ray_device(plugin);
+    if(!dev) { fprintf(stderr, "ray44: failed to acquire Metal device\\n"); return 1; }
+    fprintf(stderr, "ray44: device=%s supportsRaytracing=%d\\n",
+            dev.name.UTF8String, (int)dev.supportsRaytracing);
+    if(!dev.supportsRaytracing) return 3;
     MTKView *view=[[MTKView alloc] initWithFrame:CGRectMake(0,0,96,64) device:dev];
     view.paused=YES; view.autoResizeDrawable=NO; view.drawableSize=CGSizeMake(96,64);
     AAPLRenderer *renderer=[[AAPLRenderer alloc] initWithMetalKitView:view size:view.drawableSize];
