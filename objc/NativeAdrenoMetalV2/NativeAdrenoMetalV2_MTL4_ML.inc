@@ -395,6 +395,7 @@ enum NMV2MLOpKind : uint32_t {
     NM_V2_ML_OP_DIV       = 12u,
     NM_V2_ML_OP_SIGMOID   = 13u,
     NM_V2_ML_OP_SDPA      = 14u,
+    NM_V2_ML_OP_CONV2D    = 15u,
 };
 
 static inline bool nm_v2_ml_is_unary_op(NMV2MLOpKind k) {
@@ -504,12 +505,21 @@ static bool nm_v2_ml_apply_unary_in_place(NMV2MLOpKind op,
 
 static bool nm_v2_ml_apply_post_ops(const std::vector<NMV2MLOpKind> &postOps, NMV2Tensor *outTensor) {
     if (postOps.empty()) return true;
-    if (!outTensor || !outTensor->_backingBuffer || outTensor->_rank != 2 ||
-        outTensor->_dims[0] <= 0 || outTensor->_dims[1] <= 0) return false;
+    if (!outTensor || !outTensor->_backingBuffer) return false;
     const bool fp16 = outTensor->_dataType == MTLTensorDataTypeFloat16;
     if (!fp16 && outTensor->_dataType != MTLTensorDataTypeFloat32) return false;
-    const size_t cols = static_cast<size_t>(outTensor->_dims[0]);
-    const size_t rows = static_cast<size_t>(outTensor->_dims[1]);
+    size_t cols = 0, rows = 0;
+    if (outTensor->_rank == 2 && outTensor->_dims[0] > 0 && outTensor->_dims[1] > 0) {
+        cols = static_cast<size_t>(outTensor->_dims[0]);
+        rows = static_cast<size_t>(outTensor->_dims[1]);
+    } else if (outTensor->_rank == 4 &&
+               outTensor->_dims[0] > 0 && outTensor->_dims[1] > 0 &&
+               outTensor->_dims[2] > 0 && outTensor->_dims[3] > 0) {
+        cols = static_cast<size_t>(outTensor->_dims[0]) * static_cast<size_t>(outTensor->_dims[1]);
+        rows = static_cast<size_t>(outTensor->_dims[2]) * static_cast<size_t>(outTensor->_dims[3]);
+    } else {
+        return false;
+    }
     const size_t elemSz = fp16 ? sizeof(uint16_t) : sizeof(float);
     const size_t offset = static_cast<size_t>(outTensor->_bufferOffset);
     const size_t length = static_cast<size_t>([outTensor->_backingBuffer length]);
@@ -521,6 +531,9 @@ static bool nm_v2_ml_apply_post_ops(const std::vector<NMV2MLOpKind> &postOps, NM
     if (reinterpret_cast<uintptr_t>(base) % alignment != 0) return false;
     for (const NMV2MLOpKind op : postOps) {
         if (!nm_v2_ml_is_unary_op(op)) return false;
+        if (outTensor->_rank == 4 &&
+            (op == NM_V2_ML_OP_SOFTMAX || op == NM_V2_ML_OP_LAYERNORM || op == NM_V2_ML_OP_RMSNORM))
+            return false;
     }
     for (const NMV2MLOpKind op : postOps) {
         if (!nm_v2_ml_apply_unary_in_place(op, base, cols, rows, fp16)) return false;
@@ -702,6 +715,7 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         else if (matches("div")) found = NM_V2_ML_OP_DIV;
         else if (matches("sigmoid")) found = NM_V2_ML_OP_SIGMOID;
         else if (matches("scaled_dot_product_attention") || matches("sdpa") || matches("attention")) found = NM_V2_ML_OP_SDPA;
+        else if (matches("conv2d") || matches("convolution_2d")) found = NM_V2_ML_OP_CONV2D;
         else continue;
         seqOps.push_back(found);
     }
@@ -736,6 +750,13 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         specs.push_back({n0, 0u, NO,  dt, 2u});
         specs.push_back({n1, 1u, NO,  dt, 2u});
         specs.push_back({n2, 2u, YES, dt, 2u});
+    } else if (opKind == NM_V2_ML_OP_CONV2D) {
+        std::string n0 = nm_v2_bytes_contains(modelData, "inputA") ? "inputA" : "input0";
+        std::string n1 = nm_v2_bytes_contains(modelData, "weight") ? "weight" : "input1";
+        std::string n2 = nm_v2_bytes_contains(modelData, "output") ? "output" : "output0";
+        specs.push_back({n0, 0u, NO,  dt, 4u});
+        specs.push_back({n1, 1u, NO,  dt, 4u});
+        specs.push_back({n2, 2u, YES, dt, 4u});
     } else if (opKind == NM_V2_ML_OP_SDPA) {
         std::string n0 = nm_v2_bytes_contains(modelData, "query") ? "query" : "input0";
         std::string n1 = nm_v2_bytes_contains(modelData, "key") ? "key" : "input1";
@@ -844,7 +865,7 @@ struct NMV2MLConcreteBinding {
                 }
             }
         }
-        if (!sp.isOutput && cb.dims[0] > (INT32_MAX - 4095) / 4 / cb.dims[1]) {
+        if (!sp.isOutput && sp.rank == 2 && cb.dims[0] > (INT32_MAX - 4095) / 4 / cb.dims[1]) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ML input exceeds RPC allocation limit");
             return nil;
         }
@@ -884,6 +905,19 @@ struct NMV2MLConcreteBinding {
         }
         out.dims[0] = a.dims[0];
         out.dims[1] = a.dims[1];
+        _intermediatesHeapSize = 4096u;
+    } else if (_opKind == NM_V2_ML_OP_CONV2D && _bindings.size() == 3u) {
+        const auto &x = _bindings[0]; // [W_in, H_in, C_in, N]
+        const auto &w = _bindings[1]; // [kW, kH, C_in, C_out]
+        auto &out = _bindings[2];     // [W_out, H_out, C_out, N]
+        if (x.dims[0] < w.dims[0] || x.dims[1] < w.dims[1] || x.dims[2] != w.dims[2]) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Conv2D input/weight dimensions mismatch");
+            return nil;
+        }
+        out.dims[0] = x.dims[0] - w.dims[0] + 1;
+        out.dims[1] = x.dims[1] - w.dims[1] + 1;
+        out.dims[2] = w.dims[3];
+        out.dims[3] = x.dims[3];
         _intermediatesHeapSize = 4096u;
     } else if (_opKind == NM_V2_ML_OP_SDPA && _bindings.size() == 4u) {
         const auto &q = _bindings[0]; // [d_k, seq_q]
@@ -964,9 +998,20 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
     for (uint32_t i = 0; i < d.tensorCount; ++i) {
         const auto &spec = pso->_bindings[i];
         NMV2Tensor *t = d.tensors[i];
-        if (!t || t->_rank != 2 || spec.rank != 2 || t->_dataType != spec.dataType ||
-            t->_dims[0] != spec.dims[0] || t->_dims[1] != spec.dims[1] ||
-            t->_strides[0] != 1 || t->_strides[1] != t->_dims[0]) return false;
+        if (!t || t->_rank != spec.rank || t->_dataType != spec.dataType) return false;
+        if (spec.rank == 2) {
+            if (t->_dims[0] != spec.dims[0] || t->_dims[1] != spec.dims[1] ||
+                t->_strides[0] != 1 || t->_strides[1] != t->_dims[0]) return false;
+        } else if (spec.rank == 4) {
+            if (t->_dims[0] != spec.dims[0] || t->_dims[1] != spec.dims[1] ||
+                t->_dims[2] != spec.dims[2] || t->_dims[3] != spec.dims[3] ||
+                t->_strides[0] != 1 ||
+                t->_strides[1] != t->_dims[0] ||
+                t->_strides[2] != t->_dims[0] * t->_dims[1] ||
+                t->_strides[3] != t->_dims[0] * t->_dims[1] * t->_dims[2]) return false;
+        } else {
+            return false;
+        }
     }
     NMV2Tensor *out = d.tensors[d.tensorCount - 1];
     for (uint32_t i = 0; i + 1 < d.tensorCount; ++i) {
@@ -976,6 +1021,93 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             out->_bufferOffset < in->_bufferOffset + in->_byteSize) return false;
     }
     auto &htp = nm_v2_mtl4_htp_runtime();
+
+    if (pso->_opKind == NM_V2_ML_OP_CONV2D) {
+        if (d.tensorCount != 3u) return false;
+        auto tX = d.tensors[0];
+        auto tW = d.tensors[1];
+        auto tY = d.tensors[2];
+        if (!tX || !tW || !tY || !tX->_backingBuffer || !tW->_backingBuffer || !tY->_backingBuffer)
+            return false;
+        const auto dtype = tX->_dataType;
+        if (tW->_dataType != dtype || tY->_dataType != dtype ||
+            (dtype != MTLTensorDataTypeFloat32 && dtype != MTLTensorDataTypeFloat16))
+            return false;
+        for (size_t i = 0; i < 4u; ++i) {
+            if (tX->_dims[i] <= 0 || tW->_dims[i] <= 0 || tY->_dims[i] <= 0) return false;
+        }
+        const size_t W = static_cast<size_t>(tX->_dims[0]);
+        const size_t H = static_cast<size_t>(tX->_dims[1]);
+        const size_t Cin = static_cast<size_t>(tX->_dims[2]);
+        const size_t N = static_cast<size_t>(tX->_dims[3]);
+        const size_t kW = static_cast<size_t>(tW->_dims[0]);
+        const size_t kH = static_cast<size_t>(tW->_dims[1]);
+        const size_t Cout = static_cast<size_t>(tW->_dims[3]);
+        if (W < kW || H < kH || static_cast<size_t>(tW->_dims[2]) != Cin) return false;
+        const size_t Wo = W - kW + 1u;
+        const size_t Ho = H - kH + 1u;
+        if (static_cast<size_t>(tY->_dims[0]) != Wo || static_cast<size_t>(tY->_dims[1]) != Ho ||
+            static_cast<size_t>(tY->_dims[2]) != Cout || static_cast<size_t>(tY->_dims[3]) != N)
+            return false;
+        const bool fp16 = dtype == MTLTensorDataTypeFloat16;
+        const size_t elemSize = fp16 ? sizeof(uint16_t) : sizeof(float);
+        const auto getBytes = [elemSize](auto t) -> uint8_t * {
+            const size_t length = static_cast<size_t>([t->_backingBuffer length]);
+            const size_t offset = static_cast<size_t>(t->_bufferOffset);
+            if (offset > length) return nullptr;
+            size_t available = (length - offset) / elemSize;
+            for (size_t i = 0; i < 4u; ++i) {
+                const size_t extent = static_cast<size_t>(t->_dims[i]);
+                if (extent > available) return nullptr;
+                available /= extent;
+            }
+            auto *base = static_cast<uint8_t *>([t->_backingBuffer contents]);
+            return base ? base + offset : nullptr;
+        };
+        const uint8_t *X = getBytes(tX);
+        const uint8_t *F = getBytes(tW);
+        uint8_t *Y = getBytes(tY);
+        if (!X || !F || !Y) return false;
+        const auto load = [fp16](const uint8_t *base, size_t i) -> double {
+            if (fp16) {
+                uint16_t value;
+                __builtin_memcpy(&value, base + i * sizeof(value), sizeof(value));
+                return static_cast<double>(nm_v2_f16_to_f32(value));
+            }
+            float value;
+            __builtin_memcpy(&value, base + i * sizeof(value), sizeof(value));
+            return static_cast<double>(value);
+        };
+        const auto store = [fp16, Y](size_t i, double sum) {
+            const float value = static_cast<float>(sum);
+            if (fp16) {
+                const uint16_t bits = nm_v2_f32_to_f16(value);
+                __builtin_memcpy(Y + i * sizeof(bits), &bits, sizeof(bits));
+            } else {
+                __builtin_memcpy(Y + i * sizeof(value), &value, sizeof(value));
+            }
+        };
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t oc = 0; oc < Cout; ++oc) {
+                for (size_t oy = 0; oy < Ho; ++oy) {
+                    for (size_t ox = 0; ox < Wo; ++ox) {
+                        double sum = 0.0;
+                        for (size_t ic = 0; ic < Cin; ++ic) {
+                            for (size_t ky = 0; ky < kH; ++ky) {
+                                const size_t xi = ((n * Cin + ic) * H + oy + ky) * W + ox;
+                                const size_t wi = ((oc * Cin + ic) * kH + ky) * kW;
+                                for (size_t kx = 0; kx < kW; ++kx)
+                                    sum += load(X, xi + kx) * load(F, wi + kx);
+                            }
+                        }
+                        store(((n * Cout + oc) * Ho + oy) * Wo + ox, sum);
+                    }
+                }
+            }
+        }
+        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
 
     if (pso->_opKind == NM_V2_ML_OP_MATMUL && d.tensorCount >= 3u &&
         d.tensors[0] && d.tensors[1] && d.tensors[2]) {
