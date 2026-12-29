@@ -29,7 +29,10 @@ int main(int argc,char **argv) { @autoreleasepool {
         auto t=[d newTensorWithDescriptor:td error:&e];
         if (!t) { NSLog(@"%@",e); exit(3); }
         __fp16 weights[256]={};
-        if(idx!=5)for(int y=0;y<h;y++)weights[y*w+(3*y+idx)%w]=0.5f;
+        if(idx!=5)for(int y=0;y<h;y++) {
+            int col=getenv("VARIED")?((y+idx-6)%3):(3*y+idx)%w;
+            weights[y*w+col]=0.5f;
+        }
         [t replaceSliceOrigin:ext(rank,zero) sliceDimensions:t.dimensions withBytes:weights strides:ext(rank,strides)];
         [at setResource:t.gpuResourceID atBufferIndex:idx];[rs addAllocation:t];
         return t;

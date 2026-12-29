@@ -11,7 +11,11 @@ int main(int argc,char **argv) { @autoreleasepool {
     auto fn=[lib newFunctionWithName:@"matrix_multiplication_kernel"];
     auto ps=[d newComputePipelineStateWithFunction:fn error:&err];
     if (!ps) { NSLog(@"%@",err); return 2; }
+    #ifdef MULTITILE
+    constexpr int m=128,n=128,k=32;
+#else
     constexpr int m=64,n=64,k=64;
+#endif
     __fp16 A[m*k],B[k*n],C[m*n]={};
     for(int i=0;i<m*k;++i) A[i]=(i*7%13-6)*0.125f;
     for(int i=0;i<k*n;++i) B[i]=(i*3%17-8)*0.125f;
