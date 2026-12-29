@@ -75,6 +75,7 @@ struct NMV2HtpRuntime {
     uint32_t features = 0;
     bool triedLoad = false;
     bool live = false;
+    bool warmed = false;
 
     // Persistent SMMU DMA pool + reusable pack scratch (eliminates per-dispatch mmap/unmap & heap churn)
     NMV2HtpDmaBuf packedWeights;
@@ -235,6 +236,27 @@ struct NMV2HtpRuntime {
         return rc;
     }
 
+    // Optional preparation during pipeline creation. Exercise one small
+    // reduction and release both hardware locks before returning to the app.
+    void prewarm() {
+        os_unfair_lock_lock(&lock);
+        if(!warmed && ensureOpenLocked() && (features&32u) && rpcAlloc && rpcFree) {
+            void *x=ensureDmaLocked(dmaX,4096);
+            void *w=ensureDmaLocked(dmaW,8192);
+            void *y=ensureDmaLocked(dmaY,4096);
+            if(x && w && y) {
+                memset(x,0,4096); memset(w,0,8192);
+                NMV2HtpOp op{}; op.op=NM_V2_HTP_OP_MM; op.m=32; op.n=64; op.k=64;
+                NMV2HtpRemoteArg a[4]{};
+                a[0].buf={&op,sizeof(op)}; a[1].buf={x,4096};
+                a[2].buf={w,8192}; a[3].buf={y,4096};
+                warmed=invoke64(skelHandle,0x0a030100u,a)==0;
+                if(!warmed) features &= ~32u;
+            }
+        }
+        os_unfair_lock_unlock(&lock);
+    }
+
     void release() {
         os_unfair_lock_lock(&lock);
         freeDmaLocked();
@@ -243,6 +265,7 @@ struct NMV2HtpRuntime {
         }
         skelHandle = 0ULL;
         live = false;
+        warmed = false;
         if (rpcDeinit) rpcDeinit();
         os_unfair_lock_unlock(&lock);
     }
@@ -657,6 +680,11 @@ struct NMV2MLConcreteBinding {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ML output exceeds RPC allocation limit");
             return nil;
         }
+        const char *warm=getenv("NM_MTL4_HMX_PREWARM");
+        if(warm && !strcmp(warm,"1") && out.dataType==MTLTensorDataTypeFloat16 &&
+           a.dims[1]<=2048 && b.dims[0]<=2048 && a.dims[0]<=1024 &&
+           !(a.dims[1]%32 || b.dims[0]%64 || a.dims[0]%64))
+            nm_v2_mtl4_htp_runtime().prewarm();
         const NSUInteger elemSz = nm_v2_tensor_elem_size(out.dataType);
         _intermediatesHeapSize = std::max<NSUInteger>(4096u, (NSUInteger)(out.dims[0] * out.dims[1] * (NSInteger)elemSz));
     } else if ((_opKind == NM_V2_ML_OP_ADD || _opKind == NM_V2_ML_OP_MUL) && _bindings.size() == 3u) {
