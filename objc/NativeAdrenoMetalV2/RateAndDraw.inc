@@ -33,21 +33,30 @@ static bool nm_partial_encoders_enabled() {
         while(pos<extent) {
             if(tiles>=256) return nil;
             unsigned step=32;
-            while(step<128 && pos+step<extent) {
-                double peak=fmax(rate(pos-1.),rate(pos+step+3.));
+            while(step<128) {
+                // Evaluate the two outermost pixel centers and any interior peak.
+                double peak=fmax(rate(pos+.5),rate(pos+step+.5));
                 for(NSUInteger j=1;j+1<count;j++) {
                     double knot=(double)extent*j/(count-1);
                     if(knot>=pos && knot<=pos+step+1) peak=fmax(peak,rates[j]);
                 }
-                if((step+1)*(1+(unsigned)(512*peak))>32*512) break;
+                if((step+1)*(peak+1./256)>32) break;
                 ++step;
             }
             unsigned remaining=extent-pos;
             unsigned physical=32;
             if(remaining<=step) {
                 // Preserve the exact logical edge in the last partial tile.
-                physical=(remaining*32+step-1)/step;
-                if(physical>8 && step>32) physical=(physical+7)&~7u;
+                // A partial tile still needs an integral logical span per
+                // 32 physical pixels. Pick the least compression that fits.
+                physical=std::min(remaining,32u);
+                for(unsigned span=33;span<=step;span++) {
+                    if((remaining*32)%span) continue;
+                    unsigned width=remaining*32/span;
+                    if(width>=32) continue;
+                    physical=width;
+                    break;
+                }
                 step=remaining;
             }
             axis[1]=tiles*32+physical;
