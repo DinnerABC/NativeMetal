@@ -25206,6 +25206,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
 @end
 
 #include "RateAndDraw.inc"
+#include "SoftRayTracing.inc"
 @implementation NMV2ArgumentEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLArgumentEncoder"; }
 
@@ -31880,6 +31881,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     [_waitCond unlock];
 }
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    if (!nm_soft_rt_enabled()) return nil;
+    return [[NMV2AccelerationStructureCommandEncoder alloc] initWithDevice:(id<MTLDevice>)_device];
+}
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)descriptor {
+    (void)descriptor;
+    return [self accelerationStructureCommandEncoder];
+}
+
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NM_CPUPROF_SCOPE(kNmProfBlitEnc);
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
@@ -44673,11 +44683,11 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
-- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracing { return nm_soft_rt_enabled() ? YES : NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (BOOL)supportsFunctionPointers { return NO; }
 - (BOOL)supportsFunctionPointersFromRender { return NO; }
-- (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (BOOL)supportsPrimitiveMotionBlur { return nm_soft_rt_enabled() ? YES : NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)isFloat32FilteringSupported { return YES; }
 - (BOOL)supports32BitMSAA { return YES; }
@@ -53986,9 +53996,24 @@ static void nm_v2_fill_base_limits(id device);
                                                       sizeHint:0u
                                                      alignHint:0u];
 }
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    if (!nm_soft_rt_enabled()) return MTLAccelerationStructureSizes{0, 0, 0};
+    return nm_rt_compute_sizes(descriptor);
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+    if (!nm_soft_rt_enabled()) return nil;
+    return [[NMV2AccelerationStructure alloc] initWithDevice:(id<MTLDevice>)self size:size];
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    if (!nm_soft_rt_enabled()) return nil;
+    MTLAccelerationStructureSizes sz = nm_rt_compute_sizes(descriptor);
+    return [[NMV2AccelerationStructure alloc] initWithDevice:(id<MTLDevice>)self size:sz.accelerationStructureSize];
+}
 - (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
-    (void)descriptor;
-    return nil;
+    if (!nm_soft_rt_enabled() || ![descriptor isKindOfClass:[MTLIntersectionFunctionTableDescriptor class]])
+        return nil;
+    auto *d = (MTLIntersectionFunctionTableDescriptor *)descriptor;
+    return [[NMV2IntersectionFunctionTable alloc] initWithDevice:(id<MTLDevice>)self count:d.functionCount];
 }
 // -newSharedTextureWithDescriptor: / -newSharedTextureWithHandle: are left to _MTLDevice, which builds them on
 // -copyIOSurfaceSharedTextureProperties: and -newTextureWithDescriptor:iosurface:plane: above.

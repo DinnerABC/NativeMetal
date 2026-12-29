@@ -9774,6 +9774,224 @@ static void test_metal4_ml_fp16_prewarm_and_fallback(id<MTLDevice> dev) {
     [fm removeItemAtPath:tmpRoot error:nil];
     printf("PASS: Metal 4 FP16 ML .mtlpackage E2E with NM_MTL4_HMX_PREWARM=1 and fallback\n");
 }
+
+#include "SoftRayTracing.h"
+
+extern "C" bool nm_v2_soft_rt_trace_tlas(id<MTLAccelerationStructure> tlas,
+                                         const nm::rt::Ray *ray,
+                                         nm::rt::Hit *outHit,
+                                         bool (*acceptFn)(const nm::rt::Hit *, void *),
+                                         void *ctx);
+
+static void test_metal4_soft_rt_bvh_instancing_motion_and_curves(id<MTLDevice> dev) {
+    // Default capability must remain NO unless NM_V2_TEST_RAYTRACING=1 is opted in.
+    assert(!dev.supportsRaytracing);
+    assert(!dev.supportsPrimitiveMotionBlur);
+
+    const char *prevRt = getenv("NM_V2_TEST_RAYTRACING");
+    std::string savedRt = prevRt ? prevRt : "";
+    setenv("NM_V2_TEST_RAYTRACING", "1", 1);
+    assert(dev.supportsRaytracing);
+    assert(dev.supportsPrimitiveMotionBlur);
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLAccelerationStructureCommandEncoder> asEnc = [cb accelerationStructureCommandEncoder];
+    assert(asEnc != nil);
+
+    // 1. Apple 44 pattern: Triangle BLAS + 2-instance TLAS (translated & rotated)
+    const float triVerts[9] = {
+        0.f, 0.f, 0.f,
+        2.f, 0.f, 0.f,
+        0.f, 2.f, 0.f,
+    };
+    id<MTLBuffer> vb = [dev newBufferWithBytes:triVerts length:sizeof(triVerts) options:MTLResourceStorageModeShared];
+    auto *triGeom = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    triGeom.vertexBuffer = vb;
+    triGeom.vertexStride = 12;
+    triGeom.triangleCount = 1;
+    auto *primDesc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    primDesc.geometryDescriptors = @[triGeom];
+
+    MTLAccelerationStructureSizes blasSz = [dev accelerationStructureSizesWithDescriptor:primDesc];
+    assert(blasSz.accelerationStructureSize >= 4096);
+    id<MTLAccelerationStructure> blasObj = [dev newAccelerationStructureWithSize:blasSz.accelerationStructureSize];
+    assert(blasObj != nil);
+    id<MTLBuffer> scratch = [dev newBufferWithLength:blasSz.buildScratchBufferSize options:MTLResourceStorageModeShared];
+    [asEnc buildAccelerationStructure:blasObj descriptor:primDesc scratchBuffer:scratch scratchBufferOffset:0];
+
+    MTLAccelerationStructureInstanceDescriptor insts[2] = {};
+    // Instance 0: identity shifted to z = -5, mask = 0x1
+    insts[0].transformationMatrix.columns[0] = {1.f, 0.f, 0.f};
+    insts[0].transformationMatrix.columns[1] = {0.f, 1.f, 0.f};
+    insts[0].transformationMatrix.columns[2] = {0.f, 0.f, 1.f};
+    insts[0].transformationMatrix.columns[3] = {0.f, 0.f, -5.f};
+    insts[0].mask = 0x1u;
+    insts[0].accelerationStructureIndex = 0;
+    insts[0].intersectionFunctionTableOffset = 0;
+    // Instance 1: shifted to x = 10, z = -3, mask = 0x2
+    insts[1].transformationMatrix.columns[0] = {1.f, 0.f, 0.f};
+    insts[1].transformationMatrix.columns[1] = {0.f, 1.f, 0.f};
+    insts[1].transformationMatrix.columns[2] = {0.f, 0.f, 1.f};
+    insts[1].transformationMatrix.columns[3] = {10.f, 0.f, -3.f};
+    insts[1].mask = 0x2u;
+    insts[1].accelerationStructureIndex = 0;
+    insts[1].intersectionFunctionTableOffset = 1;
+
+    id<MTLBuffer> ibuf = [dev newBufferWithBytes:insts length:sizeof(insts) options:MTLResourceStorageModeShared];
+    auto *tlasDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    tlasDesc.instancedAccelerationStructures = @[blasObj];
+    tlasDesc.instanceDescriptorBuffer = ibuf;
+    tlasDesc.instanceCount = 2;
+    MTLAccelerationStructureSizes tlasSz = [dev accelerationStructureSizesWithDescriptor:tlasDesc];
+    id<MTLAccelerationStructure> tlasObj = [dev newAccelerationStructureWithSize:tlasSz.accelerationStructureSize];
+    [asEnc buildAccelerationStructure:tlasObj descriptor:tlasDesc scratchBuffer:scratch scratchBufferOffset:0];
+
+    // Trace against built TLAS
+    nm::rt::Ray r0{{0.5f, 0.5f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 0.f, 0xFFu, false};
+    nm::rt::Hit h0{};
+    assert(nm_v2_soft_rt_trace_tlas(tlasObj, &r0, &h0, nullptr, nullptr));
+    assert(h0.type == nm::rt::HitType::Triangle);
+    assert(h0.instanceId == 0 && fabsf(h0.distance - 5.f) < 1e-4f);
+    assert(fabsf(h0.u - 0.25f) < 1e-4f && fabsf(h0.v - 0.25f) < 1e-4f);
+
+    // Mask filtering: ray with mask 0x2 must miss instance 0
+    nm::rt::Ray rMask{{0.5f, 0.5f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 0.f, 0x2u, false};
+    nm::rt::Hit hMask{};
+    assert(nm_v2_soft_rt_trace_tlas(tlasObj, &rMask, &hMask, nullptr, nullptr));
+    assert(hMask.type == nm::rt::HitType::None);
+    nm::rt::Ray r1{{10.5f, 0.5f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 0.f, 0x2u, false};
+    nm::rt::Hit h1{};
+    assert(nm_v2_soft_rt_trace_tlas(tlasObj, &r1, &h1, nullptr, nullptr));
+    assert(h1.type == nm::rt::HitType::Triangle && h1.instanceId == 1 && fabsf(h1.distance - 3.f) < 1e-4f);
+
+    // 2. Apple 47 pattern: Primitive Motion + Instance Motion Blur (Clamp & Vanish)
+    const float kf0Verts[9] = {0.f, 0.f, 0.f,  2.f, 0.f, 0.f,  0.f, 2.f, 0.f};
+    const float kf1Verts[9] = {0.f, 0.f, -2.f, 2.f, 0.f, -2.f, 0.f, 2.f, -2.f};
+    id<MTLBuffer> mvb0 = [dev newBufferWithBytes:kf0Verts length:sizeof(kf0Verts) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> mvb1 = [dev newBufferWithBytes:kf1Verts length:sizeof(kf1Verts) options:MTLResourceStorageModeShared];
+    auto *mkf0 = [MTLMotionKeyframeData data]; mkf0.buffer = mvb0;
+    auto *mkf1 = [MTLMotionKeyframeData data]; mkf1.buffer = mvb1;
+    auto *mTriGeom = [MTLAccelerationStructureMotionTriangleGeometryDescriptor descriptor];
+    mTriGeom.vertexBuffers = @[mkf0, mkf1];
+    mTriGeom.vertexStride = 12;
+    mTriGeom.triangleCount = 1;
+    auto *mPrimDesc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    mPrimDesc.geometryDescriptors = @[mTriGeom];
+    mPrimDesc.motionStartTime = 0.f;
+    mPrimDesc.motionEndTime = 1.f;
+    mPrimDesc.motionStartBorderMode = MTLMotionBorderModeClamp;
+    mPrimDesc.motionEndBorderMode = MTLMotionBorderModeVanish;
+
+    id<MTLAccelerationStructure> mBlas = [dev newAccelerationStructureWithDescriptor:mPrimDesc];
+    [asEnc buildAccelerationStructure:mBlas descriptor:mPrimDesc scratchBuffer:scratch scratchBufferOffset:0];
+
+    // Instance translates from z=-4 (t=0) to z=-8 (t=1), combined with prim z=0 -> -2:
+    // total z(t) = -4 - 4t - 2t = -4 - 6t => at t=0.5, z = -7!
+    MTLPackedFloat4x3 mXforms[2] = {};
+    mXforms[0].columns[0] = {1,0,0}; mXforms[0].columns[1] = {0,1,0}; mXforms[0].columns[2] = {0,0,1}; mXforms[0].columns[3] = {0,0,-4};
+    mXforms[1].columns[0] = {1,0,0}; mXforms[1].columns[1] = {0,1,0}; mXforms[1].columns[2] = {0,0,1}; mXforms[1].columns[3] = {0,0,-8};
+    id<MTLBuffer> mXfBuf = [dev newBufferWithBytes:mXforms length:sizeof(mXforms) options:MTLResourceStorageModeShared];
+    MTLAccelerationStructureMotionInstanceDescriptor mInst = {};
+    mInst.accelerationStructureIndex = 0;
+    mInst.mask = 0xFFu;
+    mInst.motionTransformsStartIndex = 0;
+    mInst.motionTransformsCount = 2;
+    mInst.motionStartTime = 0.f;
+    mInst.motionEndTime = 1.f;
+    mInst.motionStartBorderMode = MTLMotionBorderModeClamp;
+    mInst.motionEndBorderMode = MTLMotionBorderModeClamp;
+    id<MTLBuffer> mIBuf = [dev newBufferWithBytes:&mInst length:sizeof(mInst) options:MTLResourceStorageModeShared];
+    auto *mTlasDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    mTlasDesc.instancedAccelerationStructures = @[mBlas];
+    mTlasDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
+    mTlasDesc.instanceDescriptorBuffer = mIBuf;
+    mTlasDesc.instanceCount = 1;
+    mTlasDesc.motionTransformBuffer = mXfBuf;
+    mTlasDesc.motionTransformCount = 2;
+    id<MTLAccelerationStructure> mTlas = [dev newAccelerationStructureWithDescriptor:mTlasDesc];
+    [asEnc buildAccelerationStructure:mTlas descriptor:mTlasDesc scratchBuffer:scratch scratchBufferOffset:0];
+
+    nm::rt::Ray rm0{{0.5f, 0.5f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 0.0f, 0xFFu, false};
+    nm::rt::Ray rmMid{{0.5f, 0.5f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 0.5f, 0xFFu, false};
+    nm::rt::Ray rm1{{0.5f, 0.5f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 1.0f, 0xFFu, false};
+    nm::rt::Ray rmVan{{0.5f, 0.5f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 1.5f, 0xFFu, false};
+    nm::rt::Hit hm0{}, hmMid{}, hm1{}, hmVan{};
+    assert(nm_v2_soft_rt_trace_tlas(mTlas, &rm0, &hm0, nullptr, nullptr));
+    assert(nm_v2_soft_rt_trace_tlas(mTlas, &rmMid, &hmMid, nullptr, nullptr));
+    assert(nm_v2_soft_rt_trace_tlas(mTlas, &rm1, &hm1, nullptr, nullptr));
+    assert(nm_v2_soft_rt_trace_tlas(mTlas, &rmVan, &hmVan, nullptr, nullptr));
+    assert(hm0.type == nm::rt::HitType::Triangle && fabsf(hm0.distance - 4.f) < 1e-4f);
+    assert(hmMid.type == nm::rt::HitType::Triangle && fabsf(hmMid.distance - 7.f) < 1e-4f);
+    assert(hm1.type == nm::rt::HitType::Triangle && fabsf(hm1.distance - 10.f) < 1e-4f);
+    assert(hmVan.type == nm::rt::HitType::None); // vanished past motionEndTime
+
+    // 3. Apple 48 pattern: Catmull-Rom Round Curve BLAS + IFT callback filtering
+    const float cp[12] = {
+        -2.f, 0.f, -6.f,
+        -1.f, 0.f, -6.f,
+         1.f, 0.f, -6.f,
+         2.f, 0.f, -6.f,
+    };
+    const float rad[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    const uint16_t cidx[1] = {0};
+    id<MTLBuffer> cpb = [dev newBufferWithBytes:cp length:sizeof(cp) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> rb = [dev newBufferWithBytes:rad length:sizeof(rad) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> cib = [dev newBufferWithBytes:cidx length:sizeof(cidx) options:MTLResourceStorageModeShared];
+    auto *curveGeom = [MTLAccelerationStructureCurveGeometryDescriptor descriptor];
+    curveGeom.controlPointBuffer = cpb;
+    curveGeom.controlPointCount = 4;
+    curveGeom.controlPointStride = 12;
+    curveGeom.radiusBuffer = rb;
+    curveGeom.radiusStride = 4;
+    curveGeom.indexBuffer = cib;
+    curveGeom.indexType = MTLIndexTypeUInt16;
+    curveGeom.segmentCount = 1;
+    curveGeom.segmentControlPointCount = 4;
+    curveGeom.curveBasis = MTLCurveBasisCatmullRom;
+    curveGeom.curveType = MTLCurveTypeRound;
+    auto *cPrimDesc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    cPrimDesc.geometryDescriptors = @[curveGeom];
+    id<MTLAccelerationStructure> cBlas = [dev newAccelerationStructureWithDescriptor:cPrimDesc];
+    [asEnc buildAccelerationStructure:cBlas descriptor:cPrimDesc scratchBuffer:scratch scratchBufferOffset:0];
+
+    MTLAccelerationStructureInstanceDescriptor cInst = {};
+    cInst.transformationMatrix.columns[0] = {1,0,0}; cInst.transformationMatrix.columns[1] = {0,1,0};
+    cInst.transformationMatrix.columns[2] = {0,0,1}; cInst.transformationMatrix.columns[3] = {0,0,0};
+    cInst.mask = 0xFFu; cInst.accelerationStructureIndex = 0; cInst.intersectionFunctionTableOffset = 2;
+    id<MTLBuffer> cIBuf = [dev newBufferWithBytes:&cInst length:sizeof(cInst) options:MTLResourceStorageModeShared];
+    auto *cTlasDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    cTlasDesc.instancedAccelerationStructures = @[cBlas];
+    cTlasDesc.instanceDescriptorBuffer = cIBuf;
+    cTlasDesc.instanceCount = 1;
+    id<MTLAccelerationStructure> cTlas = [dev newAccelerationStructureWithDescriptor:cTlasDesc];
+    [asEnc buildAccelerationStructure:cTlas descriptor:cTlasDesc scratchBuffer:scratch scratchBufferOffset:0];
+    [asEnc endEncoding];
+
+    nm::rt::Ray rc{{0.f, 0.f, 0.f}, {0.f, 0.f, -1.f}, 0.001f, 100.f, 0.f, 0xFFu, false};
+    nm::rt::Hit hc{};
+    assert(nm_v2_soft_rt_trace_tlas(cTlas, &rc, &hc, nullptr, nullptr));
+    assert(hc.type == nm::rt::HitType::Curve);
+    assert(fabsf(hc.distance - 5.75f) < 0.02f); // z = -6, radius = 0.25 -> hit at 5.75
+    assert(fabsf(hc.u - 0.5f) < 0.05f);         // midpoint of Catmull-Rom segment [-1, 1]
+    assert(hc.iftOffset == 2u);
+
+    // Custom IFT callback rejection + IntersectionFunctionTable object creation
+    auto rejectAll = [](const nm::rt::Hit *, void *) -> bool { return false; };
+    nm::rt::Hit hcRej{};
+    assert(nm_v2_soft_rt_trace_tlas(cTlas, &rc, &hcRej, rejectAll, nullptr));
+    assert(hcRej.type == nm::rt::HitType::None);
+    auto *iftDesc = [MTLIntersectionFunctionTableDescriptor new];
+    iftDesc.functionCount = 4;
+    id<MTLIntersectionFunctionTable> ift = [(id)dev newIntersectionFunctionTableWithDescriptor:iftDesc];
+    assert(ift != nil);
+    [ift setOpaqueTriangleIntersectionFunctionWithSignature:MTLIntersectionFunctionSignatureInstancing atIndex:0];
+    [ift setOpaqueCurveIntersectionFunctionWithSignature:MTLIntersectionFunctionSignatureCurveData atIndex:2];
+
+    if (prevRt) setenv("NM_V2_TEST_RAYTRACING", savedRt.c_str(), 1);
+    else unsetenv("NM_V2_TEST_RAYTRACING");
+    printf("PASS: Metal 4 soft-RT BVH2 prototype (44 instanced triangles, 47 motion blur, 48 Catmull-Rom curves + IFT)\n");
+}
 #endif
 
 
@@ -9801,6 +10019,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_ml_pipeline_and_encoder_e2e, dev);
         NMV2_RUN_TEST(test_metal4_rate_map_invariants, dev);
         NMV2_RUN_TEST(test_metal4_ml_fp16_prewarm_and_fallback, dev);
+        NMV2_RUN_TEST(test_metal4_soft_rt_bvh_instancing_motion_and_curves, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
