@@ -10262,6 +10262,132 @@ extern "C" void nm_v2_mtl4_ml_get_stats(uint64_t *outHtpDispatches,
                                         uint64_t *outFallbackDispatches,
                                         uint32_t *outHtpArch,
                                         uint32_t *outHtpWorkers);
+extern "C" void nm_v2_mtl4_ml_get_sync_stats(uint64_t *outBarrierSyncs,
+                                             uint64_t *outFenceUpdates,
+                                             uint64_t *outFenceWaits,
+                                             uint64_t *outSyncErrors);
+extern "C" int64_t nm_v2_test_mtl4_cb_error_code(id cb4Obj);
+
+static void test_metal4_ml_sync_and_unsupported_diagnostics(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. All 5 MTL4MachineLearningCommandEncoder sync methods must emit ordering/fence ops
+        //    and advance diagnostic counters (and stay silent no-ops after endEncoding).
+        uint64_t b0 = 0, u0 = 0, w0 = 0, e0 = 0;
+        nm_v2_mtl4_ml_get_sync_stats(&b0, &u0, &w0, &e0);
+
+        id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        id<MTLFence> fWait = [dev newFence];
+        id<MTLFence> fUpdate = [dev newFence];
+        assert(alloc && cb4 && fWait && fUpdate);
+
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        uint32_t ops0 = nm_v2_test_mtl4_op_count(cb4);
+        id<MTL4MachineLearningCommandEncoder> ml = [cb4 machineLearningCommandEncoder];
+        assert(ml != nil);
+        [ml barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageMachineLearning
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+        [ml barrierAfterStages:MTLStageMachineLearning beforeQueueStages:MTLStageDispatch
+             visibilityOptions:MTL4VisibilityOptionDevice];
+        [ml barrierAfterEncoderStages:MTLStageMachineLearning beforeEncoderStages:MTLStageMachineLearning
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+        [ml waitForFence:fWait beforeEncoderStages:MTLStageMachineLearning];
+        [ml updateFence:fUpdate afterEncoderStages:MTLStageMachineLearning];
+        uint32_t opsAfter = nm_v2_test_mtl4_op_count(cb4);
+        assert(opsAfter >= ops0 + 5u);
+        assert(nm_v2_test_mtl4_cb_has_gpu_commands(cb4));
+        assert(nm_v2_test_mtl4_fence_last_signal_stages(fUpdate) != 0u);
+        assert(nm_v2_test_mtl4_cb_error_code(cb4) == 0);
+
+        uint64_t b1 = 0, u1 = 0, w1 = 0, e1 = 0;
+        nm_v2_mtl4_ml_get_sync_stats(&b1, &u1, &w1, &e1);
+        assert(b1 == b0 + 3u);
+        assert(w1 == w0 + 1u);
+        assert(u1 == u0 + 1u);
+        assert(e1 == e0);
+
+        [ml endEncoding];
+        // Post-endEncoding calls must not emit extra sync ops or bump counters.
+        [ml barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageMachineLearning
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+        [ml barrierAfterStages:MTLStageMachineLearning beforeQueueStages:MTLStageDispatch
+             visibilityOptions:MTL4VisibilityOptionDevice];
+        [ml barrierAfterEncoderStages:MTLStageMachineLearning beforeEncoderStages:MTLStageMachineLearning
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+        [ml waitForFence:fWait beforeEncoderStages:MTLStageMachineLearning];
+        [ml updateFence:fUpdate afterEncoderStages:MTLStageMachineLearning];
+        uint64_t b2 = 0, u2 = 0, w2 = 0, e2 = 0;
+        nm_v2_mtl4_ml_get_sync_stats(&b2, &u2, &w2, &e2);
+        assert(b2 == b1 && u2 == u1 && w2 == w1 && e2 == e1);
+        [cb4 endCommandBuffer];
+
+        // 2. Render encoder audited unsupported paths: defaults succeed silently,
+        //    non-default/non-zero calls record NM_V2_ERR_UNSUPPORTED on the command buffer.
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:4
+                                                                                     height:4
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+        assert(rt != nil);
+        MTL4RenderPassDescriptor *rp = [[MTL4RenderPassDescriptor alloc] init];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        auto makeRP = [&]() {
+            id<MTL4CommandBuffer> c = [dev newCommandBuffer];
+            [c beginCommandBufferWithAllocator:alloc];
+            id<MTL4RenderCommandEncoder> re = [c renderCommandEncoderWithDescriptor:rp];
+            assert(re != nil);
+            return std::make_pair(c, re);
+        };
+
+        // Defaults must NOT set an error.
+        {
+            auto [c, re] = makeRP();
+            [re setDepthTestMinBound:0.0f maxBound:1.0f];
+            [re setObjectThreadgroupMemoryLength:0u atIndex:0u];
+            [re endEncoding];
+            [c endCommandBuffer];
+            assert(nm_v2_test_mtl4_cb_error_code(c) == 0);
+        }
+        // Non-default depth bounds must set NM_V2_ERR_UNSUPPORTED.
+        {
+            auto [c, re] = makeRP();
+            [re setDepthTestMinBound:0.25f maxBound:0.75f];
+            [re endEncoding];
+            [c endCommandBuffer];
+            assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_UNSUPPORTED);
+        }
+        // Non-zero object threadgroup memory must set NM_V2_ERR_UNSUPPORTED.
+        {
+            auto [c, re] = makeRP();
+            [re setObjectThreadgroupMemoryLength:64u atIndex:0u];
+            [re endEncoding];
+            [c endCommandBuffer];
+            assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_UNSUPPORTED);
+        }
+        // Mesh and tile dispatch stubs must set NM_V2_ERR_UNSUPPORTED.
+        {
+            auto [c, re] = makeRP();
+            [re drawMeshThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+           threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+            [re endEncoding];
+            [c endCommandBuffer];
+            assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_UNSUPPORTED);
+        }
+        {
+            auto [c, re] = makeRP();
+            [re dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+            [re endEncoding];
+            [c endCommandBuffer];
+            assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_UNSUPPORTED);
+        }
+    }
+    printf("PASS: Metal 4 ML sync counters and unsupported render diagnostics\n");
+}
 
 static void test_metal4_ml_activation_and_norm_ops(id<MTLDevice> dev) {
     @autoreleasepool {
@@ -11107,6 +11233,9 @@ int main() {
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+        NMV2_RUN_TEST(test_metal4_ml_sync_and_unsupported_diagnostics, dev);
+#endif
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
         NMV2_RUN_TEST(test_sampler_descriptor_bias, dev);
