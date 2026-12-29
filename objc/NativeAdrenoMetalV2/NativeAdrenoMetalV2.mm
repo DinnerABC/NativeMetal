@@ -1336,14 +1336,14 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 
 // R7 Fix 1: Chip-aware single-sample MSAA lowering (2x/4x backing/PSOs/passes -> 1x).
 // Explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, non-empty non-"0" -> YES) always wins.
-// Otherwise default YES on Adreno 740 (0x43050a01 / unknown) and NO on Adreno 750 (0x43051401),
-// where native 2x/4x MSAA, heap MSAA layouts, and MSAA texture copies preserve exact sample counts.
+// Preserve sample IDs on A740 and A750. Single-sample lowering changes
+// fragment results even when the API advertises a multisample target.
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
     if (env != nullptr && env[0] != '\0') {
         return (strcmp(env, "0") != 0) ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
+    return (chipId == NM_ADRENO740_CHIP_ID || chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;

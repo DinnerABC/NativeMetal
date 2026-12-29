@@ -17,3 +17,5 @@ unzip -jo apple/creating-a-metal-dynamic-library.zip 'Renderer/AAPLUser*' -d lin
 xcrun metal -std=metal4.0 -dynamiclib -fvisibility=hidden link/AAPLUserDylib.metal -o libUserDylib.metallib -install_name '@executable_path/libUserDylib.metallib'
 xcrun metal -std=metal4.0 -dynamiclib link/AAPLUserCompiledFunction.metal -o libOverride.metallib -install_name '@executable_path/libOverride.metallib'
 xcrun metal -std=metal4.0 -I link -L. -lUserDylib link.metal -o link.metallib
+unzip -jo apple/rendering-a-scene-with-deferred-lighting-in-objective-c.zip 'Renderer/Shaders/AAPLGBuffer.metal' -d sun >/dev/null
+xcrun metal -std=metal4.0 -I sun gb.metal -o gb.metallib

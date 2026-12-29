@@ -116,6 +116,7 @@ int main(int argc,char**argv){@autoreleasepool{
   puts("PASS archive cross-process compute + render, format miss");
  }
 #include "stages.inc"
+#include "gb.inc"
 #include "handoff.inc"
  if(hot){
   // A deliberately unrecorded first entry must not be hidden by a valid last one.
