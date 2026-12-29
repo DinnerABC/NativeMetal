@@ -418,6 +418,8 @@ struct NMV2MTL4SmpBinding {
 }
 @end
 
+#include "NativeAdrenoMetalV2_MTL4_ML.inc"
+
 // ---------------------------------------------------------------------------
 // NMV2MTL4CounterHeap
 // ---------------------------------------------------------------------------
@@ -2242,9 +2244,15 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     NSString *_label;
     BOOL _ended;
     BOOL _committed;
+    std::vector<NMV2MTL4MLDispatch> _mlDispatches;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
+
+static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d) {
+    if (!cb4) return;
+    cb4->_mlDispatches.push_back(std::move(d));
+}
 
 @implementation NMV2MTL4CommandBuffer
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue {
@@ -2276,6 +2284,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     _ended = NO;
     _committed = NO;
     _lastWasRender = NO;
+    _mlDispatches.clear();
     [_residencySets removeAllObjects];
     _underlyingCB = [_backingQueue commandBuffer];
     if (_label) _underlyingCB.label = _label;
@@ -2344,7 +2353,9 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 }
 
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
-    return nil;
+    if (!_underlyingCB || _ended) return nil;
+    _lastWasRender = NO;
+    return [[NMV2MTL4MachineLearningCommandEncoder alloc] initWithDevice:_device commandBuffer:self];
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
@@ -2620,7 +2631,19 @@ struct NMV2MTL4PendingWait {
             } else acquired = nil;
         } else acquired = nil;
     }
-    if (single) [single commit];
+    if (single) {
+        [single commit];
+        if (count == 1 && accepted == 1 && commandBuffers &&
+            [commandBuffers[0] isKindOfClass:[NMV2MTL4CommandBuffer class]]) {
+            NMV2MTL4CommandBuffer *ncb0 = (NMV2MTL4CommandBuffer *)commandBuffers[0];
+            if (!ncb0->_mlDispatches.empty()) {
+                [single waitUntilCompleted];
+                for (const auto &d : ncb0->_mlDispatches) {
+                    nm_v2_mtl4_execute_ml_dispatch(d);
+                }
+            }
+        }
+    }
     if (acquired) {
         os_unfair_lock_lock(&_lock);
         if (_handoffEpoch == epoch) {
@@ -2629,8 +2652,18 @@ struct NMV2MTL4PendingWait {
         }
         os_unfair_lock_unlock(&_lock);
     }
-    for (id<MTLCommandBuffer> ucb : ucbs) {
-        [ucb commit];
+    for (size_t i = 0u; i < ucbs.size(); ++i) {
+        [ucbs[i] commit];
+        if (i < count && commandBuffers &&
+            [commandBuffers[i] isKindOfClass:[NMV2MTL4CommandBuffer class]]) {
+            NMV2MTL4CommandBuffer *ncbi = (NMV2MTL4CommandBuffer *)commandBuffers[i];
+            if (!ncbi->_mlDispatches.empty()) {
+                [ucbs[i] waitUntilCompleted];
+                for (const auto &d : ncbi->_mlDispatches) {
+                    nm_v2_mtl4_execute_ml_dispatch(d);
+                }
+            }
+        }
     }
 }
 
@@ -3031,9 +3064,9 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
                                                                                          error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
-    return nil;
+    return [[NMV2MTL4MachineLearningPipelineState alloc] initWithDevice:_device
+                                                             descriptor:descriptor
+                                                                  error:error];
 }
 
 - (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor
@@ -3186,6 +3219,10 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     }
     os_unfair_lock_unlock(&sQueueLock);
     return q;
+}
+
+- (nullable id<MTLLibrary>)_nmv2NewMLLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    return nm_v2_mtl4_new_ml_library_from_package((id<MTLDevice>)self, url, error);
 }
 
 - (nullable id<MTL4CommandQueue>)newMTL4CommandQueue {

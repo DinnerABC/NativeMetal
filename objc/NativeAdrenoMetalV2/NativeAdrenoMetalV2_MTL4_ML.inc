@@ -1,0 +1,860 @@
+// NativeAdrenoMetalV2_MTL4_ML.inc
+// Metal 4 MLLibrary (.mtlpackage), MTL4MachineLearningPipelineState,
+// MTL4MachineLearningCommandEncoder, and Hexagon v73 HTP FastRPC execution backend.
+// Included inside NativeAdrenoMetalV2_MTL4.inc after NativeAdrenoMetalV2_MTL4_Tensor.inc.
+
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+
+#include <dlfcn.h>
+#include <math.h>
+#include <atomic>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Hexagon HTP FastRPC dynamic bridge (libcdsprpc.dylib -> libbaldur_htp_skel.so)
+// ---------------------------------------------------------------------------
+
+struct NMV2HtpOp {
+    uint32_t op;
+    uint32_t x, w, y;
+    uint32_t m, n, k;
+    uint32_t ih, iw, r, s, t, p;
+    float a;
+};
+static_assert(sizeof(NMV2HtpOp) == 56, "BaldurHTP Op ABI");
+
+enum : uint32_t {
+    NM_V2_HTP_OP_MM   = 1u,
+    NM_V2_HTP_OP_MM32 = 2u,
+    NM_V2_HTP_OP_RELU = 14u,
+    NM_V2_HTP_OP_ADD  = 15u,
+    NM_V2_HTP_OP_MUL  = 16u,
+};
+
+struct NMV2HtpRemoteBuf {
+    void *pv;
+    size_t nLen;
+};
+
+union NMV2HtpRemoteArg {
+    NMV2HtpRemoteBuf buf;
+    uint64_t h;
+};
+
+struct NMV2HtpUnsignedCfg {
+    int domain;
+    int enable;
+};
+
+struct NMV2HtpRuntime {
+    using FnSessCtrl = int (*)(uint32_t, void *, uint32_t);
+    using FnOpen64   = int (*)(const char *, uint64_t *);
+    using FnClose64  = int (*)(uint64_t);
+    using FnInvoke64 = int (*)(uint64_t, uint32_t, NMV2HtpRemoteArg *);
+    using FnRpcAlloc = void *(*)(int, uint32_t, int);
+    using FnRpcFree  = void (*)(void *);
+    using FnRpcDeinit = void (*)(void);
+
+    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    void *dl = nullptr;
+    FnSessCtrl sessCtrl = nullptr;
+    FnOpen64 open64 = nullptr;
+    FnClose64 close64 = nullptr;
+    FnInvoke64 invoke64 = nullptr;
+    FnRpcAlloc rpcAlloc = nullptr;
+    FnRpcFree rpcFree = nullptr;
+    FnRpcDeinit rpcDeinit = nullptr;
+    uint64_t skelHandle = 0ULL;
+    uint32_t caps[8] = {0};
+    bool triedLoad = false;
+    bool live = false;
+
+    std::atomic<uint64_t> htpDispatches{0};
+    std::atomic<uint64_t> fallbackDispatches{0};
+
+    bool ensureOpenLocked() {
+        if (live) return true;
+        const char *disableEnv = getenv("NM_MTL4_ML_DISABLE_HTP");
+        if (disableEnv && disableEnv[0] != '\0' && disableEnv[0] != '0') return false;
+        if (!triedLoad) {
+            triedLoad = true;
+            const char *overridePath = getenv("NATIVE_HEXAGON_LIBCDSPRPC");
+            const char *candidates[] = {
+                overridePath,
+                "/usr/local/lib/libcdsprpc.dylib",
+                "libcdsprpc.dylib",
+            };
+            for (const char *p : candidates) {
+                if (!p || !p[0]) continue;
+                dl = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+                if (dl) break;
+            }
+            if (!dl) return false;
+            sessCtrl  = reinterpret_cast<FnSessCtrl>(dlsym(dl, "remote_session_control"));
+            open64    = reinterpret_cast<FnOpen64>(dlsym(dl, "remote_handle64_open"));
+            close64   = reinterpret_cast<FnClose64>(dlsym(dl, "remote_handle64_close"));
+            invoke64  = reinterpret_cast<FnInvoke64>(dlsym(dl, "remote_handle64_invoke"));
+            rpcAlloc  = reinterpret_cast<FnRpcAlloc>(dlsym(dl, "rpcmem_alloc"));
+            rpcFree   = reinterpret_cast<FnRpcFree>(dlsym(dl, "rpcmem_free"));
+            rpcDeinit = reinterpret_cast<FnRpcDeinit>(dlsym(dl, "rpcmem_deinit"));
+            if (!sessCtrl || !open64 || !close64 || !invoke64) return false;
+        }
+        if (!sessCtrl || !open64 || !close64 || !invoke64) return false;
+        NMV2HtpUnsignedCfg cfg = { 3, 1 };
+        if (sessCtrl(2u /* DSPRPC_CONTROL_UNSIGNED_MODULE */, &cfg, sizeof(cfg)) != 0) return false;
+        const char *uri =
+            "file:///libbaldur_htp_skel.so?baldur_htp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        if (open64(uri, &skelHandle) != 0 || skelHandle == 0ULL) {
+            if (rpcDeinit) rpcDeinit();
+            skelHandle = 0ULL;
+            return false;
+        }
+        NMV2HtpRemoteArg a = {};
+        a.buf.pv = caps;
+        a.buf.nLen = sizeof(caps);
+        if (invoke64(skelHandle, 0x02000100u, &a) != 0 || caps[0] != 1u || caps[1] < 68u) {
+            close64(skelHandle);
+            skelHandle = 0ULL;
+            if (rpcDeinit) rpcDeinit();
+            return false;
+        }
+        live = true;
+        if (getenv("NM_MTL4_ML_LOG")) {
+            fprintf(stderr, "[NM-V2 MTL4-ML] Hexagon HTP v%u LIVE (HVX=%uB workers=%u max_ops=%u)\n",
+                    caps[1], caps[2], caps[3], caps[7]);
+        }
+        return true;
+    }
+
+    int execSingleOp(const NMV2HtpOp &op,
+                     const void *x, size_t nx,
+                     const void *w, size_t nw,
+                     void *y, size_t ny) {
+        os_unfair_lock_lock(&lock);
+        if (!ensureOpenLocked()) {
+            os_unfair_lock_unlock(&lock);
+            return -1;
+        }
+        static uint8_t dummyW[128] = {0};
+        const bool needDmaX = (nx > 65536u);
+        const bool needDmaW = (nw > 65536u);
+        const bool needDmaY = (ny > 65536u);
+        void *px = const_cast<void *>(x);
+        void *pw = (w && nw > 0u) ? const_cast<void *>(w) : dummyW;
+        size_t effNw = (w && nw > 0u) ? nw : sizeof(dummyW);
+        void *py = y;
+
+        void *dmaX = nullptr, *dmaW = nullptr, *dmaY = nullptr;
+        if (needDmaX && rpcAlloc) {
+            dmaX = rpcAlloc(25, 1u, (int)nx);
+            if (!dmaX) { os_unfair_lock_unlock(&lock); return -2; }
+            memcpy(dmaX, x, nx);
+            px = dmaX;
+        }
+        if (needDmaW && rpcAlloc) {
+            dmaW = rpcAlloc(25, 1u, (int)effNw);
+            if (!dmaW) {
+                if (dmaX && rpcFree) rpcFree(dmaX);
+                os_unfair_lock_unlock(&lock);
+                return -2;
+            }
+            memcpy(dmaW, pw, effNw);
+            pw = dmaW;
+        }
+        if (needDmaY && rpcAlloc) {
+            dmaY = rpcAlloc(25, 1u, (int)ny);
+            if (!dmaY) {
+                if (dmaX && rpcFree) rpcFree(dmaX);
+                if (dmaW && rpcFree) rpcFree(dmaW);
+                os_unfair_lock_unlock(&lock);
+                return -2;
+            }
+            py = dmaY;
+        }
+
+        NMV2HtpOp opCopy = op;
+        NMV2HtpRemoteArg a[4] = {};
+        a[0].buf = { &opCopy, sizeof(opCopy) };
+        a[1].buf = { px, nx };
+        a[2].buf = { pw, effNw };
+        a[3].buf = { py, ny };
+        const int rc = invoke64(skelHandle, 0x03030100u, a);
+        if (rc == 0 && dmaY) memcpy(y, dmaY, ny);
+        if (dmaX && rpcFree) rpcFree(dmaX);
+        if (dmaW && rpcFree) rpcFree(dmaW);
+        if (dmaY && rpcFree) rpcFree(dmaY);
+        os_unfair_lock_unlock(&lock);
+        return rc;
+    }
+
+    void release() {
+        os_unfair_lock_lock(&lock);
+        if (live && close64 && skelHandle) {
+            close64(skelHandle);
+        }
+        skelHandle = 0ULL;
+        live = false;
+        if (rpcDeinit) rpcDeinit();
+        os_unfair_lock_unlock(&lock);
+    }
+};
+
+static NMV2HtpRuntime &nm_v2_mtl4_htp_runtime(void) {
+    static NMV2HtpRuntime sRuntime;
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        atexit([]() { nm_v2_mtl4_htp_runtime().release(); });
+    });
+    return sRuntime;
+}
+
+static inline uint16_t nm_v2_f32_to_f16(float f) {
+    __fp16 h = (__fp16)f;
+    uint16_t bits = 0u;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+static inline float nm_v2_f16_to_f32(uint16_t bits) {
+    __fp16 h = 0;
+    memcpy(&h, &bits, sizeof(bits));
+    return (float)h;
+}
+
+// ---------------------------------------------------------------------------
+// Tensor binding & reflection classes for MLLibrary and MTL4MachineLearningPipeline
+// ---------------------------------------------------------------------------
+
+@interface NMV2TensorBinding : NSObject <MTLTensorBinding> {
+@public
+    NSString *_name;
+    MTLBindingAccess _access;
+    NSUInteger _index;
+    MTLTensorDataType _tensorDataType;
+    __strong MTLTensorExtents *_dimensions;
+}
+- (instancetype)initWithName:(NSString *)name
+                       index:(NSUInteger)index
+                      access:(MTLBindingAccess)access
+                    dataType:(MTLTensorDataType)dataType
+                  dimensions:(nullable MTLTensorExtents *)dimensions;
+@end
+
+@implementation NMV2TensorBinding
+- (instancetype)initWithName:(NSString *)name
+                       index:(NSUInteger)index
+                      access:(MTLBindingAccess)access
+                    dataType:(MTLTensorDataType)dataType
+                  dimensions:(nullable MTLTensorExtents *)dimensions {
+    self = [super init];
+    if (!self) return nil;
+    _name = [name copy];
+    _index = index;
+    _access = access;
+    _tensorDataType = dataType;
+    _dimensions = [dimensions copy];
+    return self;
+}
+- (NSString *)name { return _name; }
+- (MTLBindingType)type { return MTLBindingTypeTensor; }
+- (MTLBindingAccess)access { return _access; }
+- (NSUInteger)index { return _index; }
+- (BOOL)isUsed { return YES; }
+- (BOOL)isArgument { return YES; }
+- (MTLTensorDataType)tensorDataType { return _tensorDataType; }
+- (MTLDataType)indexType { return MTLDataTypeUInt; }
+- (nullable MTLTensorExtents *)dimensions { return _dimensions; }
+#if defined(__MAC_27_0) || defined(__IPHONE_27_0)
+- (NSArray<MTLTensorAuxiliaryPlaneType *> *)auxiliaryPlanes { return @[]; }
+#endif
+@end
+
+@interface NMV2MTL4MLFunctionReflection : MTLFunctionReflection {
+@public
+    __strong NSArray<id<MTLBinding>> *_bindings;
+}
+- (instancetype)initWithBindings:(NSArray<id<MTLBinding>> *)bindings;
+@end
+
+@implementation NMV2MTL4MLFunctionReflection
+- (instancetype)initWithBindings:(NSArray<id<MTLBinding>> *)bindings {
+    self = [super init];
+    if (!self) return nil;
+    _bindings = [bindings copy] ?: @[];
+    return self;
+}
+- (NSArray<id<MTLBinding>> *)bindings { return _bindings; }
+@end
+
+@interface NMV2MTL4MLPipelineReflection : MTL4MachineLearningPipelineReflection {
+@public
+    __strong NSArray<id<MTLBinding>> *_bindings;
+}
+- (instancetype)initWithBindings:(NSArray<id<MTLBinding>> *)bindings;
+@end
+
+@implementation NMV2MTL4MLPipelineReflection
+- (instancetype)initWithBindings:(NSArray<id<MTLBinding>> *)bindings {
+    self = [super init];
+    if (!self) return nil;
+    _bindings = [bindings copy] ?: @[];
+    return self;
+}
+- (NSArray<id<MTLBinding>> *)bindings { return _bindings; }
+@end
+
+// ---------------------------------------------------------------------------
+// MLLibrary parsed from .mtlpackage (pkgtype == "MLLibrary")
+// ---------------------------------------------------------------------------
+
+enum NMV2MLOpKind : uint32_t {
+    NM_V2_ML_OP_UNKNOWN = 0u,
+    NM_V2_ML_OP_MATMUL  = 1u,
+    NM_V2_ML_OP_ADD     = 2u,
+    NM_V2_ML_OP_MUL     = 3u,
+    NM_V2_ML_OP_RELU    = 4u,
+};
+
+struct NMV2MLBindingSpec {
+    std::string name;
+    NSUInteger index = 0u;
+    BOOL isOutput = NO;
+    MTLTensorDataType dataType = MTLTensorDataTypeFloat32;
+    NSUInteger rank = 2u;
+};
+
+@interface NMV2MLLibrary : NMV2Object <MTLLibrary> {
+@public
+    __weak id<MTLDevice> _device;
+    NSString *_label;
+    NSString *_entryName;
+    NMV2MLOpKind _opKind;
+    std::vector<NMV2MLBindingSpec> _bindingSpecs;
+    __strong NMV2MTL4MLFunctionReflection *_reflection;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                     entryName:(NSString *)entryName
+                        opKind:(NMV2MLOpKind)opKind
+                         specs:(std::vector<NMV2MLBindingSpec>)specs;
+@end
+
+@implementation NMV2MLLibrary
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                     entryName:(NSString *)entryName
+                        opKind:(NMV2MLOpKind)opKind
+                         specs:(std::vector<NMV2MLBindingSpec>)specs {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _entryName = [entryName copy] ?: @"main";
+    _opKind = opKind;
+    _bindingSpecs = std::move(specs);
+
+    NSMutableArray<id<MTLBinding>> *bindings = [NSMutableArray arrayWithCapacity:_bindingSpecs.size()];
+    for (const auto &sp : _bindingSpecs) {
+        NSInteger dynDims[MTL_TENSOR_MAX_RANK];
+        for (NSUInteger i = 0u; i < sp.rank && i < MTL_TENSOR_MAX_RANK; ++i) dynDims[i] = -1;
+        MTLTensorExtents *ext = [[MTLTensorExtents alloc] initWithRank:sp.rank values:dynDims];
+        NSString *bName = [NSString stringWithUTF8String:sp.name.c_str()];
+        MTLBindingAccess acc = sp.isOutput ? MTLBindingAccessWriteOnly : MTLBindingAccessReadOnly;
+        [bindings addObject:[[NMV2TensorBinding alloc] initWithName:bName
+                                                              index:sp.index
+                                                             access:acc
+                                                           dataType:sp.dataType
+                                                         dimensions:ext]];
+    }
+    _reflection = [[NMV2MTL4MLFunctionReflection alloc] initWithBindings:bindings];
+    return self;
+}
+
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (NSArray<NSString *> *)functionNames { return @[_entryName]; }
+- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
+- (NSString *)installName { return nil; }
+- (nullable id<MTLFunction>)newFunctionWithName:(NSString *)functionName { (void)functionName; return nil; }
+- (nullable MTLFunctionReflection *)reflectionForFunctionWithName:(NSString *)functionName {
+    if (!functionName || ![functionName isEqualToString:_entryName]) return nil;
+    return _reflection;
+}
+@end
+
+static BOOL nm_v2_bytes_contains(NSData *data, const char *needle) {
+    if (!data || !needle) return NO;
+    const size_t nlen = strlen(needle);
+    if (nlen == 0u || data.length < nlen) return NO;
+    const uint8_t *p = (const uint8_t *)data.bytes;
+    const size_t limit = data.length - nlen;
+    for (size_t i = 0u; i <= limit; ++i) {
+        if (memcmp(p + i, needle, nlen) == 0) return YES;
+    }
+    return NO;
+}
+
+static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> device,
+                                                             NSURL *url,
+                                                             NSError **error) {
+    if (!url || !url.isFileURL) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:url.path isDirectory:&isDir] || !isDir) return nil;
+
+    NSURL *manifestURL = [url URLByAppendingPathComponent:@"manifest.json"];
+    NSData *manifestData = [NSData dataWithContentsOfURL:manifestURL];
+    if (!manifestData) return nil;
+
+    id jsonObj = [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil];
+    if (![jsonObj isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *pkg = jsonObj[@"mtlpackage"];
+    if (![pkg isKindOfClass:[NSDictionary class]]) return nil;
+    if (![pkg[@"pkgtype"] isEqualToString:@"MLLibrary"]) return nil;
+
+    NSString *mpsPkgName = pkg[@"content"][@"mpspkgname"];
+    if (![mpsPkgName isKindOfClass:[NSString class]] || mpsPkgName.length == 0u) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MLLibrary manifest missing mpspkgname");
+        return nil;
+    }
+    NSURL *mpsDir = [url URLByAppendingPathComponent:mpsPkgName];
+    NSURL *plistURL = [mpsDir URLByAppendingPathComponent:@"manifest.plist"];
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:plistURL];
+    NSString *modelFile = @"model_0.mpsgraph";
+    if ([plist isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *pv = plist[@"Package Version"];
+        if ([pv isKindOfClass:[NSDictionary class]]) {
+            for (id verKey in pv) {
+                NSDictionary *entry = pv[verKey];
+                if ([entry isKindOfClass:[NSDictionary class]] &&
+                    [entry[@"Original"] isKindOfClass:[NSString class]]) {
+                    modelFile = entry[@"Original"];
+                    break;
+                }
+            }
+        }
+    }
+
+    NSURL *modelURL = [mpsDir URLByAppendingPathComponent:modelFile];
+    NSData *modelData = [NSData dataWithContentsOfURL:modelURL];
+    if (!modelData || modelData.length == 0u) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MLLibrary missing .mpsgraph payload");
+        return nil;
+    }
+
+    NMV2MLOpKind opKind = NM_V2_ML_OP_UNKNOWN;
+    if (nm_v2_bytes_contains(modelData, "matmul")) opKind = NM_V2_ML_OP_MATMUL;
+    else if (nm_v2_bytes_contains(modelData, "relu")) opKind = NM_V2_ML_OP_RELU;
+    else if (nm_v2_bytes_contains(modelData, "add")) opKind = NM_V2_ML_OP_ADD;
+    else if (nm_v2_bytes_contains(modelData, "mul")) opKind = NM_V2_ML_OP_MUL;
+
+    if (opKind == NM_V2_ML_OP_UNKNOWN) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unsupported MPSGraph op in MLLibrary package");
+        return nil;
+    }
+
+    const MTLTensorDataType dt = nm_v2_bytes_contains(modelData, "f16")
+        ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32;
+
+    std::vector<NMV2MLBindingSpec> specs;
+    if (opKind == NM_V2_ML_OP_MATMUL || opKind == NM_V2_ML_OP_ADD || opKind == NM_V2_ML_OP_MUL) {
+        std::string n0 = nm_v2_bytes_contains(modelData, "inputA") ? "inputA" : "input0";
+        std::string n1 = nm_v2_bytes_contains(modelData, "inputB") ? "inputB" : "input1";
+        std::string n2 = nm_v2_bytes_contains(modelData, "output") ? "output" : "output0";
+        specs.push_back({n0, 0u, NO,  dt, 2u});
+        specs.push_back({n1, 1u, NO,  dt, 2u});
+        specs.push_back({n2, 2u, YES, dt, 2u});
+    } else if (opKind == NM_V2_ML_OP_RELU) {
+        std::string n0 = nm_v2_bytes_contains(modelData, "inputA") ? "inputA" : "input0";
+        std::string n1 = nm_v2_bytes_contains(modelData, "output") ? "output" : "output0";
+        specs.push_back({n0, 0u, NO,  dt, 2u});
+        specs.push_back({n1, 1u, YES, dt, 2u});
+    }
+
+    NMV2MLLibrary *lib = [[NMV2MLLibrary alloc] initWithDevice:device
+                                                     entryName:@"main"
+                                                        opKind:opKind
+                                                         specs:std::move(specs)];
+    lib.label = url.lastPathComponent;
+    return lib;
+}
+
+// ---------------------------------------------------------------------------
+// NMV2MTL4MachineLearningPipelineState
+// ---------------------------------------------------------------------------
+
+struct NMV2MLConcreteBinding {
+    std::string name;
+    NSUInteger index = 0u;
+    BOOL isOutput = NO;
+    MTLTensorDataType dataType = MTLTensorDataTypeFloat32;
+    NSUInteger rank = 0u;
+    NSInteger dims[MTL_TENSOR_MAX_RANK] = {0};
+};
+
+@interface NMV2MTL4MachineLearningPipelineState : NMV2Object <MTL4MachineLearningPipelineState> {
+@public
+    __weak id<MTLDevice> _device;
+    NSString *_label;
+    NMV2MLOpKind _opKind;
+    std::vector<NMV2MLConcreteBinding> _bindings;
+    __strong NMV2MTL4MLPipelineReflection *_reflection;
+    NSUInteger _intermediatesHeapSize;
+}
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                             descriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+                                  error:(NSError **)error;
+@end
+
+@implementation NMV2MTL4MachineLearningPipelineState
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                             descriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+                                  error:(NSError **)error {
+    self = [super init];
+    if (!self) return nil;
+    if (!descriptor || ![descriptor.machineLearningFunctionDescriptor isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+        return nil;
+    }
+    MTL4LibraryFunctionDescriptor *lfd = (MTL4LibraryFunctionDescriptor *)descriptor.machineLearningFunctionDescriptor;
+    if (![lfd.library isKindOfClass:[NMV2MLLibrary class]]) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+        return nil;
+    }
+    NMV2MLLibrary *mlLib = (NMV2MLLibrary *)lfd.library;
+    if (lfd.name && ![lfd.name isEqualToString:mlLib->_entryName]) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFunctionNotFound userInfo:nil];
+        return nil;
+    }
+
+    _device = device;
+    _label = [descriptor.label copy] ?: mlLib->_entryName;
+    _opKind = mlLib->_opKind;
+
+    // Resolve input shapes from descriptor
+    for (const auto &sp : mlLib->_bindingSpecs) {
+        NMV2MLConcreteBinding cb;
+        cb.name = sp.name;
+        cb.index = sp.index;
+        cb.isOutput = sp.isOutput;
+        cb.dataType = sp.dataType;
+        cb.rank = sp.rank;
+        if (!sp.isOutput) {
+            MTLTensorExtents *ext = [descriptor inputDimensionsAtBufferIndex:(NSInteger)sp.index];
+            if (!ext || ext.rank != sp.rank) {
+                if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Missing or mismatched ML input tensor dimensions");
+                return nil;
+            }
+            for (NSUInteger i = 0u; i < sp.rank; ++i) {
+                cb.dims[i] = [ext extentAtDimensionIndex:i];
+                if (cb.dims[i] <= 0) {
+                    if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"ML input tensor dimensions must be static and > 0");
+                    return nil;
+                }
+            }
+        }
+        _bindings.push_back(cb);
+    }
+
+    // Infer output shapes (Metal tensor extents are innermost-first: [cols, rows])
+    if (_opKind == NM_V2_ML_OP_MATMUL && _bindings.size() == 3u) {
+        const auto &a = _bindings[0]; // [K, M]
+        const auto &b = _bindings[1]; // [N, K]
+        auto &out = _bindings[2];
+        if (a.dims[0] != b.dims[1]) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Matmul inner dimensions do not match (A.cols != B.rows)");
+            return nil;
+        }
+        out.dims[0] = b.dims[0]; // N (columns)
+        out.dims[1] = a.dims[1]; // M (rows)
+        const NSUInteger elemSz = nm_v2_tensor_elem_size(out.dataType);
+        _intermediatesHeapSize = std::max<NSUInteger>(4096u, (NSUInteger)(out.dims[0] * out.dims[1] * (NSInteger)elemSz));
+    } else if ((_opKind == NM_V2_ML_OP_ADD || _opKind == NM_V2_ML_OP_MUL) && _bindings.size() == 3u) {
+        const auto &a = _bindings[0];
+        const auto &b = _bindings[1];
+        auto &out = _bindings[2];
+        if (a.dims[0] != b.dims[0] || a.dims[1] != b.dims[1]) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Elementwise ML input dimensions must match");
+            return nil;
+        }
+        out.dims[0] = a.dims[0];
+        out.dims[1] = a.dims[1];
+        _intermediatesHeapSize = 4096u;
+    } else if (_opKind == NM_V2_ML_OP_RELU && _bindings.size() == 2u) {
+        _bindings[1].dims[0] = _bindings[0].dims[0];
+        _bindings[1].dims[1] = _bindings[0].dims[1];
+        _intermediatesHeapSize = 4096u;
+    } else {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unsupported ML pipeline binding layout");
+        return nil;
+    }
+
+    NSMutableArray<id<MTLBinding>> *reflBindings = [NSMutableArray arrayWithCapacity:_bindings.size()];
+    for (const auto &cb : _bindings) {
+        MTLTensorExtents *ext = [[MTLTensorExtents alloc] initWithRank:cb.rank values:cb.dims];
+        NSString *bName = [NSString stringWithUTF8String:cb.name.c_str()];
+        MTLBindingAccess acc = cb.isOutput ? MTLBindingAccessWriteOnly : MTLBindingAccessReadOnly;
+        [reflBindings addObject:[[NMV2TensorBinding alloc] initWithName:bName
+                                                                  index:cb.index
+                                                                 access:acc
+                                                               dataType:cb.dataType
+                                                             dimensions:ext]];
+    }
+    _reflection = [[NMV2MTL4MLPipelineReflection alloc] initWithBindings:reflBindings];
+    return self;
+}
+
+- (nullable NSString *)label { return _label; }
+- (id<MTLDevice>)device { return _device; }
+- (nullable MTL4MachineLearningPipelineReflection *)reflection { return _reflection; }
+- (NSUInteger)intermediatesHeapSize { return _intermediatesHeapSize; }
+- (NSUInteger)allocatedSize { return _intermediatesHeapSize; }
+@end
+
+// ---------------------------------------------------------------------------
+// ML Dispatch execution (Hexagon v73 HTP primary + exact CPU fallback)
+// ---------------------------------------------------------------------------
+
+struct NMV2MTL4MLDispatch {
+    __strong NMV2MTL4MachineLearningPipelineState *pso;
+    __strong NMV2Tensor *tensors[4] = {nil, nil, nil, nil};
+    uint32_t tensorCount = 0u;
+};
+
+static void nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
+    if (!d.pso || d.tensorCount < 2u) return;
+    NMV2MTL4MachineLearningPipelineState *pso = d.pso;
+    auto &htp = nm_v2_mtl4_htp_runtime();
+
+    if (pso->_opKind == NM_V2_ML_OP_MATMUL && d.tensorCount >= 3u &&
+        d.tensors[0] && d.tensors[1] && d.tensors[2]) {
+        NMV2Tensor *tA = d.tensors[0];
+        NMV2Tensor *tB = d.tensors[1];
+        NMV2Tensor *tY = d.tensors[2];
+        const uint32_t K = (uint32_t)pso->_bindings[0].dims[0];
+        const uint32_t M = (uint32_t)pso->_bindings[0].dims[1];
+        const uint32_t N = (uint32_t)pso->_bindings[1].dims[0];
+        uint8_t *pA = (uint8_t *)[tA->_backingBuffer contents];
+        uint8_t *pB = (uint8_t *)[tB->_backingBuffer contents];
+        uint8_t *pY = (uint8_t *)[tY->_backingBuffer contents];
+        if (!pA || !pB || !pY) return;
+        pA += tA->_bufferOffset;
+        pB += tB->_bufferOffset;
+        pY += tY->_bufferOffset;
+
+        // Pack A [M, K] and B^T [N, K] into FP16 for Hexagon v73 HTP MM / MM32.
+        const bool isF32 = (tA->_dataType == MTLTensorDataTypeFloat32 && tY->_dataType == MTLTensorDataTypeFloat32);
+        const bool isF16 = (tA->_dataType == MTLTensorDataTypeFloat16 && tY->_dataType == MTLTensorDataTypeFloat16);
+        if (isF32 || isF16) {
+            std::vector<uint16_t> a16((size_t)M * K);
+            std::vector<uint16_t> bt16((size_t)N * K);
+            if (isF32) {
+                const float *fa = (const float *)pA;
+                const float *fb = (const float *)pB;
+                for (uint32_t i = 0u; i < M * K; ++i) a16[i] = nm_v2_f32_to_f16(fa[i]);
+                for (uint32_t r = 0u; r < K; ++r)
+                    for (uint32_t c = 0u; c < N; ++c)
+                        bt16[(size_t)c * K + r] = nm_v2_f32_to_f16(fb[(size_t)r * N + c]);
+            } else {
+                const uint16_t *ha = (const uint16_t *)pA;
+                const uint16_t *hb = (const uint16_t *)pB;
+                memcpy(a16.data(), ha, (size_t)M * K * sizeof(uint16_t));
+                for (uint32_t r = 0u; r < K; ++r)
+                    for (uint32_t c = 0u; c < N; ++c)
+                        bt16[(size_t)c * K + r] = hb[(size_t)r * N + c];
+            }
+
+            NMV2HtpOp op = {};
+            op.op = isF32 ? NM_V2_HTP_OP_MM32 : NM_V2_HTP_OP_MM;
+            op.m = M; op.n = N; op.k = K;
+            const size_t ny = (size_t)M * N * (isF32 ? sizeof(float) : sizeof(uint16_t));
+            const int rc = htp.execSingleOp(op,
+                                            a16.data(), a16.size() * sizeof(uint16_t),
+                                            bt16.data(), bt16.size() * sizeof(uint16_t),
+                                            pY, ny);
+            if (rc == 0) {
+                htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                if (getenv("NM_MTL4_ML_LOG")) {
+                    fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) executed on Hexagon HTP v%u\n",
+                            M, K, N, isF32 ? "MM32" : "MM16", htp.caps[1]);
+                }
+                return;
+            }
+        }
+
+        // Reference CPU fallback (when libcdsprpc.dylib is absent or HTP busy)
+        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        if (isF32) {
+            const float *fa = (const float *)pA;
+            const float *fb = (const float *)pB;
+            float *fy = (float *)pY;
+            for (uint32_t r = 0u; r < M; ++r) {
+                for (uint32_t c = 0u; c < N; ++c) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0u; k < K; ++k) acc += fa[(size_t)r * K + k] * fb[(size_t)k * N + c];
+                    fy[(size_t)r * N + c] = acc;
+                }
+            }
+        } else if (isF16) {
+            const uint16_t *ha = (const uint16_t *)pA;
+            const uint16_t *hb = (const uint16_t *)pB;
+            uint16_t *hy = (uint16_t *)pY;
+            for (uint32_t r = 0u; r < M; ++r) {
+                for (uint32_t c = 0u; c < N; ++c) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0u; k < K; ++k) {
+                        acc += nm_v2_f16_to_f32(ha[(size_t)r * K + k]) * nm_v2_f16_to_f32(hb[(size_t)k * N + c]);
+                    }
+                    hy[(size_t)r * N + c] = nm_v2_f32_to_f16(acc);
+                }
+            }
+        }
+        return;
+    }
+
+    // Elementwise ADD / MUL / RELU (FP16 natively on Hexagon HTP, FP32 fallback)
+    if ((pso->_opKind == NM_V2_ML_OP_ADD || pso->_opKind == NM_V2_ML_OP_MUL || pso->_opKind == NM_V2_ML_OP_RELU)) {
+        const bool unary = (pso->_opKind == NM_V2_ML_OP_RELU);
+        if (d.tensorCount < (unary ? 2u : 3u)) return;
+        NMV2Tensor *tX = d.tensors[0];
+        NMV2Tensor *tW = unary ? nil : d.tensors[1];
+        NMV2Tensor *tY = d.tensors[unary ? 1u : 2u];
+        if (!tX || !tY || (!unary && !tW)) return;
+        const uint32_t count = (uint32_t)(pso->_bindings[0].dims[0] * pso->_bindings[0].dims[1]);
+        uint8_t *pX = (uint8_t *)[tX->_backingBuffer contents];
+        uint8_t *pW = tW ? (uint8_t *)[tW->_backingBuffer contents] : nullptr;
+        uint8_t *pY = (uint8_t *)[tY->_backingBuffer contents];
+        if (!pX || !pY || (!unary && !pW)) return;
+        pX += tX->_bufferOffset;
+        if (pW) pW += tW->_bufferOffset;
+        pY += tY->_bufferOffset;
+
+        if (tX->_dataType == MTLTensorDataTypeFloat16 && tY->_dataType == MTLTensorDataTypeFloat16) {
+            NMV2HtpOp op = {};
+            op.op = (pso->_opKind == NM_V2_ML_OP_ADD) ? NM_V2_HTP_OP_ADD
+                  : (pso->_opKind == NM_V2_ML_OP_MUL) ? NM_V2_HTP_OP_MUL : NM_V2_HTP_OP_RELU;
+            op.m = count;
+            const size_t nbytes = (size_t)count * sizeof(uint16_t);
+            if (htp.execSingleOp(op, pX, nbytes, pW, unary ? 0u : nbytes, pY, nbytes) == 0) {
+                htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                return;
+            }
+        }
+
+        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        if (tX->_dataType == MTLTensorDataTypeFloat32) {
+            const float *fx = (const float *)pX, *fw = (const float *)pW;
+            float *fy = (float *)pY;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (pso->_opKind == NM_V2_ML_OP_ADD) fy[i] = fx[i] + fw[i];
+                else if (pso->_opKind == NM_V2_ML_OP_MUL) fy[i] = fx[i] * fw[i];
+                else fy[i] = fx[i] > 0.0f ? fx[i] : 0.0f;
+            }
+        } else if (tX->_dataType == MTLTensorDataTypeFloat16) {
+            const uint16_t *hx = (const uint16_t *)pX, *hw = (const uint16_t *)pW;
+            uint16_t *hy = (uint16_t *)pY;
+            for (uint32_t i = 0u; i < count; ++i) {
+                float vx = nm_v2_f16_to_f32(hx[i]);
+                float r = (pso->_opKind == NM_V2_ML_OP_ADD) ? (vx + nm_v2_f16_to_f32(hw[i]))
+                        : (pso->_opKind == NM_V2_ML_OP_MUL) ? (vx * nm_v2_f16_to_f32(hw[i]))
+                        : (vx > 0.0f ? vx : 0.0f);
+                hy[i] = nm_v2_f32_to_f16(r);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NMV2MTL4MachineLearningCommandEncoder
+// ---------------------------------------------------------------------------
+
+@class NMV2MTL4CommandBuffer;
+
+@interface NMV2MTL4MachineLearningCommandEncoder : NMV2Object <MTL4MachineLearningCommandEncoder> {
+@public
+    __weak id<MTLDevice> _device;
+    __unsafe_unretained NMV2MTL4CommandBuffer *_cb4;
+    __strong NMV2MTL4MachineLearningPipelineState *_pso;
+    __strong NMV2MTL4ArgumentTable *_argTable;
+    NSString *_label;
+    BOOL _ended;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device commandBuffer:(NMV2MTL4CommandBuffer *)cb4;
+@end
+
+// Forward declaration for CB ML dispatch vector helper (defined after NMV2MTL4CommandBuffer)
+static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d);
+
+@implementation NMV2MTL4MachineLearningCommandEncoder
+- (instancetype)initWithDevice:(id<MTLDevice>)device commandBuffer:(NMV2MTL4CommandBuffer *)cb4 {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _cb4 = cb4;
+    _ended = NO;
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (id<MTL4CommandBuffer>)commandBuffer { return (id<MTL4CommandBuffer>)_cb4; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
+    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+}
+- (void)barrierAfterStages:(MTLStages)afterStages beforeQueueStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
+    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+}
+- (void)barrierAfterEncoderStages:(MTLStages)afterStages beforeEncoderStages:(MTLStages)beforeStages visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
+    (void)afterStages; (void)beforeStages; (void)visibilityOptions;
+}
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages { (void)fence; (void)stages; }
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages { (void)fence; (void)stages; }
+
+- (void)setPipelineState:(id<MTL4MachineLearningPipelineState>)pipelineState {
+    if (_ended) return;
+    _pso = [pipelineState isKindOfClass:[NMV2MTL4MachineLearningPipelineState class]]
+        ? (NMV2MTL4MachineLearningPipelineState *)pipelineState : nil;
+}
+
+- (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable {
+    if (_ended) return;
+    _argTable = [argumentTable isKindOfClass:[NMV2MTL4ArgumentTable class]]
+        ? (NMV2MTL4ArgumentTable *)argumentTable : nil;
+}
+
+- (void)dispatchNetworkWithIntermediatesHeap:(id<MTLHeap>)heap {
+    (void)heap;
+    if (_ended || !_cb4 || !_pso || !_argTable) return;
+    NMV2MTL4MLDispatch d;
+    d.pso = _pso;
+    const size_t n = std::min<size_t>(_pso->_bindings.size(), 4u);
+    d.tensorCount = (uint32_t)n;
+    for (size_t i = 0u; i < n; ++i) {
+        const NSUInteger idx = _pso->_bindings[i].index;
+        if (idx < kNmV2Mtl4MaxBufs) {
+            const uint64_t rid = _argTable->_buffers[idx].gpuAddress;
+            d.tensors[i] = nm_v2_mtl4_lookup_tensor_rid(rid);
+        }
+    }
+    nm_v2_mtl4_cb_append_ml_dispatch(_cb4, std::move(d));
+}
+
+- (void)endEncoding {
+    _ended = YES;
+}
+@end
+
+// Diagnostics / test helper for verifying Hexagon HTP vs CPU fallback execution
+extern "C" void nm_v2_mtl4_ml_get_stats(uint64_t *outHtpDispatches,
+                                        uint64_t *outFallbackDispatches,
+                                        uint32_t *outHtpArch,
+                                        uint32_t *outHtpWorkers) {
+    auto &htp = nm_v2_mtl4_htp_runtime();
+    if (outHtpDispatches) *outHtpDispatches = htp.htpDispatches.load(std::memory_order_relaxed);
+    if (outFallbackDispatches) *outFallbackDispatches = htp.fallbackDispatches.load(std::memory_order_relaxed);
+    if (outHtpArch) *outHtpArch = htp.caps[1];
+    if (outHtpWorkers) *outHtpWorkers = htp.caps[3];
+}
+
+#endif // defined(__MAC_26_0) || defined(__IPHONE_26_0)
