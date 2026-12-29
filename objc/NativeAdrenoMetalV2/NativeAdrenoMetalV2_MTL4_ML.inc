@@ -1777,6 +1777,172 @@ kernel void nm_ml_gemm_f32_k16(
     C[out + 48 * N4]      = c30;
     C[out + 48 * N4 + 16] = c31;
 }
+
+kernel void nm_ml_gemm_f16_8x8_k16(
+    device const half4 *A [[buffer(0)]],
+    device const half4 *B [[buffer(1)]],
+    device half4 *C [[buffer(2)]],
+    constant uint4 &dims [[buffer(3)]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]])
+{
+    threadgroup half4 As[4][128];
+    threadgroup half4 Bs[16][32];
+
+    const uint N = dims.y;
+    const uint K = dims.z;
+    const uint N4 = N >> 2u;
+    const uint K4 = K >> 2u;
+    const uint row0 = gid.y * 128u;
+    const uint col4 = gid.x * 32u;
+    const uint ly = tid.y * 8u;
+    const uint lx = tid.x * 2u;
+    const uint t = tid.y * 16u + tid.x;
+    const uint ar = t >> 2u;
+    const uint aq = t & 3u;
+    const uint br = t >> 5u;
+    const uint bc = t & 31u;
+
+    device const half4 *Ap = A + size_t(row0 + ar) * K4 + aq;
+    device const half4 *Bp = B + size_t(br) * N4 + col4 + bc;
+
+    half4 c00 = half4(0.0h), c01 = half4(0.0h);
+    half4 c10 = half4(0.0h), c11 = half4(0.0h);
+    half4 c20 = half4(0.0h), c21 = half4(0.0h);
+    half4 c30 = half4(0.0h), c31 = half4(0.0h);
+    half4 c40 = half4(0.0h), c41 = half4(0.0h);
+    half4 c50 = half4(0.0h), c51 = half4(0.0h);
+    half4 c60 = half4(0.0h), c61 = half4(0.0h);
+    half4 c70 = half4(0.0h), c71 = half4(0.0h);
+
+    #pragma clang loop unroll(disable)
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        const uint k4 = k0 >> 2u;
+        const size_t bk = size_t(k0) * N4;
+        As[aq][ar]       = Ap[k4];
+        As[aq][ar + 64u] = Ap[size_t(64u) * K4 + k4];
+        Bs[br][bc]       = Bp[bk];
+        Bs[br + 8u][bc]  = Bp[bk + size_t(8u) * N4];
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(disable)
+        for (uint q = 0u; q < 4u; ++q) {
+            const half4 a0 = As[q][ly + 0u];
+            const half4 a1 = As[q][ly + 1u];
+            const half4 a2 = As[q][ly + 2u];
+            const half4 a3 = As[q][ly + 3u];
+            const half4 a4 = As[q][ly + 4u];
+            const half4 a5 = As[q][ly + 5u];
+            const half4 a6 = As[q][ly + 6u];
+            const half4 a7 = As[q][ly + 7u];
+
+            #pragma clang loop unroll(full)
+            for (uint s = 0u; s < 4u; ++s) {
+                const uint k = q * 4u + s;
+                const half4 b0 = Bs[k][lx + 0u];
+                const half4 b1 = Bs[k][lx + 1u];
+                c00 = fma(half4(a0[s]), b0, c00); c01 = fma(half4(a0[s]), b1, c01);
+                c10 = fma(half4(a1[s]), b0, c10); c11 = fma(half4(a1[s]), b1, c11);
+                c20 = fma(half4(a2[s]), b0, c20); c21 = fma(half4(a2[s]), b1, c21);
+                c30 = fma(half4(a3[s]), b0, c30); c31 = fma(half4(a3[s]), b1, c31);
+                c40 = fma(half4(a4[s]), b0, c40); c41 = fma(half4(a4[s]), b1, c41);
+                c50 = fma(half4(a5[s]), b0, c50); c51 = fma(half4(a5[s]), b1, c51);
+                c60 = fma(half4(a6[s]), b0, c60); c61 = fma(half4(a6[s]), b1, c61);
+                c70 = fma(half4(a7[s]), b0, c70); c71 = fma(half4(a7[s]), b1, c71);
+            }
+        }
+
+        if (k0 + 16u < K)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device half4 *Cp = C + size_t(row0 + ly) * N4 + col4 + lx;
+    Cp[0u] = c00; Cp[1u] = c01;
+    Cp[size_t(1u) * N4] = c10; Cp[size_t(1u) * N4 + 1u] = c11;
+    Cp[size_t(2u) * N4] = c20; Cp[size_t(2u) * N4 + 1u] = c21;
+    Cp[size_t(3u) * N4] = c30; Cp[size_t(3u) * N4 + 1u] = c31;
+    Cp[size_t(4u) * N4] = c40; Cp[size_t(4u) * N4 + 1u] = c41;
+    Cp[size_t(5u) * N4] = c50; Cp[size_t(5u) * N4 + 1u] = c51;
+    Cp[size_t(6u) * N4] = c60; Cp[size_t(6u) * N4 + 1u] = c61;
+    Cp[size_t(7u) * N4] = c70; Cp[size_t(7u) * N4 + 1u] = c71;
+}
+
+kernel void nm_ml_gemm_f32_k32(
+    device const float4 *A [[buffer(0)]],
+    device const float4 *B [[buffer(1)]],
+    device float4 *C [[buffer(2)]],
+    constant uint4 &dims [[buffer(3)]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]])
+{
+    threadgroup float4 As[8][64];
+    threadgroup float4 Bs[32][32];
+
+    const uint N = dims.y;
+    const uint K = dims.z;
+    const uint N4 = N >> 2u;
+    const uint K4 = K >> 2u;
+    const uint row0 = gid.y * 64u;
+    const uint col4 = gid.x * 32u;
+    const uint ly = tid.y * 4u;
+    const uint lx = tid.x * 2u;
+    const uint t = tid.y * 16u + tid.x;
+    const uint ar = t >> 3u;
+    const uint aq = t & 7u;
+    const uint br = t >> 5u;
+    const uint bc = t & 31u;
+
+    device const float4 *Ap = A + size_t(row0 + ar) * K4 + aq;
+    device const float4 *Bp = B + size_t(br) * N4 + col4 + bc;
+
+    float4 c00 = float4(0.0f), c01 = float4(0.0f);
+    float4 c10 = float4(0.0f), c11 = float4(0.0f);
+    float4 c20 = float4(0.0f), c21 = float4(0.0f);
+    float4 c30 = float4(0.0f), c31 = float4(0.0f);
+
+    #pragma clang loop unroll(disable)
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const uint k4 = k0 >> 2u;
+        const size_t bk = size_t(k0) * N4;
+        As[aq][ar]       = Ap[k4];
+        As[aq][ar + 32u] = Ap[size_t(32u) * K4 + k4];
+        Bs[br][bc]       = Bp[bk];
+        Bs[br + 8u][bc]  = Bp[bk + size_t(8u) * N4];
+        Bs[br + 16u][bc] = Bp[bk + size_t(16u) * N4];
+        Bs[br + 24u][bc] = Bp[bk + size_t(24u) * N4];
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(disable)
+        for (uint q = 0u; q < 8u; ++q) {
+            const float4 a0 = As[q][ly + 0u];
+            const float4 a1 = As[q][ly + 1u];
+            const float4 a2 = As[q][ly + 2u];
+            const float4 a3 = As[q][ly + 3u];
+
+            #pragma clang loop unroll(full)
+            for (uint s = 0u; s < 4u; ++s) {
+                const uint k = q * 4u + s;
+                const float4 b0 = Bs[k][lx + 0u];
+                const float4 b1 = Bs[k][lx + 1u];
+                c00 = fma(float4(a0[s]), b0, c00); c01 = fma(float4(a0[s]), b1, c01);
+                c10 = fma(float4(a1[s]), b0, c10); c11 = fma(float4(a1[s]), b1, c11);
+                c20 = fma(float4(a2[s]), b0, c20); c21 = fma(float4(a2[s]), b1, c21);
+                c30 = fma(float4(a3[s]), b0, c30); c31 = fma(float4(a3[s]), b1, c31);
+            }
+        }
+
+        if (k0 + 32u < K)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float4 *Cp = C + size_t(row0 + ly) * N4 + col4 + lx;
+    Cp[0u] = c00; Cp[1u] = c01;
+    Cp[size_t(1u) * N4] = c10; Cp[size_t(1u) * N4 + 1u] = c11;
+    Cp[size_t(2u) * N4] = c20; Cp[size_t(2u) * N4 + 1u] = c21;
+    Cp[size_t(3u) * N4] = c30; Cp[size_t(3u) * N4 + 1u] = c31;
+}
 )MSL";
 
 static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> ucb, const NMV2MTL4MLDispatch &d) {
@@ -1809,14 +1975,20 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
     static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
     static __unsafe_unretained id<MTLDevice> sDev = nil;
     static __strong id<MTLComputePipelineState> sPsoF16 = nil;
+    static __strong id<MTLComputePipelineState> sPsoF16_8x8 = nil;
     static __strong id<MTLComputePipelineState> sPsoF32 = nil;
+    static __strong id<MTLComputePipelineState> sPsoF32_k32 = nil;
     static bool sCompiled = false;
     id<MTLComputePipelineState> gemmPso = nil;
+    const bool useF16_8x8 = isF16 && !(M & 127u) && !(N & 127u) && (K >= 64u);
+    const bool useF32_k32 = isF32 && !(K & 31u) && (M >= 64u) && (N >= 128u);
     os_unfair_lock_lock(&sLock);
     if (sDev != dev) {
         sDev = dev;
         sPsoF16 = nil;
+        sPsoF16_8x8 = nil;
         sPsoF32 = nil;
+        sPsoF32_k32 = nil;
         sCompiled = false;
     }
     if (!sCompiled) {
@@ -1827,12 +1999,22 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
         id<MTLLibrary> lib = [dev newLibraryWithSource:@(kNmMlGpuGemmMSL) options:opts error:&err];
         if (lib) {
             id<MTLFunction> f16 = [lib newFunctionWithName:@"nm_ml_gemm_f16_k16"];
+            id<MTLFunction> f16_8 = [lib newFunctionWithName:@"nm_ml_gemm_f16_8x8_k16"];
             id<MTLFunction> f32 = [lib newFunctionWithName:@"nm_ml_gemm_f32_k16"];
+            id<MTLFunction> f32_32 = [lib newFunctionWithName:@"nm_ml_gemm_f32_k32"];
             if (f16) sPsoF16 = [dev newComputePipelineStateWithFunction:f16 error:&err];
+            if (f16_8) sPsoF16_8x8 = [dev newComputePipelineStateWithFunction:f16_8 error:&err];
             if (f32) sPsoF32 = [dev newComputePipelineStateWithFunction:f32 error:&err];
+            if (f32_32) sPsoF32_k32 = [dev newComputePipelineStateWithFunction:f32_32 error:&err];
         }
     }
-    gemmPso = isF16 ? sPsoF16 : sPsoF32;
+    if (isF16) {
+        gemmPso = (useF16_8x8 && sPsoF16_8x8) ? sPsoF16_8x8 : sPsoF16;
+    } else {
+        gemmPso = (useF32_k32 && sPsoF32_k32) ? sPsoF32_k32 : sPsoF32;
+    }
+    const bool dispatched8x8 = (gemmPso == sPsoF16_8x8 && sPsoF16_8x8 != nil);
+    const bool dispatchedK32 = (gemmPso == sPsoF32_k32 && sPsoF32_k32 != nil);
     os_unfair_lock_unlock(&sLock);
     if (!gemmPso) return false;
 
@@ -1844,14 +2026,16 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
     [ce setBuffer:tB->_backingBuffer offset:tB->_bufferOffset atIndex:1];
     [ce setBuffer:tY->_backingBuffer offset:tY->_bufferOffset atIndex:2];
     [ce setBytes:dims length:sizeof(dims) atIndex:3];
-    [ce dispatchThreadgroups:MTLSizeMake(N / 128u, M / 64u, 1u)
+    const uint32_t tileM = dispatched8x8 ? 128u : 64u;
+    [ce dispatchThreadgroups:MTLSizeMake(N / 128u, M / tileM, 1u)
        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
     [ce endEncoding];
 
     nm_v2_mtl4_htp_runtime().gpuGemmDispatches.fetch_add(1ULL, std::memory_order_relaxed);
     if (getenv("NM_MTL4_ML_LOG")) {
-        fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) dispatched on Adreno GPU (K-major 4x8 vec4)\n",
-                M, K, N, isF16 ? "FP16" : "FP32");
+        fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s %s) dispatched on Adreno GPU\n",
+                M, K, N, isF16 ? "FP16" : "FP32",
+                dispatched8x8 ? "8x8-k16" : (dispatchedK32 ? "4x8-k32" : "4x8-k16"));
     }
     return true;
 }
