@@ -11521,6 +11521,55 @@ static void test_metal4_barrier_visibility(id<MTLDevice> dev) {
     printf("PASS: Metal 4 execution and visibility barriers\n");
 }
 
+static void test_metal4_split_visibility(id<MTLDevice> dev) {
+    auto rp = metal4_validation_pass(dev);
+    rp.colorAttachments[1].texture = metal4_validation_pass(dev).colorAttachments[0].texture;
+    rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                width:16 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    auto ds = [dev newTextureWithDescriptor:td];
+    assert(ds);
+    rp.depthAttachment.texture = rp.stencilAttachment.texture = ds;
+    rp.depthAttachment.loadAction = rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    rp.visibilityResultBuffer = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    auto map = [MTLLogicalToPhysicalColorAttachmentMap new];
+    [map setPhysicalIndex:1 forLogicalIndex:0];
+    [map setPhysicalIndex:0 forLogicalIndex:1];
+    for (int n = 0; n < 3; ++n) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        rp.visibilityResultType = n == 1 ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
+        auto re = [cb renderCommandEncoderWithDescriptor:rp];
+        MTLRenderPassDescriptor *desc = [(id)re valueForKey:@"_origRpd"];
+        assert(desc.visibilityResultType == rp.visibilityResultType);
+        [re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+        nm_v2_test_mtl4_flush_render_args(re);
+        [re setColorAttachmentMap:map];
+        nm_v2_test_mtl4_flush_render_args(re);
+        assert(desc.depthAttachment.loadAction == MTLLoadActionLoad);
+        assert(desc.stencilAttachment.loadAction == MTLLoadActionLoad);
+        assert(desc.depthAttachment.storeAction == MTLStoreActionDontCare);
+        assert(desc.stencilAttachment.storeAction == MTLStoreActionDontCare);
+        assert(desc.visibilityResultBuffer == rp.visibilityResultBuffer);
+        assert(desc.visibilityResultType == MTLVisibilityResultTypeAccumulate);
+        id raw = [(id)re valueForKey:@"_rawEnc"];
+        assert([[raw valueForKey:@"_visibilityMode"] unsignedIntegerValue] == MTLVisibilityResultModeCounting);
+        assert([[raw valueForKey:@"_visibilityOffset"] unsignedIntegerValue] == 8);
+        [re setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
+        assert(desc.visibilityResultType == rp.visibilityResultType);
+        [re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+        assert(desc.visibilityResultType == MTLVisibilityResultTypeAccumulate);
+        if (n == 2) [re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:64];
+        [re endEncoding];
+        check_metal4_feedback(dev, cb, n == 2 ? NM_V2_ERR_INVALID_ARG : 0);
+    }
+    printf("PASS: Metal 4 split depth/stencil and visibility replay\n");
+}
+
 static void test_metal4_totk_fixes(id<MTLDevice> dev) {
     // 1. A740 uncompressed linear texture alignment must allow 128B offset/pitch views
     //    for 8B/16B formats (e.g. RGBA16Float / RGBA32Float) without falling back to private.
@@ -11644,6 +11693,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
+        NMV2_RUN_TEST(test_metal4_split_visibility, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);

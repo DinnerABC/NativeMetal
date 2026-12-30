@@ -670,7 +670,10 @@ struct NMV2MTL4RenderSavedState {
     uint64_t _lastIdxBaseVa;
     uint64_t _lastIdxEndVa;
     __strong NMV2Buffer *_lastIdxBuf;
-    BOOL _drewSinceBarrier;
+    // Reset applies once per logical pass, even when a color remap creates
+    // multiple native passes. Track only queried offsets, never clear unrelated slots.
+    NSMutableIndexSet *_priorQueries;
+    NSMutableIndexSet *_segmentQueries;
     BOOL _ended;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device
@@ -1060,6 +1063,9 @@ static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4R
     if (self->_label) enc.label = self->_label;
     if (self->_hasSplitSubpass) {
         nm_v2_mtl4_replay_saved_state(self, enc);
+        if (self->_priorQueries && self->_savedState.visMode != MTLVisibilityResultModeDisabled &&
+            self->_savedState.visOffset < rpd.visibilityResultBuffer.length)
+            [self->_segmentQueries addIndex:self->_savedState.visOffset / 8];
     }
     if (self->_pendingState && self->_pendingState.count > 0u) {
         for (void (^block)(id<MTLRenderCommandEncoder>) in self->_pendingState) {
@@ -1091,7 +1097,6 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     if (self->_ft || self->_fCache.table) {
         nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, &self->_fCache, YES);
     }
-    self->_drewSinceBarrier = YES;
 }
 
 @implementation NMV2MTL4RenderCommandEncoder
@@ -1113,6 +1118,9 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     _cmdBuf = cmdBuf;
     _underlyingCB = underlyingCB;
     _origRpd = [origRpd copy];
+    _priorQueries = origRpd.visibilityResultBuffer && origRpd.visibilityResultType == MTLVisibilityResultTypeReset
+        ? [NSMutableIndexSet indexSet] : nil;
+    _segmentQueries = _priorQueries ? [NSMutableIndexSet indexSet] : nil;
     if (_pendingState) [_pendingState removeAllObjects];
     _enc = nil;
     _rawEnc = nil;
@@ -1135,7 +1143,6 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     _lastIdxBaseVa = 0ULL;
     _lastIdxEndVa = 0ULL;
     _lastIdxBuf = nil;
-    _drewSinceBarrier = NO;
     _ended = NO;
 }
 
@@ -1180,6 +1187,40 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     if (stages & MTLRenderStageVertex) _vt = t;
     if (stages & MTLRenderStageFragment) _ft = t;
     if (stages & MTLRenderStageTile) _tt = t;
+}
+
+- (void)_splitRenderPass {
+    // Only attachments actually used in the previous mapping have contents
+    // to reload. Leave clear actions intact for newly mapped attachments.
+    for (NSUInteger l = 0; l < 8; ++l) {
+        const uint8_t p = _logicalToPhysical[l];
+        if (p >= 8 || !_origRpd.colorAttachments[p].texture) continue;
+        const auto action = _origRpd.colorAttachments[p].storeAction;
+        const bool resolve = action == MTLStoreActionMultisampleResolve ||
+                             action == MTLStoreActionStoreAndMultisampleResolve;
+        [_enc setColorStoreAction:resolve ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore
+                          atIndex:l];
+        _origRpd.colorAttachments[p].loadAction = MTLLoadActionLoad;
+    }
+    if (_origRpd.depthAttachment.texture) {
+        [_enc setDepthStoreAction:MTLStoreActionStore];
+        _origRpd.depthAttachment.loadAction = MTLLoadActionLoad;
+    }
+    if (_origRpd.stencilAttachment.texture) {
+        [_enc setStencilStoreAction:MTLStoreActionStore];
+        _origRpd.stencilAttachment.loadAction = MTLLoadActionLoad;
+    }
+    [_enc endEncoding];
+    _enc = nil;
+    _rawEnc = nil;
+    if (_priorQueries) {
+        [_priorQueries addIndexes:_segmentQueries];
+        [_segmentQueries removeAllIndexes];
+        _origRpd.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    }
+    _vCache.reset();
+    _fCache.reset();
+    _hasSplitSubpass = YES;
 }
 
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
@@ -1263,51 +1304,7 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
         if (l2p[i] != _logicalToPhysical[i]) changed = YES;
     }
     if (!changed) return;
-    if (_enc || _drewSinceBarrier) {
-        // Mid-pass color attachment remap: split the underlying native render
-        // encoder while preserving all previously rendered attachment contents.
-        if (_enc) {
-            for (NSUInteger l = 0u; l < 8u; ++l) {
-                const uint8_t p = _colorMapIdentity ? (uint8_t)l : _logicalToPhysical[l];
-                if (p < 8u && _origRpd && _origRpd.colorAttachments[p].texture) {
-                    const MTLStoreAction origSa = _origRpd.colorAttachments[p].storeAction;
-                    const MTLStoreAction splitSa =
-                        (origSa == MTLStoreActionMultisampleResolve ||
-                         origSa == MTLStoreActionStoreAndMultisampleResolve)
-                            ? MTLStoreActionStoreAndMultisampleResolve
-                            : MTLStoreActionStore;
-                    [_enc setColorStoreAction:splitSa atIndex:l];
-                }
-            }
-            if (_origRpd && _origRpd.depthAttachment.texture) {
-                [_enc setDepthStoreAction:MTLStoreActionStore];
-            }
-            if (_origRpd && _origRpd.stencilAttachment.texture) {
-                [_enc setStencilStoreAction:MTLStoreActionStore];
-            }
-            [_enc endEncoding];
-            _enc = nil;
-            _rawEnc = nil;
-        }
-        if (_origRpd) {
-            for (NSUInteger p = 0u; p < 8u; ++p) {
-                if (_origRpd.colorAttachments[p].texture) {
-                    _origRpd.colorAttachments[p].loadAction = MTLLoadActionLoad;
-                }
-            }
-            if (_origRpd.depthAttachment.texture) {
-                _origRpd.depthAttachment.loadAction = MTLLoadActionLoad;
-            }
-            if (_origRpd.stencilAttachment.texture) {
-                _origRpd.stencilAttachment.loadAction = MTLLoadActionLoad;
-            }
-        }
-        if (_pendingState) [_pendingState removeAllObjects];
-        _vCache.reset();
-        _fCache.reset();
-        _drewSinceBarrier = NO;
-        _hasSplitSubpass = YES;
-    }
+    if (_enc) [self _splitRenderPass];
     for (NSUInteger i = 0u; i < 8u; ++i) {
         _logicalToPhysical[i] = l2p[i];
         _physicalToLogical[i] = p2l[i];
@@ -1457,9 +1454,25 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     });
 }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    if (_ended) return;
+    if (_priorQueries && mode != MTLVisibilityResultModeDisabled &&
+        offset < _origRpd.visibilityResultBuffer.length && !(offset & 7)) {
+        const NSUInteger slot = offset / 8;
+        // Native visibility mode is pass-wide. Separate first-use resets from
+        // revisits when both occur after a remap.
+        auto type = [_priorQueries containsIndex:slot] ? MTLVisibilityResultTypeAccumulate
+                                                      : MTLVisibilityResultTypeReset;
+        if (_enc && type != _origRpd.visibilityResultType) [self _splitRenderPass];
+        _origRpd.visibilityResultType = type;
+        [_segmentQueries addIndex:slot];
+    }
     _savedState.visMode = mode;
     _savedState.visOffset = offset;
     _savedState.validMask |= NMV2MTL4RenderSavedState::kVisResult;
+    if (_priorQueries && _hasSplitSubpass) {
+        [nm_v2_mtl4_ensure_render_enc(self) setVisibilityResultMode:mode offset:offset];
+        return;
+    }
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setVisibilityResultMode:mode offset:offset];
     });
@@ -1709,7 +1722,6 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
                         afterStages:nm_v2_mtl4_to_render_stages(src)
                        beforeStages:nm_v2_mtl4_to_render_stages(dst)];
     }
-    _drewSinceBarrier = NO;
 }
 
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
@@ -2797,6 +2809,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 
     if (d4) {
         rpd.visibilityResultBuffer = d4.visibilityResultBuffer;
+        rpd.visibilityResultType = d4.visibilityResultType;
         rpd.renderTargetArrayLength = d4.renderTargetArrayLength;
         rpd.renderTargetWidth = d4.renderTargetWidth;
         rpd.renderTargetHeight = d4.renderTargetHeight;
@@ -2816,6 +2829,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         }
     } else {
         rpd.visibilityResultBuffer = nil;
+        rpd.visibilityResultType = MTLVisibilityResultTypeReset;
         rpd.renderTargetArrayLength = 0u;
         rpd.renderTargetWidth = 0u;
         rpd.renderTargetHeight = 0u;
