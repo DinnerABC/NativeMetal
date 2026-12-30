@@ -3210,6 +3210,7 @@ mod tests {
                 plan.bind_render_pipeline(pso).unwrap();
                 if idx == 0 {
                     // Dirty non-default dynamic state in P1; fusion seam MUST reset before P2!
+                    plan.set_depth_bounds(0.35, 0.65).unwrap();
                     plan.set_depth_stencil_state(DepthStencilState {
                         depth_test_enable: true,
                         depth_write_enable: true,
@@ -3229,6 +3230,8 @@ mod tests {
             assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::BeginPass), 1);
             assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::EndPass), 1);
             assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::DrawPrimitives), 3);
+            // Only the first seam needs to restore the full bounds.
+            assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::SetDepthBounds), 2);
             // 2 fusion seams => 2 seam SetDepthBias + 2 seam SetFsPrefetch + >= 2 seam SetDepthStencilState!
             assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::SetDepthBias), 2);
             assert_eq!(count_opcodes(&frozen.batch_bytes, CommandOpcode::SetFsPrefetch), 2);

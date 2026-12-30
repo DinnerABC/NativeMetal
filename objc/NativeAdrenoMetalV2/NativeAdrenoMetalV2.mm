@@ -40264,6 +40264,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             _colorAttachments[i] = tmp->_colorAttachments[i];
             _resolveAttachments[i] = tmp->_resolveAttachments[i];
         }
+        if (_depthMinBound != 0.f || _depthMaxBound != 1.f)
+            [tmp setDepthTestMinBound:_depthMinBound maxBound:_depthMaxBound];
         _depthAttachment = tmp->_depthAttachment;
         _stencilAttachment = tmp->_stencilAttachment;
         _singleSampleResolveCount = tmp->_singleSampleResolveCount;

@@ -4576,6 +4576,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
                 .lrz_write = lrz_write,
                 .greater = greater,
                 .z_write_enable = z_write,
+                .z_bounds_enable = lrz.bounds_enabled,
                 .dir = hw_dir,
                 .dir_write = sDisableLrzV126 ? true : z_write,
                 .z_func = hw_zfunc,

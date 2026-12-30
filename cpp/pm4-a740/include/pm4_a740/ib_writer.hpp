@@ -1049,6 +1049,7 @@ uint32_t pack_rgb9e5(float r, float g, float b);
 
 // Intra-pass Adreno 750/A7XX Sysmem Hardware LRZ (Low-Resolution Z Early Depth Rejection).
 struct NmSysmemLrzState {
+    bool bounds_enabled = false;
     bool active = false;                 // Pass has valid cleared LRZ buffer bound
     bool valid = false;                  // LRZ contents remain valid for remaining draws in pass
     bool dirty = false;                  // Re-evaluate & emit LRZ regs before next draw

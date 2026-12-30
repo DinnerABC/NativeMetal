@@ -11033,7 +11033,8 @@ fn estimate_fused_gmem_ib_budget(
             }
             PlannedOp::SetVisibilityResult { .. } => {}
             PlannedOp::SetDepthBounds { .. } => {
-                body_words = body_words.saturating_add(8);
+                body_words = body_words.saturating_add(16);
+                reset_ds = true;
             }
             PlannedOp::SetBlendColor { .. } => {
                 body_words = body_words.saturating_add(8);
@@ -11123,7 +11124,7 @@ fn estimate_fused_gmem_ib_budget(
     let tile_x = u64::from(desc.render_width.div_ceil(bin_w.max(1)));
     let tile_y = u64::from(desc.render_height.div_ceil(bin_h.max(1)));
     let total_tiles = tile_x.saturating_mul(tile_y);
-    let tile_reset_words = (if reset_ds { 12u64 } else { 0 })
+    let tile_reset_words = (if reset_ds { 15u64 } else { 0 })
         + (if reset_blend { 5u64 } else { 0 })
         + (if reset_bias { 10u64 } else { 0 })
         + (if any_vp && !vp0_before_first_draw { 30u64 } else { 0 })
@@ -11420,7 +11421,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 || pass_visibility_for(pass_visibility, pid2).is_some()
                 || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some()
                 || d2.render_mode != RenderMode::Gmem
-                || merged_body_len + 5 + p2_body.len() > precheck_max_ops
+                || merged_body_len + 6 + p2_body.len() > precheck_max_ops
                 || merged_draws + p2_draws > precheck_max_draws
             {
                 break;
@@ -11487,7 +11488,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             } else {
                 max_fused_pass_draws
             };
-            if merged_body_len + 5 + p2_body.len() > eff_max_ops
+            if merged_body_len + 6 + p2_body.len() > eff_max_ops
                 || merged_draws + p2_draws > eff_max_draws
             {
                 break;
@@ -11550,6 +11551,18 @@ fn fuse_legal_intra_cb_gmem_passes(
             // FsPrefetch state ever leaks from P1 into P2!
             let w = next_merged.render_width;
             let h = next_merged.render_height;
+            // Keep ordinary color-only fusion free of additional PM4 commands.
+            let bounds_dirty = out[body_start..].iter().rev().find_map(|op| match op {
+                PlannedOp::SetDepthBounds { enable, .. } => Some(*enable),
+                _ => None,
+            }).unwrap_or(false);
+            if bounds_dirty {
+                out.push(PlannedOp::SetDepthBounds {
+                    min_bound: 0.0,
+                    max_bound: 1.0,
+                    enable: false,
+                });
+            }
             out.push(PlannedOp::SetDepthStencilState {
                 ds: DepthStencilState::default(),
             });

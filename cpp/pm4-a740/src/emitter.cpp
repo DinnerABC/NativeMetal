@@ -3262,6 +3262,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (rs == NM_EMIT_OK) {
                     pstate.last_dbounds_valid = true;
                     pstate.dbounds_enabled = enable;
+                    pstate.lrz.bounds_enabled = enable;
+                    if (pstate.lrz.active) pstate.lrz.dirty = true;
                     pstate.last_dbounds_a0 = c.inline_args[0];
                 }
                 return rs;
