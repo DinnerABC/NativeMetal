@@ -334,6 +334,7 @@ struct NmPm4LinearFbProbeEntry {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
 struct LinearFbAdaptSlot {
     sig: u64,
     promote_gmem: bool,
@@ -342,6 +343,7 @@ struct LinearFbAdaptSlot {
 }
 
 #[derive(Default)]
+#[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
 struct LinearFbAdaptTracker {
     seen_candidate: bool,
     probe_bo: Option<(u64, NmResourceToken, u64, usize)>,
@@ -350,6 +352,7 @@ struct LinearFbAdaptTracker {
 }
 
 impl LinearFbAdaptTracker {
+    #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
     fn upsert(&mut self, sig: u64, promote_gmem: bool, gmem_ttl: u16, cooldown: u16) {
         if sig == 0 {
             return;
@@ -371,6 +374,7 @@ impl LinearFbAdaptTracker {
         self.slots[0] = LinearFbAdaptSlot { sig, promote_gmem, gmem_ttl, cooldown };
     }
 
+    #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
     fn tick_and_collect(&mut self) -> ([u64; 16], u32, [u64; 16], u32) {
         let mut prom = [0u64; 16];
         let mut prom_n = 0u32;
@@ -402,6 +406,7 @@ impl LinearFbAdaptTracker {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
 struct NmPm4PassProfileEntry {
     kind: u32,
     width: u32,
@@ -651,6 +656,7 @@ struct DeviceInner {
     /// every `retire_completed_fences_up_to_collecting` so `nm_v2_wait_fence` hits its 0-lock fast path.
     retired_fence: Arc<AtomicU64>,
     /// Monotonic device-wide Bloom filter of every `token.id` ever given an `ACCESS_WRITE` lease.
+    #[cfg_attr(all(feature = "host-mock", not(test)), expect(dead_code, reason = "native submit only"))]
     batch_write_filter: Arc<AtomicBloom128K>,
     /// Monotonic device-wide Bloom filter of every imported root BO and view `token.id`.
     #[allow(dead_code)]
@@ -666,6 +672,7 @@ struct DeviceInner {
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
+    #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
     /// Host-mock test inspection buffer holding the most recently committed frozen CommandBatch.
@@ -684,7 +691,9 @@ struct BatchPools {
     prepared_vecs_pool: Vec<metal_plan::PreparedVecs>,
     prepare_scratch_pool: Vec<Box<metal_plan::PrepareScratch>>,
     lease_set_pool: Vec<metal_plan::ResourceLeaseSet>,
+    #[cfg_attr(all(feature = "host-mock", not(test)), expect(dead_code, reason = "native submit only"))]
     batch_write_filter: Option<Arc<AtomicBloom128K>>,
+    #[cfg_attr(all(feature = "host-mock", not(test)), expect(dead_code, reason = "native submit only"))]
     imported_token_filter: Option<Arc<AtomicBloom128K>>,
 }
 
@@ -707,6 +716,7 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
 
 impl BatchPools {
     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
+    #[cfg_attr(all(feature = "host-mock", not(test)), expect(dead_code, reason = "native submit only"))]
     fn checkout_plan(&mut self, batch_id: u64, chip_id: u32) -> CommandPlan {
         let mut plan = match self.plan_pool.pop() {
             Some(mut p) => {
@@ -738,6 +748,7 @@ impl BatchPools {
     }
 
     /// Returns a frozen (or abandoned) plan to the pool.
+    #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
     fn checkin_plan(&mut self, mut plan: CommandPlan) {
         if self.plan_pool.len() < MAX_POOLED_PLANS {
             plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
@@ -763,6 +774,7 @@ impl BatchPools {
         self.prepared_vecs_pool.pop().unwrap_or_default()
     }
 
+    #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
     fn checkin_prepared_vecs(&mut self, mut vecs: metal_plan::PreparedVecs) {
         if self.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS && vecs.fits_pool_budget() {
             vecs.clear_for_pool();
@@ -786,6 +798,7 @@ impl BatchPools {
 }
 
 impl DeviceInner {
+    #[cfg_attr(all(feature = "host-mock", not(test)), expect(dead_code, reason = "native submit only"))]
     fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
         let chip_id = self.backend.device_info().chip_id;
         if let Ok(mut p) = self.pools.lock() {
@@ -805,6 +818,7 @@ impl DeviceInner {
         }
     }
 
+    #[cfg_attr(all(feature = "host-mock", not(test)), expect(dead_code, reason = "native submit only"))]
     fn checkout_prepared_vecs(&mut self) -> metal_plan::PreparedVecs {
         if let Ok(mut p) = self.pools.lock() {
             p.checkout_prepared_vecs()
@@ -1295,6 +1309,7 @@ impl DeviceInner {
         self.drain_retired_fence_bo_frees_collecting(force_all, None);
     }
 
+    #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
     fn cleanup_freed_root_metadata(&mut self, tok: NmResourceToken, mark_ex_receipt: bool) {
         self.clear_pending_ubwc_for_freed_root(tok);
         self.tiled_sample_counts.remove(&tok.id);
@@ -2894,8 +2909,6 @@ fn resource_alloc_impl(
                 None
             }
         };
-        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
-        let unlocked_tunnel: Option<(u32, u32)> = None;
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let unlocked_res = if let Some((connect, selector)) = unlocked_tunnel {
@@ -11628,6 +11641,7 @@ fn batch_commit_impl(
             matches!(std::env::var("NM_DISABLE_BINDLESS_CONTENT_DEDUP").as_deref(), Ok(v) if !v.is_empty() && v != "0")
         });
         // Cache diagnostic env flags once per process (zero per-submit libc getenv locking).
+        #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
         struct CommitDiagEnv {
             dump_commit: bool,
             skip_compute: bool,
@@ -11915,10 +11929,15 @@ fn batch_commit_impl(
                 }
             };
 
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut lrz_va = 0u64;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut lrz_bytes = 0u32;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut lrz_reset = false;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut vsc_va = 0u64;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut vsc_bytes = 0u32;
             let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
                 Vec::new()
@@ -12136,11 +12155,17 @@ fn batch_commit_impl(
                     }
                 }
             }
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut prof_va = 0u64;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut prof_cpu = 0usize;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut prof_tok: Option<NmResourceToken> = None;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut prof_from_trigger = false;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut prof_want_ctrs = false;
+            #[cfg_attr(any(test, feature = "host-mock"), expect(unused_mut, reason = "native submit only"))]
             let mut prof_trigger_path: Option<String> = None;
             #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
             {
@@ -12348,6 +12373,8 @@ fn batch_commit_impl(
             let direct_ring_win: Option<()> = None;
             (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win)
         };
+        #[cfg(any(test, feature = "host-mock"))]
+        let _ = prof_want_ctrs;
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         struct DirectRingPinGuard<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -12604,6 +12631,7 @@ fn batch_commit_impl(
         } else {
             0u64
         };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let prof_plan_us = if prof_ts_va != 0 {
             prof_t_plan.map_or(0u64, |t| t.elapsed().as_micros() as u64)
         } else {
@@ -13144,8 +13172,11 @@ fn batch_commit_impl(
         }
 
         let dump_commit = diag.dump_commit;
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let skip_compute = diag.skip_compute;
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let skip_shaders = diag.skip_shaders;
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let dump_pm4_dir = diag.dump_pm4_dir.as_deref();
         if dump_commit {
             eprintln!(
