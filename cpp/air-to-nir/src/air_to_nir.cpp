@@ -9736,7 +9736,14 @@ private:
             return true;
         }
         if ((starts_with(op, "air.powr.") || starts_with(op, "air.native_powr.")) && a0() && a1()) {
-            out.ssa = nir_fexp2(&b_, nir_fmul(&b_, a1(), nir_flog2(&b_, a0())));
+            nir_def *x = a0(), *y = a1();
+            const uint32_t bs = x->bit_size;
+            nir_def *zero = nir_imm_floatN_t(&b_, 0.0, bs);
+            nir_def *pos = nir_flt(&b_, zero, x);
+            nir_def *safe_x = nir_bcsel(&b_, pos, x, nir_imm_floatN_t(&b_, 1.0, bs));
+            nir_def *res = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, safe_x)));
+            // Guard x <= 0 to avoid 0 * (-Inf) = NaN fireflies on HDR specular targets.
+            out.ssa = nir_bcsel(&b_, pos, res, zero);
             return true;
         }
         if ((starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {

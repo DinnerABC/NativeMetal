@@ -14777,6 +14777,9 @@ struct NMV2SingleSampleResolveCopy {
     id<MTLRasterizationRateMap> _rateAttachment;
     NSMutableArray<id<MTLBuffer>> *_icbResources;
     MTLRenderPassDescriptor *_passDesc;
+    MTLRenderPassDescriptor *_layeredOrigRpd;
+    uint32_t _layeredArrayLen;
+    uint32_t _rtArrayIndexOffset;
     BOOL _deferredSameCbIcb;
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
@@ -34326,6 +34329,11 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
     if (nm_partial_encoders_enabled()) enc->_passDesc = [desc copy];
+    if (renderArrayLen > 1u) {
+        enc->_layeredOrigRpd = [desc copy];
+        enc->_layeredArrayLen = renderArrayLen;
+        enc->_rtArrayIndexOffset = 0u;
+    }
     enc->_visibilityResultBuffer = visBuf;
     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
     enc->_visibilityOffset = 0u;
@@ -40107,7 +40115,106 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
-    (void)count; (void)viewMappings;
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || _layeredArrayLen <= 1u || !_layeredOrigRpd) {
+        return;
+    }
+    const uint32_t newOff = (count >= 1u && viewMappings != nullptr)
+        ? viewMappings[0].renderTargetArrayIndexOffset
+        : 0u;
+    if (newOff == _rtArrayIndexOffset || newOff >= _layeredArrayLen) {
+        return;
+    }
+    [self _flushPendingIndexedDraws];
+    (void)nm_v2_batch_end_render_pass(_cmdBuf->_batch);
+    _cmdBuf->_inRenderPass = NO;
+    [_cmdBuf _endActiveRenderEncoder];
+
+    MTLRenderPassDescriptor *subRpd = [_layeredOrigRpd copy];
+    subRpd.renderTargetArrayLength = 0u;
+    for (NSUInteger i = 0u; i < 8u; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *att = subRpd.colorAttachments[i];
+        if (!att || !att.texture) continue;
+        if (att.texture.textureType == MTLTextureType3D) {
+            att.depthPlane += newOff;
+        } else {
+            att.slice += newOff;
+        }
+        if (att.resolveTexture) {
+            if (att.resolveTexture.textureType == MTLTextureType3D) {
+                att.resolveDepthPlane += newOff;
+            } else {
+                att.resolveSlice += newOff;
+            }
+        }
+        att.loadAction = MTLLoadActionLoad;
+    }
+    if (subRpd.depthAttachment && subRpd.depthAttachment.texture) {
+        if (subRpd.depthAttachment.texture.textureType == MTLTextureType3D) {
+            subRpd.depthAttachment.depthPlane += newOff;
+        } else {
+            subRpd.depthAttachment.slice += newOff;
+        }
+        if (subRpd.depthAttachment.resolveTexture) {
+            if (subRpd.depthAttachment.resolveTexture.textureType == MTLTextureType3D) {
+                subRpd.depthAttachment.resolveDepthPlane += newOff;
+            } else {
+                subRpd.depthAttachment.resolveSlice += newOff;
+            }
+        }
+        subRpd.depthAttachment.loadAction = MTLLoadActionLoad;
+    }
+    if (subRpd.stencilAttachment && subRpd.stencilAttachment.texture) {
+        if (subRpd.stencilAttachment.texture.textureType == MTLTextureType3D) {
+            subRpd.stencilAttachment.depthPlane += newOff;
+        } else {
+            subRpd.stencilAttachment.slice += newOff;
+        }
+        if (subRpd.stencilAttachment.resolveTexture) {
+            if (subRpd.stencilAttachment.resolveTexture.textureType == MTLTextureType3D) {
+                subRpd.stencilAttachment.resolveDepthPlane += newOff;
+            } else {
+                subRpd.stencilAttachment.resolveSlice += newOff;
+            }
+        }
+        subRpd.stencilAttachment.loadAction = MTLLoadActionLoad;
+    }
+
+    id<MTLRenderCommandEncoder> reopened = [_cmdBuf renderCommandEncoderWithDescriptor:subRpd];
+    if ([reopened isKindOfClass:[NMV2RenderCommandEncoder class]]) {
+        NMV2RenderCommandEncoder *tmp = (NMV2RenderCommandEncoder *)reopened;
+        for (NSUInteger i = 0u; i < 8u; ++i) {
+            _colorAttachments[i] = tmp->_colorAttachments[i];
+            _resolveAttachments[i] = tmp->_resolveAttachments[i];
+        }
+        _depthAttachment = tmp->_depthAttachment;
+        _stencilAttachment = tmp->_stencilAttachment;
+        _singleSampleResolveCount = tmp->_singleSampleResolveCount;
+        for (uint32_t i = 0u; i < _singleSampleResolveCount && i < 10u; ++i) {
+            _singleSampleResolveCopies[i] = tmp->_singleSampleResolveCopies[i];
+        }
+        tmp->_ended = YES;
+        tmp->_cmdBuf = nil;
+    }
+    _pipelineStateDirty = YES;
+    _viewportScissorDirty = YES;
+    _depthStencilDirty = YES;
+    _depthBiasDirty = YES;
+    _blendColorDirty = YES;
+    _vertexBuffersDirty = YES;
+    _vsBindlessDirty = YES;
+    _fsBindlessDirty = YES;
+    _hasEmittedVsBindless = NO;
+    _hasEmittedFsBindless = NO;
+    _vsDirtyBufMask = _vsBufMask;
+    _fsDirtyBufMask = _fsBufMask;
+    _vsDirectUboDirtyBufMask = _vsBufMask;
+    _fsDirectUboDirtyBufMask = _fsBufMask;
+    _vsDirtyVbSlotMask = _vsBufMask;
+    _fbDirtyRectCount = 0u;
+    _fbDirtyFullRt = NO;
+    _fbDirtyMask = 0u;
+    _hasDrawnInPass = NO;
+    _rtArrayIndexOffset = newOff;
 }
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
@@ -43798,7 +43905,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 }
 - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
-    (void)count; (void)viewMappings;
+    NSData *data = (viewMappings && count > 0u)
+        ? [NSData dataWithBytes:viewMappings length:count * sizeof(MTLVertexAmplificationViewMapping)]
+        : nil;
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e setVertexAmplificationCount:count
+                          viewMappings:data ? (const MTLVertexAmplificationViewMapping *)data.bytes : nullptr];
+    }];
 }
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {

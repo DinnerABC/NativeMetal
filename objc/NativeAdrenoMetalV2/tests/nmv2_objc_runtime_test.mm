@@ -11402,7 +11402,41 @@ static void test_metal4_totk_fixes(id<MTLDevice> dev) {
     assert([cb respondsToSelector:@selector(resourceStateCommandEncoderWithDescriptor:)]);
     MTLResourceStatePassDescriptor *rsDesc = [[MTLResourceStatePassDescriptor alloc] init];
     assert([cb resourceStateCommandEncoderWithDescriptor:rsDesc] == nil);
-    printf("PASS: Metal 4 TOTK fixes (A740 128B linear alignment, immortal RID maps, resourceStateCommandEncoderWithDescriptor)\n");
+
+    // 4. Layered render pass setVertexAmplificationCount:1 viewMappings: must switch
+    //    renderTargetArrayIndexOffset cleanly across array slices without failing CB.
+    {
+        MTLTextureDescriptor *arrTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:16
+                                                                                        height:16
+                                                                                     mipmapped:NO];
+        arrTd.textureType = MTLTextureType2DArray;
+        arrTd.arrayLength = 4;
+        arrTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> arrTex = [dev newTextureWithDescriptor:arrTd];
+        assert(arrTex != nil);
+
+        MTLRenderPassDescriptor *lrp = [MTLRenderPassDescriptor renderPassDescriptor];
+        lrp.colorAttachments[0].texture = arrTex;
+        lrp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        lrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        lrp.renderTargetArrayLength = 4;
+
+        id<MTLCommandBuffer> lcb = [[dev newCommandQueue] commandBuffer];
+        id<MTLRenderCommandEncoder> lenc = [lcb renderCommandEncoderWithDescriptor:lrp];
+        assert(lenc != nil);
+        MTLVertexAmplificationViewMapping vm1 = {0, 1};
+        MTLVertexAmplificationViewMapping vm3 = {0, 3};
+        MTLVertexAmplificationViewMapping vm0 = {0, 0};
+        [lenc setVertexAmplificationCount:1 viewMappings:&vm1];
+        [lenc setVertexAmplificationCount:1 viewMappings:&vm3];
+        [lenc setVertexAmplificationCount:1 viewMappings:&vm0];
+        [lenc endEncoding];
+        [lcb commit];
+        [lcb waitUntilCompleted];
+        assert(lcb.error == nil);
+    }
+    printf("PASS: Metal 4 TOTK fixes (A740 128B linear alignment, immortal RID maps, resourceStateCommandEncoderWithDescriptor, layered vertex amplification)\n");
 }
 #endif
 
