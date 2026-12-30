@@ -1200,12 +1200,18 @@ static inline void nm_v2_mtl4_defer_or_apply(NMV2MTL4RenderCommandEncoder *self,
 static inline __attribute__((always_inline)) void
 nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder *self) {
     if (__builtin_expect(self->_enc && self->_vCache->current(self->_vt) &&
-                         self->_fCache->current(self->_ft), 1)) return;
+                         (self->_fCache ? self->_fCache->current(self->_ft) : !self->_ft), 1)) return;
     if (!self->_enc && !nm_v2_mtl4_ensure_render_enc(self)) return;
     if (self->_vt || self->_vCache->table) {
         nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, self->_vCache.get(), NO);
     }
-    if (self->_ft || self->_fCache->table) {
+    // Vertex-only passes never need the large fragment binding snapshot.
+    if (self->_ft && !self->_fCache) {
+        auto *owner = self->_cmdBuf;
+        self->_fCache = owner ? nm4_arena(owner).make<NMV2MTL4StageCache>()
+                              : std::make_shared<NMV2MTL4StageCache>();
+    }
+    if (self->_ft || (self->_fCache && self->_fCache->table)) {
         nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, self->_fCache.get(), YES);
     }
 }
@@ -1249,7 +1255,6 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     _ft = nil;
     _tt = nil;
     _vCache = nm4_arena(cmdBuf).make<NMV2MTL4StageCache>();
-    _fCache = nm4_arena(cmdBuf).make<NMV2MTL4StageCache>();
     _lastIdxEpoch = 0ULL;
     _lastIdxBaseVa = 0ULL;
     _lastIdxEndVa = 0ULL;
@@ -1330,7 +1335,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         _origRpd.visibilityResultType = MTLVisibilityResultTypeAccumulate;
     }
     _vCache->reset();
-    _fCache->reset();
+    if (_fCache) _fCache->reset();
     _hasSplitSubpass = YES;
 }
 
@@ -1594,6 +1599,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
            vertexCount:(NSUInteger)vertexCount {
     if (vertexCount == 0u) return;
     nm_v2_mtl4_flush_render_tables(self);
+    if (__builtin_expect(_rawEnc != nil, 1))
+        return nm4_draw_direct(_rawEnc, primitiveType, vertexStart, vertexCount, 1, 0);
     [_enc drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:1 baseInstance:0];
 }
 
@@ -1603,6 +1610,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
          instanceCount:(NSUInteger)instanceCount {
     if (vertexCount == 0u || instanceCount == 0u) return;
     nm_v2_mtl4_flush_render_tables(self);
+    if (__builtin_expect(_rawEnc != nil, 1))
+        return nm4_draw_direct(_rawEnc, primitiveType, vertexStart, vertexCount, instanceCount, 0);
     [_enc drawPrimitives:primitiveType
              vertexStart:vertexStart
              vertexCount:vertexCount
@@ -1616,6 +1625,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
           baseInstance:(NSUInteger)baseInstance {
     if (vertexCount == 0u || instanceCount == 0u) return;
     nm_v2_mtl4_flush_render_tables(self);
+    if (__builtin_expect(_rawEnc != nil, 1))
+        return nm4_draw_direct(_rawEnc, primitiveType, vertexStart, vertexCount, instanceCount, baseInstance);
     [_enc drawPrimitives:primitiveType
              vertexStart:vertexStart
              vertexCount:vertexCount
@@ -2208,6 +2219,8 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     __unsafe_unretained id<MTLComputeCommandEncoder> ce = _computeEnc;
     if (__builtin_expect(!_cCache->current(_argTable), 0))
         nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
+    if (__builtin_expect(_rawComputeEnc != nil, 1))
+        return nm4_dispatch_threads(_rawComputeEnc, threadsPerGrid, threadsPerThreadgroup);
     [ce dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
@@ -2216,6 +2229,13 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     __unsafe_unretained id<MTLComputeCommandEncoder> ce = _computeEnc;
     if (__builtin_expect(!_cCache->current(_argTable), 0))
         nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
+    if (__builtin_expect(_rawComputeEnc != nil, 1)) {
+        [_rawComputeEnc _dispatchInternalWithGrid:threadgroupsPerGrid
+                                nonUniformThreads:MTLSizeMake(0, 0, 0)
+                                   indirectBuffer:nil indirectOffset:0
+                            threadsPerThreadgroup:threadsPerThreadgroup];
+        return;
+    }
     [ce dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 

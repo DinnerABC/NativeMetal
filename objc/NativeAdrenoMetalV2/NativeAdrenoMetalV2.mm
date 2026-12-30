@@ -39730,8 +39730,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      indirectOffset:0
               threadsPerThreadgroup:threadsPerThreadgroup];
 }
-- (void)dispatchThreads:(MTLSize)threadsPerGrid
-  threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+static inline __attribute__((always_inline)) void nm4_dispatch_threads(
+    __unsafe_unretained NMV2ComputeCommandEncoder *self, MTLSize threadsPerGrid, MTLSize threadsPerThreadgroup) {
     if (threadsPerGrid.width == 0 || threadsPerGrid.height == 0 || threadsPerGrid.depth == 0 ||
         threadsPerThreadgroup.width == 0 || threadsPerThreadgroup.height == 0 ||
         threadsPerThreadgroup.depth == 0) {
@@ -39746,6 +39746,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      indirectBuffer:nil
                      indirectOffset:0
               threadsPerThreadgroup:threadsPerThreadgroup];
+}
+- (void)dispatchThreads:(MTLSize)threadsPerGrid
+  threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    nm4_dispatch_threads(self, threadsPerGrid, threadsPerThreadgroup);
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
@@ -42438,12 +42442,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self setScissorRect:sc];
 }
 
-- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
-           vertexStart:(NSUInteger)vertexStart
-           vertexCount:(NSUInteger)vertexCount
-         instanceCount:(NSUInteger)instanceCount
-          baseInstance:(NSUInteger)baseInstance {
-    if (vertexCount == 0 || instanceCount == 0) return;
+// Both API front ends validate zero counts before entering this common path.
+static inline __attribute__((always_inline)) void nm4_draw_direct(
+    __unsafe_unretained NMV2RenderCommandEncoder *self, MTLPrimitiveType primitiveType,
+    NSUInteger vertexStart, NSUInteger vertexCount, NSUInteger instanceCount, NSUInteger baseInstance) {
     uint32_t pt = NM_PRIM_TRIANGLE_LIST;
     if (!nm_v2_map_prim_type(primitiveType, &pt)) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
@@ -42456,14 +42458,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
-    if (_rateAttachment) {
+    if (self->_rateAttachment) {
         [self _commitRateMappedDraw:&drawTail];
         return;
     }
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
+    self->_hasDrawnInPass = YES;
+    self->_cmdBuf->_diagDrawCount += 1u;
+    self->_cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance {
+    if (vertexCount == 0 || instanceCount == 0) return;
+    nm4_draw_direct(self, primitiveType, vertexStart, vertexCount, instanceCount, baseInstance);
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
