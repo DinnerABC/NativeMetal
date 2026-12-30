@@ -1684,56 +1684,50 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                @"MTL4 dispatchThreadsPerTile: is not implemented");
 }
 
+// Only exact same-stage vertex or dispatch dependencies can skip cache work.
+// Fragment fetch, unknown masks and cross-domain consumers require visibility.
+static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
+                                                MTL4VisibilityOptions visibility, bool compute) {
+    if (src != dst || src != (compute ? MTLStageDispatch : MTLStageVertex)) return 1u;
+    if (visibility == MTL4VisibilityOptionNone) return 0u;
+    return compute && visibility == MTL4VisibilityOptionDevice ? 4u : 1u;
+}
+
+- (void)_renderBarrierFrom:(MTLStages)src to:(MTLStages)dst visibility:(MTL4VisibilityOptions)visibility {
+    if (_ended) return;
+    id<MTLRenderCommandEncoder> enc = nm_v2_mtl4_ensure_render_enc(self);
+    if (!enc) return;
+    if (_rawEnc && nm_v2_mtl4_barrier_mode(src, dst, visibility, false) == 0) {
+        if (![_rawEnc _flushPendingIndexedDraws]) return;
+        NMV2CommandBuffer *cb = _rawEnc->_cmdBuf;
+        const int32_t rc = nm_v2_batch_barrier(cb->_batch, 0u, 0u);
+        if (rc != NM_V2_OK) nm_v2_mtl4_report_cb_error(cb, rc, @"Render execution barrier failed");
+        else cb->_hasGpuCommands = YES;
+    } else {
+        constexpr MTLBarrierScope targets = (MTLBarrierScope)(1UL << 2);
+        [enc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures | targets)
+                        afterStages:nm_v2_mtl4_to_render_stages(src)
+                       beforeStages:nm_v2_mtl4_to_render_stages(dst)];
+    }
+    _drewSinceBarrier = NO;
+}
+
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
                    beforeStages:(MTLStages)beforeStages
               visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
-    const BOOL crossDomain = ((afterQueueStages & (MTLStageDispatch | MTLStageBlit)) != 0) ||
-                             (afterQueueStages == 0);
-    // None still orders execution. Use the conservative A740 barrier until
-    // a narrower execution-only path is proven for this pair of stages.
-    (void)visibilityOptions;
-    const MTLBarrierScope scope = (crossDomain || (afterQueueStages & MTLStageFragment) != 0)
-        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
-        : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
-    [nm_v2_mtl4_ensure_render_enc(self) memoryBarrierWithScope:scope
-                     afterStages:nm_v2_mtl4_to_render_stages(afterQueueStages)
-                    beforeStages:nm_v2_mtl4_to_render_stages(beforeStages)];
-    _drewSinceBarrier = NO;
+    [self _renderBarrierFrom:afterQueueStages to:beforeStages visibility:visibilityOptions];
 }
 
 - (void)barrierAfterStages:(MTLStages)afterStages
          beforeQueueStages:(MTLStages)beforeQueueStages
          visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
-    if (!_drewSinceBarrier) return;
-    const BOOL crossDomain = ((beforeQueueStages & (MTLStageDispatch | MTLStageBlit)) != 0) ||
-                             (beforeQueueStages == 0);
-    // None still orders execution. Use the conservative A740 barrier until
-    // a narrower execution-only path is proven for this pair of stages.
-    (void)visibilityOptions;
-    const MTLBarrierScope scope = (crossDomain || (afterStages & MTLStageFragment) != 0)
-        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
-        : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
-    [nm_v2_mtl4_ensure_render_enc(self) memoryBarrierWithScope:scope
-                     afterStages:nm_v2_mtl4_to_render_stages(afterStages)
-                    beforeStages:nm_v2_mtl4_to_render_stages(beforeQueueStages)];
-    _drewSinceBarrier = NO;
+    [self _renderBarrierFrom:afterStages to:beforeQueueStages visibility:visibilityOptions];
 }
 
 - (void)barrierAfterEncoderStages:(MTLStages)afterEncoderStages
               beforeEncoderStages:(MTLStages)beforeEncoderStages
                 visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    static constexpr MTLBarrierScope kRenderTargetsScope = (MTLBarrierScope)(1UL << 2);
-    (void)visibilityOptions;
-    if (!_drewSinceBarrier) return;
-    const MTLBarrierScope scope = ((afterEncoderStages & MTLStageFragment) != 0)
-        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kRenderTargetsScope)
-        : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
-    [nm_v2_mtl4_ensure_render_enc(self) memoryBarrierWithScope:scope
-                     afterStages:nm_v2_mtl4_to_render_stages(afterEncoderStages)
-                    beforeStages:nm_v2_mtl4_to_render_stages(beforeEncoderStages)];
-    _drewSinceBarrier = NO;
+    [self _renderBarrierFrom:afterEncoderStages to:beforeEncoderStages visibility:visibilityOptions];
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
@@ -2560,20 +2554,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)_emitBarrierAfterStages:(MTLStages)afterStages
                    beforeStages:(MTLStages)beforeStages
                      visibility:(MTL4VisibilityOptions)visibilityOptions {
-    (void)visibilityOptions;
     if (_ended) return;
-    // Any barrier involving non-dispatch stages (Render/Blit) or unspecified stages needs a full
-    // CCU+UCHE+WFI barrier (flushMode=1). Pure Dispatch->Dispatch stays on compute-only UCHE (4).
-    const MTLStages kNonDispatch = MTLStageVertex | MTLStageFragment | MTLStageTile |
-                                   MTLStageObject | MTLStageMesh | MTLStageBlit;
-    const BOOL crossDomain = ((afterStages & kNonDispatch) != 0) ||
-                             ((beforeStages & kNonDispatch) != 0) ||
-                             (afterStages == 0) || (beforeStages == 0);
-    const uint32_t flushMode = crossDomain ? 1u : 4u;
+    const uint32_t flushMode = nm_v2_mtl4_barrier_mode(afterStages, beforeStages, visibilityOptions, true);
     if ([_underlyingCB isKindOfClass:[NMV2CommandBuffer class]]) {
         NMV2CommandBuffer *cb = (NMV2CommandBuffer *)_underlyingCB;
         if (cb->_batch) {
-            const int32_t rc = nm_v2_batch_barrier(cb->_batch, flushMode, 1u);
+            const int32_t rc = nm_v2_batch_barrier(cb->_batch, flushMode, flushMode != 0u);
             if (rc != NM_V2_OK) {
                 NMV2_LOCK(cb) {
                     if (!cb->_error) cb->_error = nm_make_error(rc, @"MTL4 compute barrier failed");
@@ -4034,6 +4020,11 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 @end
 
 #if defined(NM_V2_HOST_TEST)
+extern "C" uint32_t nm_v2_test_mtl4_barrier_mode(MTLStages src, MTLStages dst,
+                                                   MTL4VisibilityOptions visibility, bool compute) {
+    return nm_v2_mtl4_barrier_mode(src, dst, visibility, compute);
+}
+
 extern "C" bool nm_v2_test_mtl4_index_range(id buffer, NSUInteger offset, NSUInteger length,
                                               MTLIndexType type, NSUInteger count) {
     return nm_v2_mtl4_valid_indices((NMV2Buffer *)buffer, offset, length, type, count);

@@ -11491,6 +11491,36 @@ static void test_metal4_indirect_resources(id<MTLDevice> dev) {
     printf("PASS: Metal 4 indirect dispatch and unresolved resources\n");
 }
 
+extern "C" uint32_t nm_v2_test_mtl4_barrier_mode(MTLStages, MTLStages, MTL4VisibilityOptions, bool);
+
+static void test_metal4_barrier_visibility(id<MTLDevice> dev) {
+    constexpr auto none = MTL4VisibilityOptionNone;
+    constexpr auto device = MTL4VisibilityOptionDevice;
+    assert(nm_v2_test_mtl4_barrier_mode(MTLStageVertex, MTLStageVertex, none, false) == 0);
+    assert(nm_v2_test_mtl4_barrier_mode(MTLStageVertex, MTLStageVertex, device, false) == 1);
+    assert(nm_v2_test_mtl4_barrier_mode(MTLStageFragment, MTLStageFragment, none, false) == 1);
+    assert(nm_v2_test_mtl4_barrier_mode(MTLStageDispatch, MTLStageDispatch, none, true) == 0);
+    assert(nm_v2_test_mtl4_barrier_mode(MTLStageDispatch, MTLStageDispatch, device, true) == 4);
+    assert(nm_v2_test_mtl4_barrier_mode(MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionResourceAlias, true) == 1);
+    assert(nm_v2_test_mtl4_barrier_mode(MTLStageBlit, MTLStageDispatch, none, true) == 1);
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+    [re barrierAfterQueueStages:MTLStageVertex beforeStages:MTLStageVertex visibilityOptions:none];
+    auto n = nm_v2_test_mtl4_op_count(cb);
+    [re barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageDispatch visibilityOptions:device];
+    assert(n && nm_v2_test_mtl4_op_count(cb) > n);
+    [re endEncoding];
+    auto ce = [cb computeCommandEncoder];
+    n = nm_v2_test_mtl4_op_count(cb);
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:none];
+    [ce barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageDispatch visibilityOptions:device];
+    assert(nm_v2_test_mtl4_op_count(cb) == n + 2);
+    [ce endEncoding];
+    check_metal4_feedback(dev, cb, 0);
+    printf("PASS: Metal 4 execution and visibility barriers\n");
+}
+
 static void test_metal4_totk_fixes(id<MTLDevice> dev) {
     // 1. A740 uncompressed linear texture alignment must allow 128B offset/pitch views
     //    for 8B/16B formats (e.g. RGBA16Float / RGBA32Float) without falling back to private.
@@ -11613,6 +11643,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_table_limits, dev);
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
+        NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
