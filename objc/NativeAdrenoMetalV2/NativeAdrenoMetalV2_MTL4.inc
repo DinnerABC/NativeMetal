@@ -4666,6 +4666,15 @@ extern "C" uint32_t nm_v2_test_mtl4_barrier_mode(MTLStages src, MTLStages dst,
     return nm_v2_mtl4_barrier_mode(src, dst, visibility, compute);
 }
 
+extern "C" int nm_test_resolve_filter(id enc, unsigned slot) {
+    auto e = (NMV2RenderCommandEncoder *)enc;
+    for (unsigned i=0; i<e->_singleSampleResolveCount; ++i) {
+        auto &c = e->_singleSampleResolveCopies[i];
+        if (c.slot==slot && c.active) return (int)c.filter;
+    }
+    return -1;
+}
+
 extern "C" bool nm_v2_test_mtl4_index_range(id buffer, NSUInteger offset, NSUInteger length,
                                               MTLIndexType type, NSUInteger count) {
     return nm_v2_mtl4_valid_indices((NMV2Buffer *)buffer, offset, length, type, count);

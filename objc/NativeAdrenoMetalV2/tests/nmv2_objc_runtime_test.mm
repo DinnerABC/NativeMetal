@@ -12563,6 +12563,54 @@ static void test_metal4_icb(id<MTLDevice> dev) {
 }
 
 #include "../RateClip.h"
+extern "C" int nm_test_resolve_filter(id enc, unsigned slot);
+static void test_metal4_resolve_planes(id<MTLDevice> dev) {
+    const char *prev = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    std::string saved = prev ? prev : "";
+    setenv("NATIVE_METAL_SINGLE_SAMPLE","0",1);
+    auto q = [dev newCommandQueue];
+    for (unsigned i=0; i<9; ++i) @autoreleasepool {
+        auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                    width:128 height:128 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        auto dst = [dev newTextureWithDescriptor:td];
+        td.textureType = MTLTextureType2DMultisample;
+        td.sampleCount = 4;
+        auto src = [dev newTextureWithDescriptor:td];
+        assert(dst && src && nm_v2_host_test_texture_hw_sample_count(src)==4);
+        auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto z = rp.depthAttachment;
+        auto s = rp.stencilAttachment;
+        z.texture = s.texture = src;
+        z.loadAction = s.loadAction = MTLLoadActionClear;
+        z.resolveTexture = i==8 ? nil : dst;
+        s.resolveTexture = dst;
+        z.storeAction = s.storeAction = i%2 ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
+        z.depthResolveFilter = (MTLMultisampleDepthResolveFilter)(i==6 ? 3 : i%3);
+        s.stencilResolveFilter = (MTLMultisampleStencilResolveFilter)(i==7 ? 2 : i>=3);
+        auto cb = [q commandBuffer];
+        auto enc = [cb renderCommandEncoderWithDescriptor:rp];
+        if (i>=6) {
+            assert(!enc && cb.error);
+            continue;
+        }
+        assert(enc && nm_test_resolve_filter(enc,8)==(int)i%3);
+        assert(nm_test_resolve_filter(enc,9)==(i>=3 ? (int)i%3 : 0));
+        // Simulate a non-final Metal 4 segment. Never execute a fake host resolve.
+        [enc setDepthStoreAction:MTLStoreActionStore];
+        [enc setStencilStoreAction:MTLStoreActionStore];
+        assert(nm_test_resolve_filter(enc,8)==-1 && nm_test_resolve_filter(enc,9)==-1);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(!cb.error);
+    }
+    if (prev) setenv("NATIVE_METAL_SINGLE_SAMPLE",saved.c_str(),1);
+    else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    puts("PASS: test_metal4_resolve_planes");
+}
+
 static void test_metal4_rate_clip(id<MTLDevice>) {
     float axis[] = {4,103,0,64,128,160,167};
     assert(nm_rate_run(axis,0,103)==64);
@@ -12858,6 +12906,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
         NMV2_RUN_TEST(test_metal4_p7_icb, dev);
         NMV2_RUN_TEST(test_metal4_icb, dev);
+        NMV2_RUN_TEST(test_metal4_resolve_planes, dev);
         NMV2_RUN_TEST(test_metal4_rate_clip, dev);
         NMV2_RUN_TEST(test_metal4_rate_reuse, dev);
         NMV2_RUN_TEST(test_metal4_gpu_access, dev);

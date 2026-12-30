@@ -4593,6 +4593,7 @@ struct NMV2YCbCrCscPipeline {
 
 @interface NMV2DeviceState : NSObject {
 @public
+    id<MTLComputePipelineState> _resolvePso[3];
     NMV2Lock _lock;
     NMV2Lock _ioSurfaceTimerUnfairLock;
     NMV2BackendBox *_backendBox;
@@ -14803,6 +14804,7 @@ struct NMV2SingleSampleResolveCopy {
     uint8_t slot;       // 0..7 color, 8 depth, 9 stencil
     uint8_t aspectMask; // 0=color/full, 1=depth, 2=stencil, 3=depth+stencil
     BOOL active;
+    uint32_t filter = 0; // depth winner for this plane
 };
 
 @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
@@ -33753,10 +33755,17 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         const BOOL dSingleLowered = (dApiSamples > 1u && dSamples == 1u);
         uint32_t dStore = 0;
         if (depthAtt.resolveTexture != nil) {
-            if (!dSingleLowered) {
+            if (depthAtt.depthResolveFilter > 2u ||
+                (!dSingleLowered && (dSamples <= 1 || resolveCopyLayers != 1 ||
+                 dtex.textureType != MTLTextureType2DMultisample ||
+                 dtex.storageMode == MTLStorageModeMemoryless ||
+                 depthAtt.resolveTexture.storageMode == MTLStorageModeMemoryless ||
+                 depthAtt.resolveTexture.textureType != MTLTextureType2D ||
+                 (dtex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                  dtex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT)))) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                           @"MSAA depth resolveTexture is not yet supported");
+                                           @"unsupported MSAA depth resolve configuration");
                 }
                 return nil;
             }
@@ -33819,7 +33828,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                  stCheck.storeAction == MTLStoreActionMultisampleResolve);
             const BOOL dExactDims =
                 (drtex->_desc.width == dtex->_desc.width && drtex->_desc.height == dtex->_desc.height);
-            if (depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
+            if (dSingleLowered && depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
                 depthAtt.loadAction != MTLLoadActionLoad && dExactDims && stencilAllowsDirectSwap &&
                 (drtex->_layout == NM_LAYOUT_TILED_6_3 || drtex->_layout == NM_LAYOUT_UBWC_4)) {
                 dtex = drtex;
@@ -33835,7 +33844,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 if (ssResolveCount < 10u) {
                     ssResolveCopies[ssResolveCount++] = NMV2SingleSampleResolveCopy{
                         dtex, depthResolveTex, (uint32_t)dtex->_desc.width, (uint32_t)dtex->_desc.height,
-                        resolveCopyLayers, 8u, 1u, (dWantsResolve || dDeferredResolve)
+                        resolveCopyLayers, 8u, 1u, (dWantsResolve || dDeferredResolve), (uint32_t)depthAtt.depthResolveFilter
                     };
                 }
             }
@@ -33956,10 +33965,22 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         const BOOL sSingleLowered = (sApiSamples > 1u && sSamples == 1u);
         uint32_t sStore = 0;
         if (stencilAtt.resolveTexture != nil) {
-            if (!sSingleLowered) {
+            if (stencilAtt.stencilResolveFilter > 1u ||
+                (stencilAtt.stencilResolveFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample &&
+                 (!depth0Tex || !depthAtt.resolveTexture ||
+                  (depthAtt.storeAction != MTLStoreActionMultisampleResolve &&
+                   depthAtt.storeAction != MTLStoreActionStoreAndMultisampleResolve) ||
+                  depth0Tex.width != stex.width || depth0Tex.height != stex.height)) ||
+                (!sSingleLowered && (sSamples <= 1 || resolveCopyLayers != 1 ||
+                 stex.textureType != MTLTextureType2DMultisample ||
+                 stex.storageMode == MTLStorageModeMemoryless ||
+                 stencilAtt.resolveTexture.storageMode == MTLStorageModeMemoryless ||
+                 stencilAtt.resolveTexture.textureType != MTLTextureType2D ||
+                 (stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                  stex->_nmPixelFormat != NM_FMT_STENCIL8)))) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                           @"MSAA stencil resolveTexture is not yet supported");
+                                           @"unsupported MSAA stencil resolve configuration");
                 }
                 return nil;
             }
@@ -34013,7 +34034,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 const BOOL sDeferredResolve = (stencilAtt.storeAction == MTLStoreActionUnknown);
                 const BOOL sExactDims =
                     (srtex->_desc.width == stex->_desc.width && srtex->_desc.height == stex->_desc.height);
-                if (depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
+                if (sSingleLowered && depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
                     stencilAtt.loadAction != MTLLoadActionLoad && sExactDims &&
                     (srtex->_layout == NM_LAYOUT_TILED_6_3 ||
                      (srtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 && srtex->_layout == NM_LAYOUT_UBWC_4))) {
@@ -34029,7 +34050,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                     if (ssResolveCount < 10u) {
                         ssResolveCopies[ssResolveCount++] = NMV2SingleSampleResolveCopy{
                             stex, stencilResolveTex, (uint32_t)stex->_desc.width, (uint32_t)stex->_desc.height,
-                            resolveCopyLayers, 9u, 2u, (sWantsResolve || sDeferredResolve)
+                            resolveCopyLayers, 9u, 2u, (sWantsResolve || sDeferredResolve), (uint32_t)(stencilAtt.stencilResolveFilter ? depthAtt.depthResolveFilter : 0)
                         };
                     }
                 }
@@ -39834,6 +39855,7 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
 }
 @end
 
+#include "DepthResolve.inc"
 @implementation NMV2RenderCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -43763,6 +43785,11 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
         for (uint32_t i = 0u; i < pendingCopyCount && i < 10u; ++i) {
             const NMV2SingleSampleResolveCopy &c = _singleSampleResolveCopies[i];
             if (!c.active || !c.src || !c.dst || c.width == 0u || c.height == 0u) continue;
+            if (c.slot >= 8 && nm_v2_tex_hw_sample_count(c.src) > 1) {
+                if (!nm_resolve_ms(_cmdBuf,c,_depthAttachment))
+                    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"MSAA plane resolve failed"];
+                continue;
+            }
             BOOL dup = NO;
             for (uint32_t j = 0u; j < activeCount; ++j) {
                 if (copies[j].src == c.src && copies[j].dst == c.dst) {
