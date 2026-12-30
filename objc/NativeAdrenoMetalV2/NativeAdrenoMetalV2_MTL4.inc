@@ -224,11 +224,47 @@ static inline MTLRenderStages nm_v2_mtl4_to_render_stages(MTLStages stages) {
 // NMV2MTL4CommandAllocator
 // ---------------------------------------------------------------------------
 
+// Only the recording front end uses these pages. Backend batches own their
+// serialized commands and resource leases independently of the encoder.
+struct NM4Page {
+    alignas(16) unsigned char data[16384];
+    size_t used = 0;
+    bool retired = false;
+};
+struct NM4Arena {
+    std::mutex lock;
+    std::vector<std::shared_ptr<NM4Page>> pages;
+    size_t cursor = 0;
+    template<class T> std::shared_ptr<T> make() {
+        static_assert(alignof(T) <= 16 && sizeof(T) <= sizeof(NM4Page::data));
+        std::lock_guard guard(lock);
+        for (;; ++cursor) {
+            if (cursor == pages.size()) pages.push_back(std::make_shared<NM4Page>());
+            auto &page = pages[cursor];
+            if (page->retired) {
+                if (page.use_count() != 1) continue;
+                page->used = 0;
+                page->retired = false;
+            }
+            size_t pos = (page->used + 15) & ~size_t(15);
+            if (sizeof(T) > sizeof(page->data) - pos) continue;
+            page->used = pos + sizeof(T);
+            T *record = new (page->data + pos) T{};
+            return {record, [owner = page](T *value) { value->~T(); (void)owner; }};
+        }
+    }
+    void reset() {
+        std::lock_guard guard(lock);
+        for (auto &page : pages) page->retired = true;
+        cursor = 0;
+    }
+};
+
 @interface NMV2MTL4CommandAllocator : NMV2Object <MTL4CommandAllocator> {
 @public
     __strong id<MTLDevice> _device;
     NSString *_label;
-    std::atomic<uint64_t> _allocatedSize;
+    NM4Arena _arena;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTL4CommandAllocatorDescriptor *)descriptor;
 @end
@@ -239,14 +275,13 @@ static inline MTLRenderStages nm_v2_mtl4_to_render_stages(MTLStages stages) {
     if (!self) return nil;
     _device = device;
     _label = [descriptor.label copy];
-    _allocatedSize.store(64ULL * 1024ULL, std::memory_order_relaxed);
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return _label; }
-- (uint64_t)allocatedSize { return _allocatedSize.load(std::memory_order_relaxed); }
+- (uint64_t)allocatedSize { std::lock_guard guard(_arena.lock); return _arena.pages.size() * sizeof(NM4Page::data); }
 - (void)reset {
-    _allocatedSize.store(0ULL, std::memory_order_relaxed);
+    _arena.reset();
 }
 @end
 
@@ -559,6 +594,7 @@ struct NMV2MTL4SmpBinding {
 // ---------------------------------------------------------------------------
 
 @class NMV2MTL4CommandBuffer;
+static NM4Arena &nm4_arena(NMV2MTL4CommandBuffer *cb);
 
 // ---------------------------------------------------------------------------
 // NMV2MTL4RenderCommandEncoder
@@ -664,8 +700,8 @@ struct NMV2MTL4RenderSavedState {
     __strong NMV2MTL4ArgumentTable *_vt;
     __strong NMV2MTL4ArgumentTable *_ft;
     __strong NMV2MTL4ArgumentTable *_tt;
-    NMV2MTL4StageCache _vCache;
-    NMV2MTL4StageCache _fCache;
+    std::shared_ptr<NMV2MTL4StageCache> _vCache;
+    std::shared_ptr<NMV2MTL4StageCache> _fCache;
     uint64_t _lastIdxEpoch;
     uint64_t _lastIdxBaseVa;
     uint64_t _lastIdxEndVa;
@@ -1091,11 +1127,11 @@ static inline void nm_v2_mtl4_defer_or_apply(NMV2MTL4RenderCommandEncoder *self,
 
 static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *self) {
     (void)nm_v2_mtl4_ensure_render_enc(self);
-    if (self->_vt || self->_vCache.table) {
-        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, &self->_vCache, NO);
+    if (self->_vt || self->_vCache->table) {
+        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, self->_vCache.get(), NO);
     }
-    if (self->_ft || self->_fCache.table) {
-        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, &self->_fCache, YES);
+    if (self->_ft || self->_fCache->table) {
+        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, self->_fCache.get(), YES);
     }
 }
 
@@ -1137,8 +1173,8 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     _vt = nil;
     _ft = nil;
     _tt = nil;
-    _vCache.reset();
-    _fCache.reset();
+    _vCache = nm4_arena(cmdBuf).make<NMV2MTL4StageCache>();
+    _fCache = nm4_arena(cmdBuf).make<NMV2MTL4StageCache>();
     _lastIdxEpoch = 0ULL;
     _lastIdxBaseVa = 0ULL;
     _lastIdxEndVa = 0ULL;
@@ -1218,8 +1254,8 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
         [_segmentQueries removeAllIndexes];
         _origRpd.visibilityResultType = MTLVisibilityResultTypeAccumulate;
     }
-    _vCache.reset();
-    _fCache.reset();
+    _vCache->reset();
+    _fCache->reset();
     _hasSplitSubpass = YES;
 }
 
@@ -1793,7 +1829,7 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
     __strong NMV2MTL4ArgumentTable *_argTable;
     NSString *_label;
     std::vector<NSUInteger> _tgMem;
-    NMV2MTL4StageCache _cCache;
+    std::shared_ptr<NMV2MTL4StageCache> _cCache;
     BOOL _ended;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device
@@ -1825,7 +1861,7 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
     _argTable = nil;
     _label = nil;
     _tgMem.clear();
-    _cCache.reset();
+    _cCache = nm4_arena(cmdBuf).make<NMV2MTL4StageCache>();
     _ended = NO;
 }
 
@@ -1850,7 +1886,7 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
         _computeEnc = [_underlyingCB computeCommandEncoder];
         _rawComputeEnc = [_computeEnc isKindOfClass:[NMV2ComputeCommandEncoder class]]
             ? (NMV2ComputeCommandEncoder *)_computeEnc : nil;
-        _cCache.reset(); // A blit split creates a fresh encoder with no bindings.
+        _cCache->reset(); // A blit split creates a fresh encoder with no bindings.
         if (_label) _computeEnc.label = _label;
         if (_pso) [_computeEnc setComputePipelineState:_pso];
         for (NSUInteger i = 0u; i < _tgMem.size(); ++i) {
@@ -2098,7 +2134,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
 }
 
 - (void)_flushComputeArgs:(id<MTLComputeCommandEncoder>)ce {
-    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
 }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
@@ -2125,20 +2161,20 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
 
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
-    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
     [ce dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
-    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
     [ce dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
 - (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
-    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
+    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectBuffer, &off);
     if ((indirectBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLDispatchThreadgroupsIndirectArguments))) {
@@ -2849,7 +2885,8 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     __strong id<MTLCommandBuffer> _underlyingCB;
     __strong NMV2MTL4CommandAllocator *_allocator;
     __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
-    BOOL _lastWasRender;
+    // Last encoder stage drives presentation eligibility at commit.
+    std::shared_ptr<MTLStages> _lastStage;
     __strong MTLRenderPassDescriptor *_reusedRpd;
     __strong NMV2MTL4RenderCommandEncoder *_reusedRenderEnc;
     __strong NMV2MTL4ComputeCommandEncoder *_reusedComputeEnc;
@@ -2863,6 +2900,8 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
+
+static NM4Arena &nm4_arena(NMV2MTL4CommandBuffer *cb) { return cb->_allocator->_arena; }
 
 // ML runs as an ordered CPU/DSP segment. Its completion is guaranteed by
 // the segment executor. Flush the adjacent GPU batch, including non-SP caches.
@@ -2938,14 +2977,26 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 
 - (void)_beginWithAllocator:(id<MTL4CommandAllocator>)allocator
                     options:(MTL4CommandBufferOptions * _Nullable)options {
-    (void)options;
     _allocator = [allocator isKindOfClass:[NMV2MTL4CommandAllocator class]]
         ? (NMV2MTL4CommandAllocator *)allocator : nil;
     _ended = NO;
     _committed = NO;
-    _lastWasRender = NO;
+    _lastStage.reset();
     [_residencySets removeAllObjects];
     _underlyingCB = [_backingQueue commandBuffer];
+    if (!_allocator || _allocator.device != _device ||
+        (options && ![options isKindOfClass:[MTL4CommandBufferOptions class]])) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid allocator or command buffer options");
+        _ended = YES;
+        return;
+    }
+    // No shader logging transport on A740. Reject explicitly before recording.
+    if (options.logState) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED, @"Metal 4 shader logState unavailable");
+        _ended = YES;
+        return;
+    }
+    _lastStage = _allocator->_arena.make<MTLStages>();
     if (_label) _underlyingCB.label = _label;
 }
 
@@ -2981,7 +3032,8 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         _reusedSamplePositions = NO;
     }
     nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil, &_reusedSamplePositions);
-    _lastWasRender = YES;
+    _lastStage = _allocator->_arena.make<MTLStages>();
+    *_lastStage = MTLStageFragment;
     if (_reusedRenderEnc && _reusedRenderEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedRenderEnc) == 1) {
         [_reusedRenderEnc _resetForCommandBuffer:self underlyingCB:_underlyingCB origRpd:_reusedRpd];
@@ -2997,7 +3049,8 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 
 - (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
-    _lastWasRender = NO;
+    _lastStage = _allocator->_arena.make<MTLStages>();
+    *_lastStage = MTLStageDispatch;
     if (_reusedComputeEnc && _reusedComputeEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedComputeEnc) == 1) {
         [_reusedComputeEnc _resetForCommandBuffer:self underlyingCB:_underlyingCB];
@@ -3012,7 +3065,8 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
-    _lastWasRender = NO;
+    _lastStage = _allocator->_arena.make<MTLStages>();
+    *_lastStage = MTLStageMachineLearning;
     return [[NMV2MTL4MachineLearningCommandEncoder alloc] initWithDevice:_device commandBuffer:self];
 }
 
@@ -3283,7 +3337,7 @@ struct NMV2MTL4PendingWait {
         if (acquired && [acquired respondsToSelector:@selector(texture)]) {
             id tex = ((id (*)(id, SEL))objc_msgSend)(acquired, @selector(texture));
             auto recording = (NMV2MTL4CommandBuffer *)commandBuffers[0];
-            if (tex && recording->_lastWasRender && tex == recording->_reusedRpd.colorAttachments[0].texture && [tex isKindOfClass:[NMV2Texture class]] &&
+            if (tex && recording->_lastStage && *recording->_lastStage == MTLStageFragment && tex == recording->_reusedRpd.colorAttachments[0].texture && [tex isKindOfClass:[NMV2Texture class]] &&
                 ((NMV2Texture *)tex)->_hasIosurfaceBacking && !((NMV2Texture *)tex)->_gpuRotMode) {
                 [(NMV2CommandBuffer *)single _enqueuePresentDrawable:acquired mode:kNMV2PrepareDrawableOnly param:0];
             } else acquired = nil;
@@ -4080,9 +4134,9 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
     id<MTLComputeCommandEncoder> ce = [ce4 _ensureCompute];
     if (!ce) return NO;
     [ce4 _flushComputeArgs:ce];
-    if (outBufMask) *outBufMask = ce4->_cCache.bufMask;
-    if (outTexMaskLo) *outTexMaskLo = ce4->_cCache.texMask[0];
-    if (outSmpMask) *outSmpMask = ce4->_cCache.smpMask;
+    if (outBufMask) *outBufMask = ce4->_cCache->bufMask;
+    if (outTexMaskLo) *outTexMaskLo = ce4->_cCache->texMask[0];
+    if (outSmpMask) *outSmpMask = ce4->_cCache->smpMask;
     return YES;
 }
 

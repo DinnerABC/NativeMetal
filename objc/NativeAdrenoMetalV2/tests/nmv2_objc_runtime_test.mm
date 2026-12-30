@@ -8583,6 +8583,44 @@ static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastp
 }
 
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+extern "C" int64_t nm_v2_test_mtl4_cb_error_code(id cb4Obj);
+static void test_metal4_arena_rotation(id<MTLDevice> dev) {
+    auto ring = @[[dev newCommandAllocator], [dev newCommandAllocator], [dev newCommandAllocator]];
+    uint64_t peak = 0;
+    for (unsigned frame = 0; frame < 30; ++frame) @autoreleasepool {
+        id<MTL4CommandAllocator> a = ring[frame % 3];
+        [a reset];
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:a];
+        auto initial = a.allocatedSize;
+        for (int i = 0; i < 40; ++i) [[cb computeCommandEncoder] endEncoding];
+        [cb endCommandBuffer];
+        if (!frame) {
+            assert(a.allocatedSize > initial);
+            peak = a.allocatedSize;
+        }
+        assert(a.allocatedSize == peak);
+        assert(!nm_v2_test_mtl4_cb_error_code(cb));
+    }
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:(id)[NSObject new]];
+    assert(nm_v2_test_mtl4_cb_error_code(cb) == NM_V2_ERR_INVALID_ARG);
+    assert(![cb computeCommandEncoder]);
+}
+
+static void test_metal4_command_options(id<MTLDevice> dev) {
+    auto cb = [dev newCommandBuffer];
+    auto a = [dev newCommandAllocator];
+    auto opts = [MTL4CommandBufferOptions new];
+    [cb beginCommandBufferWithAllocator:a options:opts];
+    assert(!nm_v2_test_mtl4_cb_error_code(cb));
+    [cb endCommandBuffer];
+    opts.logState = (id)[NSObject new];
+    [cb beginCommandBufferWithAllocator:a options:opts];
+    assert(nm_v2_test_mtl4_cb_error_code(cb) == NM_V2_ERR_UNSUPPORTED);
+    assert(![cb computeCommandEncoder]);
+}
+
 static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     assert([dev supportsFamily:MTLGPUFamilyMetal4]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandQueue)));
@@ -8618,7 +8656,7 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     id<MTL4CommandAllocator> alloc = [dev newCommandAllocatorWithDescriptor:ad error:&err];
     assert(alloc != nil && err == nil);
     assert(alloc.device == dev);
-    assert([alloc allocatedSize] > 0);
+    assert([alloc allocatedSize] == 0);
     [alloc reset];
     assert([alloc allocatedSize] == 0);
 
@@ -10293,7 +10331,6 @@ extern "C" void nm_v2_mtl4_ml_get_sync_stats(uint64_t *outBarrierSyncs,
                                              uint64_t *outFenceUpdates,
                                              uint64_t *outFenceWaits,
                                              uint64_t *outSyncErrors);
-extern "C" int64_t nm_v2_test_mtl4_cb_error_code(id cb4Obj);
 
 static void test_metal4_ml_sync_and_unsupported_diagnostics(id<MTLDevice> dev) {
     @autoreleasepool {
@@ -11689,6 +11726,8 @@ int main() {
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);
+        NMV2_RUN_TEST(test_metal4_arena_rotation, dev);
+        NMV2_RUN_TEST(test_metal4_command_options, dev);
         NMV2_RUN_TEST(test_metal4_table_limits, dev);
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
