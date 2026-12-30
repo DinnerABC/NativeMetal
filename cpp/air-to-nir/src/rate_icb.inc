@@ -42,7 +42,9 @@ bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out) {
 }
 
 // Shared ICB record ABI (matches NMDrawRecords in RateAndDraw.inc):
-// Header: 64 bytes, uint32_t maxCount at offset 0.
+// Header: 64 bytes, uint32_t maxCount at offset 0. Inherited types at 4,
+// immutable index arena VA and byte length at 8 and 16. In inherited mode
+// bytes 32..71 are two bounded indirect indexed lanes (uint16, uint32).
 // Record: 192 bytes each, starting at byte 64 + index * 192:
 //   [0..19]   MTLDrawPrimitivesIndirectArguments or MTLDrawIndexedPrimitivesIndirectArguments
 //   [20..23]  primitiveType (3 = triangle)
@@ -143,6 +145,40 @@ bool lower_render_command(const std::vector<AirVal>& a, RenderCmdOp op) {
                 ok = ok && write(off, zero);
             break;
         }
+    }
+    if (ok && (op == RenderCmdOp::Draw || op == RenderCmdOp::DrawIndexedU32 ||
+               op == RenderCmdOp::DrawIndexedU16)) {
+        AirVal header[4]{};
+        for (int i = 0; i < 4; ++i) {
+            p.byte_offset = nir_imm_int(&b_, 4 + i * 4);
+            if (!lower_load(p,word,4,header[i]) || !header[i].ssa) return false;
+        }
+        auto *inherited = nir_push_if(&b_, nir_ine_imm(&b_, header[0].ssa, 0));
+        auto *zero = nir_imm_int(&b_,0);
+        // Invalidate stale lanes on slot reuse. CP consumes a zero instance
+        // count without running the VS. Never let a shader select a CP VA.
+        if (op == RenderCmdOp::Draw) {
+            ok = write(36,zero) && write(56,zero);
+        } else {
+            const bool wide = op == RenderCmdOp::DrawIndexedU32;
+            const int lane = wide ? 52 : 32;
+            const int shift = wide ? 2 : 1;
+            auto *arena = nir_pack_64_2x32(&b_,nir_vec2(&b_,header[1].ssa,header[2].ssa));
+            auto *delta = nir_isub(&b_,addr,arena);
+            auto *lo = nir_unpack_64_2x32_split_x(&b_,delta);
+            auto *hi = nir_unpack_64_2x32_split_y(&b_,delta);
+            auto *valid = nir_ieq_imm(&b_,nir_ior(&b_,hi,nir_iand_imm(&b_,lo,(1 << shift)-1)),0);
+            auto *len = header[3].ssa;
+            auto *available = nir_ushr_imm(&b_,nir_isub(&b_,len,lo),shift);
+            valid = nir_iand(&b_,valid,nir_uge(&b_,len,lo));
+            valid = nir_iand(&b_,valid,nir_uge(&b_,available,a[3].ssa));
+            ok = write(4,zero) && write(wide ? 36 : 56,zero) &&
+                 write(lane,nir_bcsel(&b_,valid,a[3].ssa,zero)) &&
+                 write(lane+4,nir_bcsel(&b_,valid,a[5].ssa,zero)) &&
+                 write(lane+8,nir_bcsel(&b_,valid,nir_ushr_imm(&b_,lo,shift),zero)) &&
+                 write(lane+12,a[6].ssa) && write(lane+16,a[7].ssa);
+        }
+        nir_pop_if(&b_,inherited);
     }
     nir_pop_if(&b_,guard);
     return ok;

@@ -14579,6 +14579,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _mtl4AsyncPrepare; // Keep rotation and shadow publication on the ordered submit worker.
     BOOL _mtl4InternalEventOnly; // Driver-created queue marker, never exposed to app encoders.
     BOOL _retainedReferences;
+    NSUInteger _gpuIcbCount, _icbReadbacks, _gpuCounterCount;
     uint32_t _diagDrawCount;
     uint32_t _diagDispatchCount;
     uint32_t _diagLastRpW;
@@ -21512,7 +21513,10 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
             if (r.token_id) snap->items.push_back({r.token_id, r.token_generation,
                                                   r.token_kind, r.token_flags, write, 0u});
         };
-        for (id a in _committed) {
+        for (id allocation in _committed) {
+            id a = allocation;
+            if ([a respondsToSelector:@selector(nmv2RecordStorage)])
+                a = ((id (*)(id, SEL))objc_msgSend)(a, @selector(nmv2RecordStorage));
             if ([a isKindOfClass:[NMV2Buffer class]]) {
                 auto *buf = (NMV2Buffer *)a;
                 NMV2_LOCK_RAW(buf->_purgeLock) { append(buf->_res, 1); }
@@ -25580,7 +25584,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     }
 }
 - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index {
-    NMDrawRecords *records=(NMDrawRecords *)indirectCommandBuffer;
+    NMDrawRecords *records=nm_gpu_records(indirectCommandBuffer, YES);
     uint64_t va=[records isKindOfClass:[NMDrawRecords class]] ? records.storage.gpuAddress : 0;
     [self _writeHandle:va expectedKind:kNMV2ArgBufIcb atIndex:index];
 }
@@ -38288,9 +38292,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
-    if ([resource isKindOfClass:[NMDrawRecords class]]) {
-        NMDrawRecords *records=(NMDrawRecords *)resource;
-        if (usage & MTLResourceUsageWrite) {
+    if (NMDrawRecords *records = nm_gpu_records(resource, YES)) {
+        if (!records.inheritedTypes && (usage & MTLResourceUsageWrite)) {
             records.ready=NO;
             records.producerCB=_cmdBuf;
             const uint64_t myGen = records.producerGen + 1u;
@@ -42960,19 +42963,69 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
 // producer segment and replay the dependent render pass in an ordered segment
 // after the producer finishes on the GPU (zero fake draws, real GPU data).
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
-    if (_ended || !_slots || ![buffer isKindOfClass:[NMDrawRecords class]]) return;
-    NMDrawRecords *records=(NMDrawRecords *)buffer;
+    NMDrawRecords *records = nm_gpu_records(buffer, NO);
+    if (_ended || !_slots || !records) return;
     if (range.location>records.size || range.length>records.size-range.location) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Indirect commands range out of bounds"];
         return;
     }
     if (!range.length) return;
+    if (records.inheritedTypes) {
+        auto ind = nm_v2_as_buffer(records.storage);
+        auto ib = nm_v2_as_buffer(records.indexArena);
+        const BOOL indexed = records.inheritedTypes & MTLIndirectCommandTypeDrawIndexed;
+        if (!ind || records.storage.device != _cmdBuf.device || !_pipeline ||
+            (indexed && !ib)) {
+            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Missing ICB pipeline or declared index arena"];
+            return;
+        }
+        if (![self _flushDrawState]) return;
+        const NSUInteger start = kNMIcbHeaderBytes + range.location * kNMIcbRecordBytes;
+        _slots->scratchPhysAcc.clear();
+        nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ind, start,
+                                            range.length * kNMIcbRecordBytes, NO);
+        if (ib) nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ib, 0, ib->_length, NO);
+        if (![_cmdBuf _recordCommandAccesses:_slots->scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+        nm_v2_cb_retain_fast(_cmdBuf, ind);
+        if (ib) nm_v2_cb_retain_fast(_cmdBuf, ib);
+        auto &r = ind->_res;
+        // Homogeneous draw ranges use one native multi-draw. For mixed
+        // commands preserve order by emitting mutually exclusive GPU lanes.
+        int32_t rc = NM_V2_OK;
+        for (NSUInteger i = 0; i < range.length && rc == NM_V2_OK; ++i) {
+            const NSUInteger off = start + i * kNMIcbRecordBytes;
+            if (records.inheritedTypes & MTLIndirectCommandTypeDraw)
+                rc = nm_v2_batch_draw_primitives_indirect(_cmdBuf->_batch, NM_PRIM_TRIANGLE_LIST,
+                    r.token_id, r.token_generation, r.token_kind, r.token_flags,
+                    off, indexed ? 1u : (uint32_t)range.length, kNMIcbRecordBytes);
+            if (!indexed) break;
+            auto &idx = ib->_res;
+            uint32_t flags = _primitiveRestartEnabled ? 0u : NM_PRIM_RESTART_FLAG_DISABLE;
+            if (_hasCustomPrimitiveRestartIndex) flags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
+            for (unsigned lane = 0; lane < 2 && rc == NM_V2_OK; ++lane)
+                rc = nm_v2_batch_draw_indexed_primitives_indirect_bounded(_cmdBuf->_batch,
+                    NM_PRIM_TRIANGLE_LIST, idx.token_id, idx.token_generation, idx.token_kind, idx.token_flags,
+                    0, lane ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16,
+                    r.token_id, r.token_generation, r.token_kind, r.token_flags,
+                    off + 32 + 20 * lane, 1u, 20u, flags, _primitiveRestartIndex, ib->_length);
+        }
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"GPU ICB submission failed"];
+            return;
+        }
+        _hasDrawnInPass = YES;
+        _cmdBuf->_diagDrawCount += (uint32_t)range.length;
+        _cmdBuf->_hasGpuCommands = YES;
+        _cmdBuf->_gpuIcbCount += range.length;
+        return;
+    }
     for (unsigned slot = 0; slot < kNMIcbMaxBufferSlots; ++slot) {
         if (_slots->vertexTransientBuffers[slot] || _slots->fragmentTransientBuffers[slot]) {
             [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Transient buffer binding across indirect draw"];
             return;
         }
     }
+    ++_cmdBuf->_icbReadbacks;
     if (!records.ready) {
         if (records.producerCB != _cmdBuf || !_cmdBuf || !_cmdBuf->_queue || !_passDesc || !_pipeline) {
             [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Indirect commands need a completed or same-CB producer"];
@@ -54518,18 +54571,13 @@ static void nm_v2_fill_base_limits(id device);
         return (id<MTLIndirectCommandBuffer>)icb;
     }
     const MTLIndirectCommandType allowedTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
-    if(!nm_partial_encoders_enabled() || !maxCount || maxCount>1048576 ||
-       !descriptor.commandTypes || (descriptor.commandTypes & ~allowedTypes) != 0 ||
-       descriptor.inheritBuffers || !descriptor.inheritPipelineState ||
-       descriptor.maxVertexBufferBindCount > kNMIcbMaxBufferSlots ||
-       descriptor.maxFragmentBufferBindCount > kNMIcbMaxBufferSlots ||
-       (options&MTLResourceStorageModeMask)) return nil;
-    NMDrawRecords *records=[NMDrawRecords new];
-    records.storage=[(id<MTLDevice>)self newBufferWithLength:kNMIcbHeaderBytes + kNMIcbRecordBytes * maxCount options:options];
-    if(!records.storage.contents || !records.storage.gpuAddress) return nil;
-    *(uint32_t *)records.storage.contents=(uint32_t)maxCount;
-    [records resetWithRange:NSMakeRange(0,maxCount)];
-    return (id<MTLIndirectCommandBuffer>)records;
+    if ((!descriptor.inheritBuffers && !nm_partial_encoders_enabled()) || !maxCount ||
+        maxCount > 1048576 || !descriptor.commandTypes || (descriptor.commandTypes & ~allowedTypes) ||
+        !descriptor.inheritPipelineState || descriptor.maxVertexBufferBindCount > kNMIcbMaxBufferSlots ||
+        descriptor.maxFragmentBufferBindCount > kNMIcbMaxBufferSlots || (options & MTLResourceStorageModeMask))
+        return nil;
+    return (id<MTLIndirectCommandBuffer>)nm_make_records((id<MTLDevice>)self, maxCount, options,
+        descriptor.inheritBuffers ? descriptor.commandTypes : (MTLIndirectCommandType)0);
 }
 - (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                     maxCount:(NSUInteger)maxCount

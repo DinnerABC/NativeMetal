@@ -1811,7 +1811,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
-    if ([buffer isKindOfClass:[NMDrawRecords class]] && nm_partial_encoders_enabled()) {
+    if (nm_gpu_records(buffer, NO)) {
         nm_v2_mtl4_flush_render_tables(self);
         [_enc executeCommandsInBuffer:buffer withRange:range];
         return;
@@ -3276,6 +3276,13 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     if (!_ended) nm4_sample(_underlyingCB, counterHeap, index);
 }
 
+// Recording-time diagnostics for paired probes. No resource mapping.
+- (NSArray<NSNumber *> *)nmv2EncodingCounts {
+    auto cb = (NMV2CommandBuffer *)_underlyingCB;
+    return cb ? @[@(cb->_gpuIcbCount), @(cb->_icbReadbacks),
+                  @(cb->_segments.count), @(cb->_gpuCounterCount)] : nil;
+}
+
 - (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
                  withRange:(NSRange)range
                 intoBuffer:(MTL4BufferRange)bufferRange
@@ -3346,6 +3353,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     [enc dispatchThreadgroups:MTLSizeMake(bytes / 8 / width, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
     [enc endEncoding];
+    cb->_gpuCounterCount += range.length;
     cb->_batchTimestampStorage = nil;
     if (nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) {
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter publication failed");

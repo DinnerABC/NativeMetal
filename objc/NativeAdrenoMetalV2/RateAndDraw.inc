@@ -115,12 +115,35 @@ static_assert(kNMIcbOffFragmentVA + kNMIcbMaxBufferSlots * 8u == kNMIcbOffComman
 static_assert(kNMIcbOffIndexType + 4u <= kNMIcbRecordBytes, "record fits");
 
 @interface NMDrawRecords : NSObject
+@property(nonatomic) MTLIndirectCommandType inheritedTypes;
+@property(atomic,strong) id<MTLBuffer> indexArena;
+- (BOOL)nmv2BindIndexArena:(id<MTLBuffer>)arena;
+- (NSUInteger)size;
+- (void)resetWithRange:(NSRange)range;
 @property(nonatomic,strong) id<MTLBuffer> storage;
 @property(atomic) BOOL ready;
 @property(atomic,weak) id<MTLCommandBuffer> producerCB;
 @property(atomic) uint64_t producerGen;
 @end
 @implementation NMDrawRecords
+// The CP packet needs a leased BO, never a shader-controlled packet address.
+// Declare one immutable index arena before producing indexed commands.
+- (BOOL)nmv2BindIndexArena:(id<MTLBuffer>)arena {
+    if (!(_inheritedTypes & MTLIndirectCommandTypeDrawIndexed) ||
+        !nm_v2_as_buffer(arena) || arena.device != _storage.device ||
+        !arena.gpuAddress || arena.length < 4 || arena.length > UINT32_MAX) return NO;
+    @synchronized (self) {
+        if (_indexArena) return _indexArena == arena;
+        auto h = (uint64_t *)_storage.contents;
+        h[1] = arena.gpuAddress;
+        h[2] = arena.length;
+        self.indexArena = arena;
+        return YES;
+    }
+}
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_storage.gpuAddress}; }
+- (NSUInteger)allocatedSize { return _storage.allocatedSize; }
+- (id)nmv2RecordStorage { return _storage; }
 - (id)forwardingTargetForSelector:(SEL)sel { return _storage; }
 - (NSUInteger)size {
     return (_storage.length > kNMIcbHeaderBytes)
@@ -134,6 +157,20 @@ static_assert(kNMIcbOffIndexType + 4u <= kNMIcbRecordBytes, "record fits");
 }
 @end
 
+static NMDrawRecords *nm_make_records(id<MTLDevice> device, NSUInteger count,
+                                      MTLResourceOptions options, MTLIndirectCommandType types) {
+    auto r = [NMDrawRecords new];
+    r.storage = [device newBufferWithLength:kNMIcbHeaderBytes + count * kNMIcbRecordBytes options:options];
+    auto h = (uint32_t *)r.storage.contents;
+    if (!h || !r.storage.gpuAddress) return nil;
+    memset(h, 0, kNMIcbHeaderBytes);
+    h[0] = (uint32_t)count;
+    h[1] = (uint32_t)types;
+    r.inheritedTypes = types;
+    [r resetWithRange:NSMakeRange(0,count)];
+    return r;
+}
+
 // CPU-authored, inherited bindings only. Never interpret GPU memory as ObjC
 // objects. Execute expands a snapshot into ordinary draws or dispatches.
 struct NMCPUCommand {
@@ -143,6 +180,8 @@ struct NMCPUCommand {
     NSUInteger first, count, instances, base;
 };
 @interface NMCPUICB : NSObject
+@property(atomic,strong) NMDrawRecords *gpuRecords;
+- (NMDrawRecords *)exposeRecords;
 @property(nonatomic,strong) id<MTLBuffer> storage;
 @property(nonatomic) MTLIndirectCommandType type;
 - (NSUInteger)size;
@@ -167,10 +206,28 @@ struct NMCPUCommand {
 }
 @end
 @implementation NMCPUICB
+// CPU-only ICBs keep their compact slots. Exposing an ICB to shaders
+// establishes the separate pointer-free AIR ABI for GPU production.
+- (NMDrawRecords *)exposeRecords {
+    if (_type != MTLIndirectCommandTypeDraw) return nil;
+    @synchronized (self) {
+        if (!_gpuRecords) {
+            self.gpuRecords = nm_make_records(_storage.device, self.size, 0, _type);
+            if (_gpuRecords) nmResidencyEpoch.fetch_add(1, std::memory_order_release);
+        }
+        return _gpuRecords;
+    }
+}
+- (MTLResourceID)gpuResourceID {
+    return MTLResourceID{_type == MTLIndirectCommandTypeDraw ? self.exposeRecords.storage.gpuAddress : _storage.gpuAddress};
+}
+- (id)nmv2RecordStorage { return self.gpuRecords.storage ?: _storage; }
+- (NSUInteger)allocatedSize { return _storage.allocatedSize + self.gpuRecords.storage.allocatedSize; }
 - (id)forwardingTargetForSelector:(SEL)sel { return _storage; }
 - (NSUInteger)size { return _storage.length / sizeof(NMCPUCommand); }
 - (NMCPUCommand *)commands { return (NMCPUCommand *)_storage.contents; }
 - (void)resetWithRange:(NSRange)range {
+    [self.gpuRecords resetWithRange:range];
     if (range.location <= self.size && range.length <= self.size - range.location)
         memset(self.commands + range.location, 0, range.length * sizeof(NMCPUCommand));
 }
@@ -184,3 +241,11 @@ struct NMCPUCommand {
 - (id)indirectRenderCommandAtIndex:(NSUInteger)i { return [self slot:i render:YES]; }
 - (id)indirectComputeCommandAtIndex:(NSUInteger)i { return [self slot:i render:NO]; }
 @end
+
+
+static NMDrawRecords *nm_gpu_records(id obj, BOOL expose) {
+    if ([obj isKindOfClass:[NMDrawRecords class]]) return obj;
+    if (![obj isKindOfClass:[NMCPUICB class]]) return nil;
+    NMCPUICB *cpu = obj;
+    return expose ? cpu.exposeRecords : cpu.gpuRecords;
+}

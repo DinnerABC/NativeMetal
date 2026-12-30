@@ -12388,6 +12388,39 @@ static void test_metal4_barrier_visibility(id<MTLDevice> dev) {
     printf("PASS: Metal 4 execution and visibility barriers\n");
 }
 
+@protocol NM7IndexArena
+- (BOOL)nmv2BindIndexArena:(id<MTLBuffer>)arena;
+@end
+
+static void test_metal4_p7_icb(id<MTLDevice> dev) {
+    auto pipeline = make_reflected_pipeline(dev,
+        make_synthetic_ir3_function(dev, @"p7vs", MTLFunctionTypeVertex),
+        make_synthetic_ir3_function(dev, @"p7fs", MTLFunctionTypeFragment));
+    auto d = [MTLIndirectCommandBufferDescriptor new];
+    d.inheritBuffers = d.inheritPipelineState = YES;
+    auto arena = [dev newBufferWithLength:256 options:0];
+    for (int mode = 0; mode < 4; ++mode) {
+        d.commandTypes = mode < 2 ? MTLIndirectCommandTypeDraw : MTLIndirectCommandTypeDrawIndexed;
+        auto icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:4 options:0];
+        assert(icb && icb.gpuResourceID._impl);
+        if (mode == 2) {
+            assert([(id<NM7IndexArena>)icb nmv2BindIndexArena:arena]);
+            assert(![(id<NM7IndexArena>)icb nmv2BindIndexArena:[dev newBufferWithLength:32 options:0]]);
+        }
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+        [re setRenderPipelineState:pipeline];
+        [re executeCommandsInBuffer:icb withRange:NSMakeRange(1,mode == 1 ? 4 : 3)];
+        [re endEncoding];
+        NSArray *counts = [(id)cb valueForKey:@"nmv2EncodingCounts"];
+        assert([counts[0] intValue] == (mode % 2 ? 0 : 3));
+        assert(![counts[1] intValue] && ![counts[2] intValue]);
+        check_metal4_feedback(dev, cb, mode % 2 ? NM_V2_ERR_INVALID_ARG : 0);
+    }
+    puts("PASS: Metal 4 P7 native draw and indexed ICB, no readback or pass split");
+}
+
 static void test_metal4_icb(id<MTLDevice> dev) {
     auto pipeline = make_reflected_pipeline(dev,
         make_synthetic_ir3_function(dev, @"icb_vs", MTLFunctionTypeVertex),
@@ -12719,6 +12752,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
+        NMV2_RUN_TEST(test_metal4_p7_icb, dev);
         NMV2_RUN_TEST(test_metal4_icb, dev);
         NMV2_RUN_TEST(test_metal4_rate_reuse, dev);
         NMV2_RUN_TEST(test_metal4_gpu_access, dev);
