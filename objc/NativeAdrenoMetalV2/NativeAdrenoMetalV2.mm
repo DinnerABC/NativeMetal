@@ -42691,6 +42691,18 @@ regularIndexed:
             indexBufferOffset:(NSUInteger)indexBufferOffset
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    [self drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer
+              indexBufferOffset:indexBufferOffset indirectBuffer:indirectBuffer
+           indirectBufferOffset:indirectBufferOffset indexLimit:NSUIntegerMax];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                   indexLimit:(NSUInteger)indexLimit {
     if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
@@ -42720,7 +42732,7 @@ regularIndexed:
     if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
         _slots->scratchPhysAcc.clear();
         if (ib->_physRange.byteExtent != 0ULL) {
-            nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ib, (uint64_t)indexBufferOffset, (uint64_t)(ib->_length - indexBufferOffset), NO);
+            nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ib, (uint64_t)indexBufferOffset, std::min<NSUInteger>(indexLimit, ib->_length - indexBufferOffset), NO);
         }
         if (ind->_physRange.byteExtent != 0ULL) {
             nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 20ULL, NO);
@@ -42732,13 +42744,13 @@ regularIndexed:
     uint32_t prFlags = 0u;
     if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
     if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
-    const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_ex(
+    const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_bounded(
         _cmdBuf->_batch, pt,
         ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
         (uint64_t)indexBufferOffset, it,
         ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
         (uint64_t)indirectBufferOffset, 1u, 20u,
-        prFlags, _primitiveRestartIndex);
+        prFlags, _primitiveRestartIndex, indexLimit);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives_indirect failed"];
         return;

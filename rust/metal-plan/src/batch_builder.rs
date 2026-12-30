@@ -490,6 +490,7 @@ enum PlannedOp {
         stride: u32,
         prim_restart_flags: u32,
         prim_restart_index: u32,
+        index_limit: u64,
     },
     BindComputePipeline {
         /// Index into `PlanArenas::compute_pipelines`.
@@ -2753,6 +2754,7 @@ impl CommandPlan {
             stride,
             0,
             0,
+            u64::MAX,
         )
     }
 
@@ -2769,6 +2771,7 @@ impl CommandPlan {
         stride: u32,
         prim_restart_flags: u32,
         prim_restart_index: u32,
+        index_limit: u64,
     ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
@@ -2789,6 +2792,7 @@ impl CommandPlan {
             stride,
             prim_restart_flags,
             prim_restart_index,
+            index_limit,
         });
         Ok(())
     }
@@ -7632,6 +7636,7 @@ impl CommandPlan {
                     stride,
                     prim_restart_flags,
                     prim_restart_index,
+                    index_limit,
                 } => {
                     let ib_idx = ensure_res(index_buffer, &mut resources, res_index_by_id)?;
                     let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
@@ -7674,7 +7679,13 @@ impl CommandPlan {
                         .va
                         .checked_add(indirect_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
-                    let max_indices = ((ib_desc.gpu_addr.size_bytes - index_offset) / elem_bytes)
+                    // Indirect arguments may be produced by the GPU. Bound the CP fetch
+                    // without reading the record on the CPU.
+                    let bytes = (ib_desc.gpu_addr.size_bytes - index_offset).min(index_limit);
+                    if bytes < elem_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let max_indices = (bytes / elem_bytes)
                         .min(u64::from(u32::MAX)) as u32;
                     emit_barrier_if_needed(
                         hazards,

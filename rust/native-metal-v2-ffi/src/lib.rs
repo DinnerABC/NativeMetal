@@ -9061,6 +9061,35 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect_ex(
     prim_restart_flags: u32,
     prim_restart_index: u32,
 ) -> i32 {
+    nm_v2_batch_draw_indexed_primitives_indirect_bounded(
+        batch, prim_type, idx_id, idx_gen, idx_kind, idx_flags, idx_offset, index_type,
+        ind_id, ind_gen, ind_kind, ind_flags, ind_offset, draw_count, stride,
+        prim_restart_flags, prim_restart_index, u64::MAX,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect_bounded(
+    batch: *mut NmV2CommandBatch,
+    prim_type: u32,
+    idx_id: u64,
+    idx_gen: u32,
+    idx_kind: u16,
+    idx_flags: u16,
+    idx_offset: u64,
+    index_type: u32,
+    ind_id: u64,
+    ind_gen: u32,
+    ind_kind: u16,
+    ind_flags: u16,
+    ind_offset: u64,
+    draw_count: u32,
+    stride: u32,
+    prim_restart_flags: u32,
+    prim_restart_index: u32,
+    index_limit: u64,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || idx_id == 0 || ind_id == 0 {
             return NM_V2_ERR_INVALID_ARG;
@@ -9088,6 +9117,7 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect_ex(
             stride,
             prim_restart_flags,
             prim_restart_index,
+            index_limit,
         ) {
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_PLAN,
@@ -18481,7 +18511,7 @@ mod tests {
             );
             // 3. Indirect indexed draw with SPI custom restart index (flags=2, idx=0x4321 -> 8-byte payload).
             assert_eq!(
-                nm_v2_batch_draw_indexed_primitives_indirect_ex(
+                nm_v2_batch_draw_indexed_primitives_indirect_bounded(
                     batch,
                     4,
                     idx_buf.token_id,
@@ -18499,6 +18529,7 @@ mod tests {
                     20,
                     2, // CUSTOM_INDEX
                     0x4321,
+                    12, // Only six UInt16 indices in the logical slice.
                 ),
                 NM_V2_OK
             );
@@ -18552,6 +18583,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(p1[0..4].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(p1[4..8].try_into().unwrap()), 0);
         assert_eq!(idx_cmds[2].payload_bytes, 8);
+        assert_eq!(idx_cmds[2].inline_args[3] as u32, 6);
         let p2 = &payload
             [idx_cmds[2].payload_offset as usize..idx_cmds[2].payload_offset as usize + 8];
         assert_eq!(u32::from_le_bytes(p2[0..4].try_into().unwrap()), 2);

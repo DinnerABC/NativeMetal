@@ -11421,6 +11421,76 @@ static void test_metal4_table_limits(id<MTLDevice> dev) {
     printf("PASS: Metal 4 table capacity and stride opt-in\n");
 }
 
+static MTL4RenderPassDescriptor *metal4_validation_pass(id<MTLDevice> dev) {
+    auto rp = [MTL4RenderPassDescriptor new];
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                width:16 height:16 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    rp.colorAttachments[0].texture = [dev newTextureWithDescriptor:td];
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return rp;
+}
+
+extern "C" bool nm_v2_test_mtl4_index_range(id, NSUInteger, NSUInteger, MTLIndexType, NSUInteger);
+
+static void test_metal4_index_ranges(id<MTLDevice> dev) {
+    auto b = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    auto va = b.gpuAddress;
+    assert(nm_v2_test_mtl4_index_range(b, 58, 6, MTLIndexTypeUInt16, 3));
+    assert(nm_v2_test_mtl4_index_range(b, 52, 12, MTLIndexTypeUInt32, 3));
+    assert(!nm_v2_test_mtl4_index_range(b, 54, 12, MTLIndexTypeUInt32, 3));
+    assert(!nm_v2_test_mtl4_index_range(b, 60, 6, MTLIndexTypeUInt16, 3));
+    for (int n = 0; n < 6; ++n) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+        if (n == 0) [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                  indexBuffer:va indexBufferLength:4];
+        if (n == 1) [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:NSUIntegerMax indexType:MTLIndexTypeUInt32
+                                  indexBuffer:va indexBufferLength:64 instanceCount:1];
+        if (n == 2) [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt32
+                                  indexBuffer:va indexBufferLength:8 instanceCount:1 baseVertex:0 baseInstance:0];
+        if (n == 3) [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+                                  indexBuffer:va indexBufferLength:6 indirectBuffer:va + 48];
+        if (n == 4) [re drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:1];
+        if (n == 5) [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:0 indexType:MTLIndexTypeUInt16
+                                  indexBuffer:0 indexBufferLength:0];
+        [re endEncoding];
+        check_metal4_feedback(dev, cb, n == 5 ? 0 : NM_V2_ERR_INVALID_ARG);
+    }
+    printf("PASS: Metal 4 indexed ranges and indirect VA\n");
+}
+
+static void test_metal4_indirect_resources(id<MTLDevice> dev) {
+    auto d = [MTL4ArgumentTableDescriptor new];
+    d.maxBufferBindCount = d.maxTextureBindCount = d.maxSamplerStateBindCount = 1;
+    auto b = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    for (int n = 0; n < 6; ++n) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        auto table = [dev newArgumentTableWithDescriptor:d error:nil];
+        [table setAddress:n == 1 ? 1 : b.gpuAddress atIndex:0];
+        if (n == 2) [table setTexture:MTLResourceID{UINT64_MAX} atIndex:0];
+        if (n == 3) [table setSamplerState:MTLResourceID{UINT64_MAX} atIndex:0];
+        if (n == 2) {
+            auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+            [re setArgumentTable:table atStages:MTLRenderStageFragment];
+            nm_v2_test_mtl4_flush_render_args(re);
+            [re endEncoding];
+        } else {
+            auto ce = [cb computeCommandEncoder];
+            [ce setArgumentTable:table];
+            assert(nm_v2_test_mtl4_flush_compute_args(ce, nullptr, nullptr, nullptr));
+            if (n >= 4) [ce dispatchThreadgroupsWithIndirectBuffer:n == 4 ? 1 : b.gpuAddress + 56
+                                             threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [ce endEncoding];
+        }
+        check_metal4_feedback(dev, cb, n ? NM_V2_ERR_INVALID_ARG : 0);
+    }
+    printf("PASS: Metal 4 indirect dispatch and unresolved resources\n");
+}
+
 static void test_metal4_totk_fixes(id<MTLDevice> dev) {
     // 1. A740 uncompressed linear texture alignment must allow 128B offset/pitch views
     //    for 8B/16B formats (e.g. RGBA16Float / RGBA32Float) without falling back to private.
@@ -11541,6 +11611,8 @@ int main() {
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);
         NMV2_RUN_TEST(test_metal4_table_limits, dev);
+        NMV2_RUN_TEST(test_metal4_index_ranges, dev);
+        NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);

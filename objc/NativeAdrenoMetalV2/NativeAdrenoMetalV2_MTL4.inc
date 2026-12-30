@@ -682,6 +682,33 @@ struct NMV2MTL4RenderSavedState {
                        origRpd:(MTLRenderPassDescriptor *)origRpd;
 @end
 
+static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *message) {
+    if ([cbObj isKindOfClass:[NMV2CommandBuffer class]]) {
+        NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+        BOOL loggedByMakeError = NO;
+        NMV2_LOCK(cb) {
+            if (!cb->_error) {
+                cb->_error = nm_make_error(code, message);
+                loggedByMakeError = YES;
+            }
+        }
+        if (loggedByMakeError) return;
+    }
+    nm_v2_oslog_err("[NM-V2 MTL4] %s", message.UTF8String ?: "(null)");
+}
+
+static inline bool nm_v2_mtl4_valid_span(NMV2Buffer *buf, NSUInteger offset, NSUInteger size) {
+    return buf && buf->_res.token_id && offset <= buf->_length && size <= buf->_length - offset;
+}
+
+static inline bool nm_v2_mtl4_valid_indices(NMV2Buffer *buf, NSUInteger offset, NSUInteger length,
+                                            MTLIndexType type, NSUInteger count) {
+    if (type != MTLIndexTypeUInt16 && type != MTLIndexTypeUInt32) return false;
+    const NSUInteger elem = type == MTLIndexTypeUInt16 ? 2 : 4;
+    return ((offset | length) & (elem - 1)) == 0 && count <= UINT32_MAX &&
+           count <= length / elem && nm_v2_mtl4_valid_span(buf, offset, length);
+}
+
 static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
                                                 NMV2RenderCommandEncoder *re,
                                                 NMV2MTL4ArgumentTable *table,
@@ -761,6 +788,7 @@ static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
             }
             NMV2Buffer *buf = b.cachedBuf;
             if (!buf) {
+                if (!b.tensor && b.gpuAddress) nm_v2_mtl4_report_cb_error(ucb, NM_V2_ERR_INVALID_ARG, @"Invalid buffer VA");
                 if (cache->bufMask & (1u << i)) unbindBuf(i);
                 continue;
             }
@@ -869,6 +897,7 @@ static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
                 const NMV2MTL4TexBinding &t = table->_textures[i];
                 NMV2Texture *tex = t.cachedTex;
                 if (!tex) {
+                    if (t.rid) nm_v2_mtl4_report_cb_error(ucb, NM_V2_ERR_INVALID_ARG, @"Invalid texture RID");
                     if (cache->texMask[w] & maskBit) unbindTex(i);
                     continue;
                 }
@@ -940,6 +969,7 @@ static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
             const NMV2MTL4SmpBinding &s = table->_samplers[i];
             NMV2SamplerState *smp = s.cachedSmp;
             if (!smp) {
+                if (s.rid) nm_v2_mtl4_report_cb_error(ucb, NM_V2_ERR_INVALID_ARG, @"Invalid sampler RID");
                 if (cache->smpMask & (1u << i)) unbindSmp(i);
                 continue;
             }
@@ -1150,21 +1180,6 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     if (stages & MTLRenderStageVertex) _vt = t;
     if (stages & MTLRenderStageFragment) _ft = t;
     if (stages & MTLRenderStageTile) _tt = t;
-}
-
-static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *message) {
-    if ([cbObj isKindOfClass:[NMV2CommandBuffer class]]) {
-        NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
-        BOOL loggedByMakeError = NO;
-        NMV2_LOCK(cb) {
-            if (!cb->_error) {
-                cb->_error = nm_make_error(code, message);
-                loggedByMakeError = YES;
-            }
-        }
-        if (loggedByMakeError) return;
-    }
-    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: %s", message.UTF8String ?: "(null)");
 }
 
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
@@ -1524,12 +1539,14 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(MTLGPUAddress)indirectBuffer {
-    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indirectBuffer outOffset:&off];
-    if (buf) {
-        [_enc drawPrimitives:primitiveType indirectBuffer:buf indirectBufferOffset:off];
+    if ((indirectBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLDrawPrimitivesIndirectArguments))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid indirect draw arguments");
+        return;
     }
+    nm_v2_mtl4_flush_render_tables(self);
+    [_enc drawPrimitives:primitiveType indirectBuffer:buf indirectBufferOffset:off];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -1537,18 +1554,19 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
                     indexType:(MTLIndexType)indexType
                   indexBuffer:(MTLGPUAddress)indexBuffer
             indexBufferLength:(NSUInteger)indexBufferLength {
-    (void)indexBufferLength;
     if (indexCount == 0u) return;
-    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
-    if (buf) {
-        [_enc drawIndexedPrimitives:primitiveType
-                         indexCount:indexCount
-                          indexType:indexType
-                        indexBuffer:buf
-                  indexBufferOffset:off];
+    if (!nm_v2_mtl4_valid_indices(buf, off, indexBufferLength, indexType, indexCount)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid index buffer range");
+        return;
     }
+    nm_v2_mtl4_flush_render_tables(self);
+    [_enc drawIndexedPrimitives:primitiveType
+                     indexCount:indexCount
+                      indexType:indexType
+                    indexBuffer:buf
+              indexBufferOffset:off];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -1557,19 +1575,20 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
                   indexBuffer:(MTLGPUAddress)indexBuffer
             indexBufferLength:(NSUInteger)indexBufferLength
                 instanceCount:(NSUInteger)instanceCount {
-    (void)indexBufferLength;
     if (indexCount == 0u || instanceCount == 0u) return;
-    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
-    if (buf) {
-        [_enc drawIndexedPrimitives:primitiveType
-                         indexCount:indexCount
-                          indexType:indexType
-                        indexBuffer:buf
-                  indexBufferOffset:off
-                      instanceCount:instanceCount];
+    if (!nm_v2_mtl4_valid_indices(buf, off, indexBufferLength, indexType, indexCount)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid index buffer range");
+        return;
     }
+    nm_v2_mtl4_flush_render_tables(self);
+    [_enc drawIndexedPrimitives:primitiveType
+                     indexCount:indexCount
+                      indexType:indexType
+                    indexBuffer:buf
+              indexBufferOffset:off
+                  instanceCount:instanceCount];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -1580,21 +1599,22 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
                 instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    (void)indexBufferLength;
     if (indexCount == 0u || instanceCount == 0u) return;
-    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = [self _resolveDrawBuf:indexBuffer outOffset:&off];
-    if (buf) {
-        [_enc drawIndexedPrimitives:primitiveType
-                         indexCount:indexCount
-                          indexType:indexType
-                        indexBuffer:buf
-                  indexBufferOffset:off
-                      instanceCount:instanceCount
-                         baseVertex:baseVertex
-                       baseInstance:baseInstance];
+    if (!nm_v2_mtl4_valid_indices(buf, off, indexBufferLength, indexType, indexCount)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid index buffer range");
+        return;
     }
+    nm_v2_mtl4_flush_render_tables(self);
+    [_enc drawIndexedPrimitives:primitiveType
+                     indexCount:indexCount
+                      indexType:indexType
+                    indexBuffer:buf
+              indexBufferOffset:off
+                  instanceCount:instanceCount
+                     baseVertex:baseVertex
+                   baseInstance:baseInstance];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -1602,19 +1622,18 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
                   indexBuffer:(MTLGPUAddress)indexBuffer
             indexBufferLength:(NSUInteger)indexBufferLength
                indirectBuffer:(MTLGPUAddress)indirectBuffer {
-    (void)indexBufferLength;
-    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger idxOff = 0u, indOff = 0u;
     NMV2Buffer *idxBuf = [self _resolveDrawBuf:indexBuffer outOffset:&idxOff];
     NMV2Buffer *indBuf = [self _resolveDrawBuf:indirectBuffer outOffset:&indOff];
-    if (idxBuf && indBuf) {
-        [_enc drawIndexedPrimitives:primitiveType
-                          indexType:indexType
-                        indexBuffer:idxBuf
-                  indexBufferOffset:idxOff
-                     indirectBuffer:indBuf
-               indirectBufferOffset:indOff];
+    if (!nm_v2_mtl4_valid_indices(idxBuf, idxOff, indexBufferLength, indexType, 1) ||
+        (indirectBuffer & 3) || !nm_v2_mtl4_valid_span(indBuf, indOff, sizeof(MTLDrawIndexedPrimitivesIndirectArguments))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid indirect indexed draw range");
+        return;
     }
+    nm_v2_mtl4_flush_render_tables(self);
+    [_rawEnc drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:idxBuf
+                indexBufferOffset:idxOff indirectBuffer:indBuf indirectBufferOffset:indOff
+                       indexLimit:indexBufferLength];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
@@ -1628,7 +1647,10 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     [self _flushArgumentTables];
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectRangeBuffer, &off);
-    if (buf) {
+    if ((indirectRangeBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLIndirectCommandBufferExecutionRange))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid ICB range address");
+        return;
+    } else {
         [_enc executeCommandsInBuffer:indirectCommandBuffer
                        indirectBuffer:buf
                  indirectBufferOffset:off];
@@ -1902,6 +1924,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
             }
             NMV2Buffer *buf = b.cachedBuf;
             if (!buf) {
+                if (!b.tensor && b.gpuAddress) nm_v2_mtl4_report_cb_error(ucb, NM_V2_ERR_INVALID_ARG, @"Invalid buffer VA");
                 if (cache->bufMask & (1u << i)) {
                     cache->bufAddr[i] = 0ULL;
                     cache->bufMask &= ~(1u << i);
@@ -1977,6 +2000,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
                 const NMV2MTL4TexBinding &t = table->_textures[i];
                 NMV2Texture *tex = t.cachedTex;
                 if (!tex) {
+                    if (t.rid) nm_v2_mtl4_report_cb_error(ucb, NM_V2_ERR_INVALID_ARG, @"Invalid texture RID");
                     if (cache->texMask[w] & maskBit) {
                         cache->texRid[i] = 0ULL;
                         cache->texMask[w] &= ~maskBit;
@@ -2036,6 +2060,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
             const NMV2MTL4SmpBinding &s = table->_samplers[i];
             NMV2SamplerState *smp = s.cachedSmp;
             if (!smp) {
+                if (s.rid) nm_v2_mtl4_report_cb_error(ucb, NM_V2_ERR_INVALID_ARG, @"Invalid sampler RID");
                 if (cache->smpMask & (1u << i)) {
                     cache->smpRid[i] = 0ULL;
                     cache->smpMask &= ~(1u << i);
@@ -2110,7 +2135,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, &_cCache);
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectBuffer, &off);
-    if (!buf) {
+    if ((indirectBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLDispatchThreadgroupsIndirectArguments))) {
         [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Unknown indirect threadgroup address"];
         return;
     }
@@ -2136,8 +2161,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     NSUInteger offset = 0;
     NMV2Buffer *source = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectBuffer, &offset);
     constexpr NSUInteger bytes = sizeof(MTLDispatchThreadsIndirectArguments);
-    if (!_pso || !source || (indirectBuffer & 3) || offset > source->_length ||
-        bytes > source->_length - offset) {
+    if (!_pso || (indirectBuffer & 3) || !nm_v2_mtl4_valid_span(source, offset, bytes)) {
         [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Invalid indirect grid buffer or pipeline"];
         return;
     }
@@ -2211,7 +2235,10 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     [self _flushComputeArgs:ce];
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectRangeBuffer, &off);
-    if (buf) {
+    if ((indirectRangeBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLIndirectCommandBufferExecutionRange))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid ICB range address");
+        return;
+    } else {
         [ce executeCommandsInBuffer:indirectCommandbuffer indirectBuffer:buf indirectBufferOffset:off];
     }
 }
@@ -4007,6 +4034,11 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 @end
 
 #if defined(NM_V2_HOST_TEST)
+extern "C" bool nm_v2_test_mtl4_index_range(id buffer, NSUInteger offset, NSUInteger length,
+                                              MTLIndexType type, NSUInteger count) {
+    return nm_v2_mtl4_valid_indices((NMV2Buffer *)buffer, offset, length, type, count);
+}
+
 extern "C" void nm_v2_test_mtl4_flush_render_args(id encObj) {
     if ([encObj isKindOfClass:[NMV2MTL4RenderCommandEncoder class]]) {
         [(NMV2MTL4RenderCommandEncoder *)encObj _flushArgumentTables];
