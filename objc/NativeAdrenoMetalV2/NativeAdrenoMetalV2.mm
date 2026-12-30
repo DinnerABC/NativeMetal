@@ -29986,6 +29986,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             // never nests inside CB lock.
             droppedRetained = [_retainedObjects copy];
         }
+        // The retirement copy (or quarantine) now owns each snapshot.
+        // A client may keep the completed recording alive indefinitely.
+        _residencySnapshots = nil;
         [_retainedObjects removeAllObjects];
         memset(_retainedRecent, 0, sizeof(_retainedRecent));
     }

@@ -9625,6 +9625,49 @@ static void test_metal4_rejected_batch_feedback(id<MTLDevice> dev) {
     printf("PASS: Metal 4 rejected batch entry reaches commit feedback\n");
 }
 
+static MTL4RenderPassDescriptor *metal4_validation_pass(id<MTLDevice> dev);
+@protocol NM7ManagedQueue
+- (id<MTLDrawable>)nmv2ManagedDrawable:(id<MTLDrawable>)target;
+@end
+static void test_metal4_p7_drawable(id<MTLDevice> dev) {
+    auto q = [dev newMTL4CommandQueue];
+    auto gate = [dev newSharedEvent];
+    auto presenter = [NMV2TestPresentDrawable new];
+    assert(![(id<NM7ManagedQueue>)q nmv2ManagedDrawable:presenter]);
+    presenter->_tex = metal4_validation_pass(dev).colorAttachments[0].texture;
+    auto wrapped = [(id<NM7ManagedQueue>)q nmv2ManagedDrawable:presenter];
+    assert(wrapped);
+    [q waitForEvent:gate value:1];
+    [q waitForDrawable:wrapped];
+    [q signalDrawable:wrapped];
+    [wrapped presentAtTime:0.1];
+    assert(!presenter->_presentCount.load());
+    gate.signaledValue = 1;
+    for (int i=0; i<2000 && !presenter->_presentCount.load(); ++i) usleep(1000);
+    assert(presenter->_presentCount.load() == 1);
+    puts("PASS: Metal 4 P7 managed presenter gated by retirement");
+}
+
+static void test_metal4_p7_events(id<MTLDevice> dev) {
+    for (unsigned n : {2u,4u}) {
+        NSMutableArray *queues = [NSMutableArray array], *events = [NSMutableArray array];
+        for (unsigned i=0;i<n;i++) {
+            [queues addObject:[dev newMTL4CommandQueue]];
+            [events addObject:[dev newSharedEvent]];
+        }
+        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^(size_t i) {
+            id<MTL4CommandQueue> q = queues[i];
+            for (unsigned k=1;k<=32;k++) @autoreleasepool {
+                if (i || k>1) [q waitForEvent:events[(i+n-1)%n] value:i ? k : k-1];
+                [q signalEvent:events[i] value:k];
+            }
+        });
+        for (id<MTLSharedEvent> e in events)
+            assert([e waitUntilSignaledValue:32 timeoutMS:10000] && e.signaledValue == 32);
+    }
+    puts("PASS: Metal 4 P7 concurrent two and four queue event rings");
+}
+
 static void test_metal4_queue_prefix_wait(id<MTLDevice> dev) {
     auto consumer = [dev newMTL4CommandQueue];
     auto producer = [dev newMTL4CommandQueue];
@@ -12038,6 +12081,32 @@ static void test_metal4_private_counters(id<MTLDevice> dev) {
     puts("PASS: Metal 4 private_counters");
 }
 
+static void test_metal4_p7_frames(id<MTLDevice> dev) {
+    auto set = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    auto allocator = [dev newCommandAllocator];
+    auto cb = [dev newCommandBuffer];
+    uint64_t high = 0;
+    for (int i=0;i<500;++i) @autoreleasepool {
+        [allocator reset];
+        auto b = [dev newBufferWithLength:256 options:0];
+        [set addAllocation:b];
+        [set commit];
+        [cb beginCommandBufferWithAllocator:allocator];
+        [cb useResidencySet:set];
+        auto enc = [cb computeCommandEncoder];
+        [enc fillBuffer:b range:NSMakeRange(0,256) value:(uint8_t)i];
+        [enc endEncoding];
+        [set removeAllocation:b];
+        [set commit];
+        check_metal4_feedback(dev, cb, 0);
+        id raw = [(id)cb valueForKey:@"_underlyingCB"];
+        assert(!set.allocatedSize && ![raw valueForKey:@"_residencySnapshots"]);
+        if (i < 16) high = std::max<uint64_t>(high, allocator.allocatedSize);
+        else assert(allocator.allocatedSize <= high);
+    }
+    puts("PASS: Metal 4 P7 500 allocator resets and retired residency snapshots");
+}
+
 static void test_metal4_residency_snapshot(id<MTLDevice> dev) {
     auto rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     auto a = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
@@ -12720,6 +12789,9 @@ int main() {
         NMV2_RUN_TEST(test_metal4_deferred_drawable, dev);
         NMV2_RUN_TEST(test_metal4_drawable_handoff, dev);
         NMV2_RUN_TEST(test_metal4_rejected_batch_feedback, dev);
+        NMV2_RUN_TEST(test_metal4_p7_events, dev);
+        NMV2_RUN_TEST(test_metal4_p7_drawable, dev);
+        NMV2_RUN_TEST(test_metal4_p7_frames, dev);
         NMV2_RUN_TEST(test_metal4_queue_prefix_wait, dev);
         NMV2_RUN_TEST(test_metal4_multiframe_reuse_and_queue_ordering, dev);
         NMV2_RUN_TEST(test_metal4_reference_workflows_e2e, dev);

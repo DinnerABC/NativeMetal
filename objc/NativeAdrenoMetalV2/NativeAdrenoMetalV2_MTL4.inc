@@ -3054,7 +3054,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     BOOL _reusedSamplePositions;
     NSString *_label;
     BOOL _ended;
-    BOOL _committed;
+    std::atomic<bool> _committed;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
@@ -3378,6 +3378,45 @@ typedef void (^NM4DrawableTicket)(NSError *error);
 - (NM4DrawableTicket)nmv2BeginPresentationDependency;
 @end
 
+// An opt-in, per-acquisition wrapper for a native texture presenter.
+// Both signalDrawable and all present variants must use this same object.
+// Merely recognizing an IOSurface never proves the consumer observes a fence.
+@interface NM4ManagedDrawable : NSObject <NM4DeferredDrawable> {
+@public
+    id<MTLDrawable> _target;
+    id<MTLTexture> _texture;
+    dispatch_queue_t _presentQueue;
+    dispatch_group_t _ready;
+    std::atomic<bool> _failed;
+}
+@end
+@implementation NM4ManagedDrawable
+- (id<MTLTexture>)texture { return _texture; }
+- (id)forwardingTargetForSelector:(SEL)sel { return _target; }
+- (NM4DrawableTicket)nmv2BeginPresentationDependency {
+    dispatch_group_enter(_ready);
+    return ^(NSError *error) {
+        if (error) self->_failed.store(true, std::memory_order_release);
+        dispatch_group_leave(self->_ready);
+    };
+}
+- (void)enqueue:(void (^)(id<MTLDrawable>))request {
+    dispatch_group_notify(_ready, _presentQueue, ^{
+        if (!self->_failed.load(std::memory_order_acquire)) request(self->_target);
+    });
+}
+- (void)present { [self enqueue:^(id<MTLDrawable> d) { [d present]; }]; }
+- (void)presentAtTime:(CFTimeInterval)t {
+    [self enqueue:^(id<MTLDrawable> d) { [d presentAtTime:t]; }];
+}
+- (void)presentAfterMinimumDuration:(CFTimeInterval)t {
+    [self enqueue:^(id<MTLDrawable> d) { [d presentAfterMinimumDuration:t]; }];
+}
+- (NSUInteger)drawableID { return _target.drawableID; }
+- (CFTimeInterval)presentedTime { return _target.presentedTime; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block { [_target addPresentedHandler:block]; }
+@end
+
 struct NMV2MTL4PendingWait {
     __strong id<MTLEvent> event;
     uint64_t value = 0ULL;
@@ -3391,6 +3430,8 @@ struct NMV2MTL4PendingWait {
     BOOL _hasCustomFeedbackQueue;
     NSString *_label;
     os_unfair_lock _lock;
+    // Serialize draining waits through enqueue, never across GPU retirement.
+    std::recursive_mutex _submitLock;
     BOOL _nativeResidency;
     __strong NSHashTable<id<MTLDrawable>> *_acquiredDrawables;
     __weak id<MTLDrawable> _preparedDrawable;
@@ -3463,6 +3504,7 @@ struct NMV2MTL4PendingWait {
 - (void)_commitBuffers:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])commandBuffers
                  count:(NSUInteger)count
                options:(MTL4CommitOptions * _Nullable)options {
+    std::unique_lock submit(_submitLock);
     static const SEL sGetDispSel = sel_registerName("commitFeedbackDispatch");
     static const SEL sExecSel = sel_registerName("executeBlocksWithCommitFeedback:");
     id fbDispatch = nil;
@@ -3480,8 +3522,9 @@ struct NMV2MTL4PendingWait {
         __unsafe_unretained id<MTL4CommandBuffer> cb4 = commandBuffers[i];
         if (![cb4 isKindOfClass:[NMV2MTL4CommandBuffer class]]) continue;
         NMV2MTL4CommandBuffer *ncb = (NMV2MTL4CommandBuffer *)cb4;
-        if (!ncb->_underlyingCB || ncb->_committed) continue;
+        if (!ncb->_underlyingCB) continue;
         if (!ncb->_ended || ncb->_device != _device) continue;
+        if (ncb->_committed.exchange(true, std::memory_order_acq_rel)) continue;
         NMV2CommandBuffer *recorded = (NMV2CommandBuffer *)ncb->_underlyingCB;
         // No queue has enqueued this recording yet. Transfer it before
         // attaching waits, taking the residency snapshot or committing.
@@ -3491,7 +3534,6 @@ struct NMV2MTL4PendingWait {
             if (recorded->_queue) recorded->_queue->_pendingCpuBlitCount.fetch_sub(1u, std::memory_order_release);
         }
         if (recorded->_queue != destination) recorded->_queue = destination;
-        ncb->_committed = YES;
         if (count == 1) single = ncb->_underlyingCB;
         else ucbs.push_back(ncb->_underlyingCB);
     }
@@ -3577,7 +3619,7 @@ struct NMV2MTL4PendingWait {
         os_unfair_lock_lock(&_lock);
         epoch = ++_handoffEpoch;
         _preparedCB = nil;
-        if (count == 1 && accepted == 1 && !fbDispatch && _acquiredDrawables.count == 1)
+        if (count == 1 && accepted == 1 && _acquiredDrawables.count == 1)
             acquired = _acquiredDrawables.anyObject;
         os_unfair_lock_unlock(&_lock);
         if (acquired && [acquired respondsToSelector:@selector(texture)]) {
@@ -3614,18 +3656,21 @@ struct NMV2MTL4PendingWait {
 }
 
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    std::unique_lock submit(_submitLock);
     if (!event) return;
     if (_mergeHandoff && _hasAcquired.load(std::memory_order_acquire)) {
         os_unfair_lock_lock(&_lock); ++_handoffEpoch; _preparedCB = nil; os_unfair_lock_unlock(&_lock);
     }
     id<MTLCommandBuffer> cb = [_underlyingQueue commandBuffer];
-    if (cb) ((NMV2CommandBuffer *)cb)->_mtl4InternalEventOnly = YES;
+    if (!cb) { nm_v2_oslog_err("MTL4 signal allocation failed"); return; }
+    ((NMV2CommandBuffer *)cb)->_mtl4InternalEventOnly = YES;
     [self _drainPendingWaitsIntoCB:cb];
     [cb encodeSignalEvent:event value:value];
     [cb commit];
 }
 
 - (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    std::unique_lock submit(_submitLock);
     if (!event) return;
     os_unfair_lock_lock(&_lock);
     ++_handoffEpoch; _preparedCB = nil;
@@ -3641,7 +3686,22 @@ struct NMV2MTL4PendingWait {
     os_unfair_lock_unlock(&_lock);
 }
 
+- (id<MTLDrawable>)nmv2ManagedDrawable:(id<MTLDrawable>)target {
+    if (![target respondsToSelector:@selector(texture)]) return nil;
+    id tex = ((id (*)(id, SEL))objc_msgSend)(target, @selector(texture));
+    auto st = nm_v2_state(_device);
+    if (![tex isKindOfClass:[NMV2Texture class]] || [tex device] != _device || !st || !st->_presentQueue)
+        return nil;
+    auto wrapper = [NM4ManagedDrawable new];
+    wrapper->_target = target;
+    wrapper->_texture = tex;
+    wrapper->_presentQueue = st->_presentQueue;
+    wrapper->_ready = dispatch_group_create();
+    return wrapper;
+}
+
 - (void)waitForDrawable:(id<MTLDrawable>)drawable {
+    std::unique_lock submit(_submitLock);
     if (!drawable) return;
     // A CAMetalLayer drawable has already been acquired by nextDrawable.
     // Keep each viewport separate. Abandoned draws must not pin a layer.
@@ -3657,6 +3717,7 @@ struct NMV2MTL4PendingWait {
 }
 
 - (void)signalDrawable:(id<MTLDrawable>)drawable {
+    std::unique_lock submit(_submitLock);
     if (!drawable) return;
     os_unfair_lock_lock(&_lock);
     BOOL acquired = [_acquiredDrawables containsObject:drawable];
@@ -3692,6 +3753,7 @@ struct NMV2MTL4PendingWait {
         }];
     }
     if (!prepared) [cb commit];
+    submit.unlock();
     if (!ticket) {
         // Opaque presenters can immediately scan out on a different A740 ring.
         // A callback alone cannot order a third-party present without fence import.
