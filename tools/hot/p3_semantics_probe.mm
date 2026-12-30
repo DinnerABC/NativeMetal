@@ -14,10 +14,16 @@ int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     NSError *err = nil;
     auto d = create_device(argc == 2 ? argv[1] : nullptr, nullptr);
-    CHECK(argc <= 2 && d && [d supportsFamily:MTLGPUFamilyMetal4]);
+    CHECK(argc <= 2 && d);
+    CHECK([d supportsFamily:MTLGPUFamilyMetal4]);
     if (argc == 2) {
         struct stat requested{}, loaded{};
-        const char *image = class_getImageName(object_getClass(d));
+        // NativeMetal constructs the real device class dynamically.
+        Dl_info info{};
+        auto imp = class_getMethodImplementation(object_getClass(d), @selector(newCommandQueue));
+        CHECK(imp && dladdr((const void *)imp, &info));
+        const char *image = info.dli_fname;
+        printf("driver=%s\n", image ?: "(unknown)");
         CHECK(image && !stat(argv[1], &requested) && !stat(image, &loaded) &&
               requested.st_dev == loaded.st_dev && requested.st_ino == loaded.st_ino);
     }
