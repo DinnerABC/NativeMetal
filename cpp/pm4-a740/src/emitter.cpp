@@ -10926,6 +10926,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
 
+                // REG_TO_MEM reads at the CP, before outstanding SP/RB work
+                // retires unless we explicitly drain it. One + four dwords.
+                st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                if (st != NM_EMIT_OK) return st;
                 const auto r2m0 = CP_REG_TO_MEM_0(
                     .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
                     .cnt = 2,

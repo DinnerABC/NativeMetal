@@ -8749,12 +8749,7 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     [cb4 resolveCounterHeap:ch withRange:NSMakeRange(0, 3) intoBuffer:tsOutRange waitFence:nil updateFence:nil];
     [cb4 endCommandBuffer];
 
-    NSData *tsData = [ch resolveCounterRange:NSMakeRange(0, 3)];
-    assert(tsData != nil && tsData.length == 3 * sizeof(MTL4TimestampHeapEntry));
-    const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)tsData.bytes;
-    assert(entries[0].timestamp > 0 && entries[1].timestamp >= entries[0].timestamp && entries[2].timestamp >= entries[1].timestamp);
-    const MTL4TimestampHeapEntry *bufEntries = (const MTL4TimestampHeapEntry *)((const uint8_t *)[bufB contents] + 512);
-    assert(bufEntries[0].timestamp == entries[0].timestamp && bufEntries[2].timestamp == entries[2].timestamp);
+    assert(!*(const uint64_t *)[ch resolveCounterRange:NSMakeRange(0, 1)].bytes);
 
     // 6. Commit + SharedEvent wait/signal + CommitFeedback verification
     id<MTLSharedEvent> ev = [dev newSharedEvent];
@@ -8776,6 +8771,13 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     [q4 signalEvent:ev value:2];
     assert(dispatch_semaphore_wait(fbSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
     assert(fbFired && fbEnd > 0.0);
+
+    NSData *tsData = [ch resolveCounterRange:NSMakeRange(0, 3)];
+    assert(tsData != nil && tsData.length == 3 * sizeof(MTL4TimestampHeapEntry));
+    const MTL4TimestampHeapEntry *entries = (const MTL4TimestampHeapEntry *)tsData.bytes;
+    assert(entries[0].timestamp > 0 && entries[1].timestamp >= entries[0].timestamp && entries[2].timestamp >= entries[1].timestamp);
+    const MTL4TimestampHeapEntry *bufEntries = (const MTL4TimestampHeapEntry *)((const uint8_t *)[bufB contents] + 512);
+    assert(bufEntries[0].timestamp == entries[0].timestamp && bufEntries[2].timestamp == entries[2].timestamp);
 
     // 7. Compiler + Archive + Serializer
     MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
@@ -11406,6 +11408,40 @@ static void check_metal4_feedback(id<MTLDevice> dev, id<MTL4CommandBuffer> cb, N
     assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)));
 }
 
+static void test_metal4_private_counters(id<MTLDevice> dev) {
+    auto desc = [MTL4CounterHeapDescriptor new];
+    desc.type = MTL4CounterHeapTypeTimestamp;
+    desc.count = 2;
+    auto heap = [dev newCounterHeapWithDescriptor:desc error:nil];
+    auto dst = [dev newBufferWithLength:256 options:MTLResourceStorageModePrivate];
+    assert(heap && dst && dst.storageMode == MTLStorageModePrivate);
+    auto a = [dev newCommandAllocator];
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:a];
+    [cb writeTimestampIntoHeap:heap atIndex:0];
+    [cb writeTimestampIntoHeap:heap atIndex:1];
+    auto fence = [dev newFence];
+    [cb resolveCounterHeap:heap withRange:NSMakeRange(0,2)
+                intoBuffer:MTL4BufferRange{dst.gpuAddress+16,16} waitFence:nil updateFence:fence];
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fence));
+    assert(!*(const uint64_t *)[heap resolveCounterRange:NSMakeRange(0,1)].bytes);
+    check_metal4_feedback(dev, cb, 0);
+    auto data = [heap resolveCounterRange:NSMakeRange(0,2)];
+    auto t = (const uint64_t *)data.bytes;
+    assert(t && t[0] && t[1] > t[0]);
+    [heap invalidateCounterRange:NSMakeRange(1,1)];
+    assert(!*(const uint64_t *)[heap resolveCounterRange:NSMakeRange(1,1)].bytes);
+    assert(![heap resolveCounterRange:NSMakeRange(NSUIntegerMax,2)]);
+    for (int i=0; i<3; ++i) {
+        [cb beginCommandBufferWithAllocator:a];
+        if (!i) [cb writeTimestampIntoHeap:heap atIndex:2];
+        else [cb resolveCounterHeap:heap withRange:NSMakeRange(0,2)
+                         intoBuffer:MTL4BufferRange{dst.gpuAddress+(i==1?0u:248u), (i==1?8u:16u)}
+                          waitFence:nil updateFence:nil];
+        check_metal4_feedback(dev, cb, NM_V2_ERR_INVALID_ARG);
+    }
+}
+
 static void test_metal4_residency_feedback(id<MTLDevice> dev) {
     auto rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     [rs addAllocation:[dev newBufferWithLength:256 options:MTLResourceStorageModeShared]];
@@ -11725,6 +11761,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_sdpa_elem_and_attachment_map, dev);
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
+        NMV2_RUN_TEST(test_metal4_private_counters, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);
         NMV2_RUN_TEST(test_metal4_arena_rotation, dev);
         NMV2_RUN_TEST(test_metal4_command_options, dev);

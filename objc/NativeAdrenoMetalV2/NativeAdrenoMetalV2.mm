@@ -45200,7 +45200,15 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsMTL4Compiler { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsMTL4ComputeCommandEncoder { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsMTL4RenderCommandEncoder { return nm_v2_metal4_enabled(); }
-- (BOOL)supportsMTL4Counters { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4Counters {
+    auto *st = nm_v2_state(self);
+    if (!nm_v2_metal4_enabled() || !st || !st->_dev) return NO;
+#if NM_V2_HOST_TEST
+    return YES;
+#else
+    return st->_devInfo.chip_id == 0x43050a01u;
+#endif
+}
 #else
 - (BOOL)supportsMTL4CommandQueue { return NO; }
 - (BOOL)supportsMTL4CommandAllocator { return NO; }

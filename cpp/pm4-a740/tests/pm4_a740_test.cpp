@@ -390,6 +390,15 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
     assert(res.word_count > 60);
     assert(res.bo_ref_count == 8);
     assert(res.reloc_count == 11);
+    bool ordered_clock = false;
+    for (uint32_t i = 1; i + 3 < res.word_count; ++i) {
+        if (res.words[i] == pm4_pkt7_hdr(CP_REG_TO_MEM, 3) &&
+            (res.words[i+1] & 0x3ffffu) == REG_A6XX_CP_ALWAYS_ON_COUNTER &&
+            res.words[i+2] == uint32_t(ress[6].gpu_addr.va) &&
+            res.words[i+3] == uint32_t(ress[6].gpu_addr.va >> 32))
+            ordered_clock = res.words[i-1] == pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0);
+    }
+    assert(ordered_clock);
     assert(res.fence_count == 1);
 
     if (rd_out_path) {

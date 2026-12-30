@@ -518,10 +518,10 @@ struct NMV2MTL4SmpBinding {
     MTL4CounterHeapType _type;
     NSUInteger _count;
     os_unfair_lock _lock;
-    std::vector<uint64_t> _timestamps;
+    NMV2Buffer *_ticks;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTL4CounterHeapDescriptor *)descriptor;
-- (void)writeTimestampAtIndex:(NSUInteger)index;
+- (BOOL)convert:(NSRange)range into:(uint64_t *)out;
 @end
 
 @implementation NMV2MTL4CounterHeap
@@ -532,7 +532,10 @@ struct NMV2MTL4SmpBinding {
     _type = descriptor ? descriptor.type : MTL4CounterHeapTypeTimestamp;
     _count = descriptor ? descriptor.count : 0u;
     _lock = OS_UNFAIR_LOCK_INIT;
-    _timestamps.assign(_count, 0ULL);
+    if (!_count || _count > device.maxBufferLength / 8 || _type != MTL4CounterHeapTypeTimestamp) return nil;
+    _ticks = (NMV2Buffer *)[device newBufferWithLength:_count * 8 options:MTLResourceStorageModeShared];
+    if (!_ticks || !_ticks->_res.cpu_ptr) return nil;
+    [self invalidateCounterRange:NSMakeRange(0, _count)];
     return self;
 }
 - (NSString *)label { return _label; }
@@ -540,34 +543,36 @@ struct NMV2MTL4SmpBinding {
 - (NSUInteger)count { return _count; }
 - (MTL4CounterHeapType)type { return _type; }
 
-- (void)writeTimestampAtIndex:(NSUInteger)index {
-    const uint64_t ts = nm_v2_mtl4_now_ns();
+// Both CPU queries and queued resolves use the very same 19.2 MHz
+// conversion. Split the quotient to avoid overflow on long uptimes.
+- (BOOL)convert:(NSRange)range into:(uint64_t *)out {
+    auto &r = _ticks->_res;
+    auto *st = nm_v2_state(_device);
+    if (!st || nm_v2_resource_prepare_cpu_read(st->_dev, r.token_id, r.token_generation,
+                                              r.token_kind, r.token_flags) != NM_V2_OK) return NO;
     os_unfair_lock_lock(&_lock);
-    if (index < _timestamps.size()) {
-        _timestamps[index] = ts;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        uint64_t t = ((const uint64_t *)r.cpu_ptr)[range.location + i];
+        out[i] = t / 12 * 625 + t % 12 * 625 / 12;
     }
     os_unfair_lock_unlock(&_lock);
+    return YES;
 }
 
 - (nullable NSData *)resolveCounterRange:(NSRange)range {
     if (range.location > _count || range.length > _count - range.location) return nil;
-    NSMutableData *data = [NSMutableData dataWithLength:range.length * sizeof(MTL4TimestampHeapEntry)];
-    MTL4TimestampHeapEntry *entries = (MTL4TimestampHeapEntry *)data.mutableBytes;
-    os_unfair_lock_lock(&_lock);
-    for (NSUInteger i = 0u; i < range.length; ++i) {
-        entries[i].timestamp = _timestamps[range.location + i];
-    }
-    os_unfair_lock_unlock(&_lock);
-    return data;
+    auto data = [NSMutableData dataWithLength:range.length * 8];
+    return data && [self convert:range into:(uint64_t *)data.mutableBytes] ? data : nil;
 }
 
 - (void)invalidateCounterRange:(NSRange)range {
     if (range.location > _count || range.length > _count - range.location) return;
+    auto &r = _ticks->_res;
     os_unfair_lock_lock(&_lock);
-    for (NSUInteger i = 0u; i < range.length; ++i) {
-        _timestamps[range.location + i] = 0ULL;
-    }
+    memset((uint64_t *)r.cpu_ptr + range.location, 0, range.length * 8);
     os_unfair_lock_unlock(&_lock);
+    nm_v2_resource_mark_cpu_written(nm_v2_state(_device)->_dev, r.token_id, r.token_generation,
+                                    r.token_kind, r.token_flags);
 }
 @end
 
@@ -738,6 +743,37 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
 
 static inline bool nm_v2_mtl4_valid_span(NMV2Buffer *buf, NSUInteger offset, NSUInteger size) {
     return buf && buf->_res.token_id && offset <= buf->_length && size <= buf->_length - offset;
+}
+
+static void nm4_sample(id<MTLCommandBuffer> underlying, id<MTL4CounterHeap> heap, NSUInteger index) {
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)underlying;
+    if (!cb || !cb->_batch) return;
+    if (![heap isKindOfClass:[NMV2MTL4CounterHeap class]] ||
+        ((NMV2MTL4CounterHeap *)heap)->_device != cb.device || index >= heap.count) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid timestamp heap/index");
+        return;
+    }
+    auto *ticks = ((NMV2MTL4CounterHeap *)heap)->_ticks;
+    std::vector<NMV2CmdPhysAccess> accesses;
+    nm_v2_append_buffer_subrange_access(accesses, ticks, index * 8, 8, YES);
+    if (![cb _recordCommandAccesses:accesses allowSplit:YES outDidSplit:nullptr]) return;
+    nm_v2_cb_retain_fast(cb, ticks);
+    auto &r = ticks->_res;
+    int32_t rc = nm_v2_batch_write_timestamp(cb->_batch, r.token_id, r.token_generation,
+                                            r.token_kind, r.token_flags, index * 8);
+    if (rc != NM_V2_OK) {
+        nm_v2_mtl4_report_cb_error(cb, rc, @"GPU timestamp recording failed");
+        return;
+    }
+    cb->_hasGpuCommands = YES;
+#if NM_V2_HOST_TEST
+    // The host executes NOP IBs. Sample only when this segment retires.
+    if (![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **) {
+        uint64_t ns = nm_v2_mtl4_now_ns();
+        ((uint64_t *)ticks->_res.cpu_ptr)[index] = ns / 625 * 12 + ns % 625 * 12 / 625;
+        return YES;
+    }]) nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Mock clock segment failed");
+#endif
 }
 
 static inline bool nm_v2_mtl4_valid_indices(NMV2Buffer *buf, NSUInteger offset, NSUInteger length,
@@ -1791,9 +1827,9 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
                              intoHeap:(id<MTL4CounterHeap>)counterHeap
                               atIndex:(NSUInteger)index {
     (void)granularity; (void)stage;
-    if ([counterHeap isKindOfClass:[NMV2MTL4CounterHeap class]]) {
-        [(NMV2MTL4CounterHeap *)counterHeap writeTimestampAtIndex:index];
-    }
+    if (_ended || !nm_v2_mtl4_ensure_render_enc(self)) return;
+    [self _splitRenderPass];
+    nm4_sample(_underlyingCB, counterHeap, index);
 }
 
 - (void)insertDebugSignpost:(NSString *)string { [nm_v2_mtl4_ensure_render_enc(self) insertDebugSignpost:string]; }
@@ -2720,9 +2756,13 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
                              intoHeap:(id<MTL4CounterHeap>)counterHeap
                               atIndex:(NSUInteger)index {
     (void)granularity;
-    if ([counterHeap isKindOfClass:[NMV2MTL4CounterHeap class]]) {
-        [(NMV2MTL4CounterHeap *)counterHeap writeTimestampAtIndex:index];
-    }
+    if (_ended) return;
+    [_computeEnc endEncoding];
+    _computeEnc = nil;
+    _rawComputeEnc = nil;
+    [_blitEnc endEncoding];
+    _blitEnc = nil;
+    nm4_sample(_underlyingCB, counterHeap, index);
 }
 
 - (void)insertDebugSignpost:(NSString *)string {
@@ -3094,9 +3134,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 }
 
 - (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)counterHeap atIndex:(NSUInteger)index {
-    if ([counterHeap isKindOfClass:[NMV2MTL4CounterHeap class]]) {
-        [(NMV2MTL4CounterHeap *)counterHeap writeTimestampAtIndex:index];
-    }
+    if (!_ended) nm4_sample(_underlyingCB, counterHeap, index);
 }
 
 - (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
@@ -3104,28 +3142,58 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
                 intoBuffer:(MTL4BufferRange)bufferRange
                  waitFence:(nullable id<MTLFence>)fenceToWait
                updateFence:(nullable id<MTLFence>)fenceToUpdate {
-    if (fenceToWait) {
-        nm_v2_mtl4_emit_fence_sync(_underlyingCB, fenceToWait, NO, MTLStageBlit, NM_V2_STAGE_BLIT);
+    if (_ended || !_underlyingCB) return;
+    auto *cb = (NMV2CommandBuffer *)_underlyingCB;
+    auto *heap = (NMV2MTL4CounterHeap *)counterHeap;
+    NSUInteger off = 0;
+    auto *dst = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), bufferRange.bufferAddress, &off);
+    if (![heap isKindOfClass:[NMV2MTL4CounterHeap class]] || heap->_device != _device ||
+        range.location > heap.count || !range.length || range.length > heap.count - range.location ||
+        range.length > bufferRange.length / 8 || (off & 7) ||
+        !nm_v2_mtl4_valid_span(dst, off, range.length * 8) || dst->_isGpuRo ||
+        (fenceToWait && (![fenceToWait isKindOfClass:[NMV2Fence class]] || fenceToWait.device != _device)) ||
+        (fenceToUpdate && (![fenceToUpdate isKindOfClass:[NMV2Fence class]] || fenceToUpdate.device != _device))) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid counter resolve range or fence");
+        return;
     }
-    if ([counterHeap isKindOfClass:[NMV2MTL4CounterHeap class]]) {
-        NSData *data = [(NMV2MTL4CounterHeap *)counterHeap resolveCounterRange:range];
-        if (data && data.length > 0u) {
-            NSUInteger off = 0u;
-            NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), bufferRange.bufferAddress, &off);
-            void *ptr = buf ? [buf contents] : nullptr;
-            if (buf && ptr) {
-                const size_t maxBytes = (bufferRange.length > 0u) ? (size_t)bufferRange.length : data.length;
-                const size_t avail = (buf.length > off) ? (size_t)(buf.length - off) : 0u;
-                const size_t n = std::min({data.length, maxBytes, avail});
-                if (n > 0u) {
-                    memcpy((uint8_t *)ptr + off, data.bytes, n);
-                }
-            }
+    const NSUInteger bytes = range.length * 8;
+    auto *stage = (NMV2Buffer *)[_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    int32_t rc = NM_V2_OK;
+    if (fenceToWait && (!nm_v2_mtl4_emit_fence_sync(cb, fenceToWait, NO, MTLStageBlit, NM_V2_STAGE_BLIT, &rc)
+                        || rc != NM_V2_OK)) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter wait failed");
+        return;
+    }
+    // Seal the sampling batch and wait for its retirement before scaling.
+    // Each resolve owns a snapshot, even if the next batch rewrites the heap.
+    if (!stage || !stage->_res.cpu_ptr || ![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t, NSError **err) {
+        auto &r = stage->_res;
+        if (![heap convert:range into:(uint64_t *)r.cpu_ptr] ||
+            nm_v2_resource_mark_cpu_written(st->_dev, r.token_id, r.token_generation,
+                                            r.token_kind, r.token_flags) != NM_V2_OK) {
+            if (err) *err = nm_make_error(NM_V2_ERR_BACKEND, @"GPU timestamp conversion failed");
+            return NO;
         }
+        return YES;
+    }]) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter staging failed");
+        return;
     }
-    if (fenceToUpdate) {
-        nm_v2_mtl4_emit_fence_sync(_underlyingCB, fenceToUpdate, YES, MTLStageBlit, NM_V2_STAGE_BLIT);
+    auto blit = [cb blitCommandEncoder];
+    if (!blit) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter blit unavailable");
+        return;
     }
+    [blit copyFromBuffer:stage sourceOffset:0 toBuffer:dst destinationOffset:off size:bytes];
+    [blit endEncoding];
+#if NM_V2_HOST_TEST
+    if (![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **) {
+        if (dst->_res.cpu_ptr) memcpy((uint8_t *)dst->_res.cpu_ptr + off, stage->_res.cpu_ptr, bytes);
+        return YES;
+    }]) nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Mock copy failed");
+#endif
+    if (fenceToUpdate && !nm_v2_mtl4_emit_fence_sync(cb, fenceToUpdate, YES, MTLStageBlit, NM_V2_STAGE_BLIT))
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter signal failed");
 }
 @end
 
@@ -4039,11 +4107,13 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 
 - (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
                                                        error:(NSError **)error {
-    if (!nm_v2_metal4_enabled()) {
+    if (![self supportsMTL4Counters]) {
         if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
         return nil;
     }
-    return [[NMV2MTL4CounterHeap alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    auto heap = [[NMV2MTL4CounterHeap alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    if (!heap && error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid or unavailable timestamp heap");
+    return heap;
 }
 
 - (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type {
