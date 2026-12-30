@@ -6,9 +6,6 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d %s %s\n", __LINE__, #x, \
     err.localizedDescription.UTF8String ?: ""); return 1; } } while (0)
 
-@protocol NM7Arena
-- (BOOL)nmv2BindIndexArena:(id<MTLBuffer>)arena;
-@end
 @protocol NM7Diagnostics
 - (NSArray<NSNumber *> *)nmv2EncodingCounts;
 @end
@@ -158,8 +155,6 @@ static int probe(id<MTLDevice> dev) {
             auto indices = [dev newBufferWithLength:24*sizeof(uint32_t) options:0];
             CHECK(indices.contents);
             for (unsigned i=0; i<24; i++) ((uint32_t *)indices.contents)[i]=i;
-            if ([icb respondsToSelector:@selector(nmv2BindIndexArena:)])
-                CHECK([(id<NM7Arena>)icb nmv2BindIndexArena:indices]);
             [table setAddress:indices.gpuAddress atIndex:1];
             [rs addAllocation:indices];
         }

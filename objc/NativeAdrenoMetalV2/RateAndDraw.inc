@@ -181,6 +181,7 @@ struct NMCPUCommand {
 };
 @interface NMCPUICB : NSObject
 @property(atomic,strong) NMDrawRecords *gpuRecords;
+@property(atomic) BOOL cpuAuthored;
 - (NMDrawRecords *)exposeRecords;
 @property(nonatomic,strong) id<MTLBuffer> storage;
 @property(nonatomic) MTLIndirectCommandType type;
@@ -196,6 +197,7 @@ struct NMCPUCommand {
 - (void)reset { _owner.commands[_index] = {}; }
 - (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n
          instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+    _owner.cpuAuthored = YES;
     _owner.commands[_index] = {MTLIndirectCommandTypeDraw, {}, {}, p, s, n, i, b};
 }
 - (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
@@ -227,6 +229,7 @@ struct NMCPUCommand {
 - (NSUInteger)size { return _storage.length / sizeof(NMCPUCommand); }
 - (NMCPUCommand *)commands { return (NMCPUCommand *)_storage.contents; }
 - (void)resetWithRange:(NSRange)range {
+    if (!range.location && range.length == self.size) self.cpuAuthored = NO;
     [self.gpuRecords resetWithRange:range];
     if (range.location <= self.size && range.length <= self.size - range.location)
         memset(self.commands + range.location, 0, range.length * sizeof(NMCPUCommand));
@@ -247,5 +250,9 @@ static NMDrawRecords *nm_gpu_records(id obj, BOOL expose) {
     if ([obj isKindOfClass:[NMDrawRecords class]]) return obj;
     if (![obj isKindOfClass:[NMCPUICB class]]) return nil;
     NMCPUICB *cpu = obj;
-    return expose ? cpu.exposeRecords : cpu.gpuRecords;
+    if (expose) {
+        cpu.cpuAuthored = NO;
+        return cpu.exposeRecords;
+    }
+    return cpu.cpuAuthored ? nil : cpu.gpuRecords;
 }

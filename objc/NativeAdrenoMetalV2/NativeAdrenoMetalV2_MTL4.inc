@@ -2048,6 +2048,24 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
                                                  NMV2MTL4ArgumentTable *table,
                                                  NMV2MTL4StageCache *cache) {
     if (!ce) return;
+    // Standalone argument buffer plus a single direct index arena. Resolve
+    // binding metadata only, never the command contents. The shader verifies
+    // the pointer against the same immutable arena before exposing a lane.
+    if (rawCe && table && table->_bufMask == 3u) {
+        for (unsigned i = 0; i < 2; ++i) {
+            auto &arg = table->_buffers[i];
+            if (!arg.cachedBuf || arg.offset || !arg.cachedBuf->_isArgumentBuffer) continue;
+            NMDrawRecords *records = arg.cachedBuf->_singleIcb;
+            if (!records || !(records.inheritedTypes & MTLIndirectCommandTypeDrawIndexed)) continue;
+            auto arena = table->_buffers[1-i].cachedBuf;
+            if (!arena || arena->_isArgumentBuffer ||
+                ![records nmv2BindIndexArena:(id<MTLBuffer>)arena]) {
+                nm_v2_mtl4_report_cb_error(rawCe->_cmdBuf, NM_V2_ERR_INVALID_ARG,
+                                           @"Indexed ICB requires a stable index arena");
+                return;
+            }
+        }
+    }
     // Validate both streaming slots before mutating either. Any change in
     // identity, inline storage, tensors or masks takes the full binding path.
     if (rawCe && cache->bufMask == 3u && cache->offsetsOnly(table)) {
@@ -2666,12 +2684,39 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (auto records = nm_gpu_records(buffer, NO)) {
+        if (range.location > records.size || range.length > records.size - range.location) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid GPU ICB reset");
+            return;
+        }
+        if (range.length) [self fillBuffer:records.storage
+            range:NSMakeRange(kNMIcbHeaderBytes + range.location * kNMIcbRecordBytes,
+                              range.length * kNMIcbRecordBytes) value:0];
+        return;
+    }
     [nm4_icb(_underlyingCB, buffer, range) resetWithRange:range];
 }
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
                       sourceRange:(NSRange)sourceRange
                       destination:(id<MTLIndirectCommandBuffer>)destination
                  destinationIndex:(NSUInteger)destinationIndex {
+    if (auto gpu = nm_gpu_records(source, NO)) {
+        auto target = nm_gpu_records(destination, YES);
+        if (!target || gpu.storage.device != _device || target.storage.device != _device ||
+            gpu.inheritedTypes != target.inheritedTypes || !gpu.inheritedTypes ||
+            gpu.indexArena != target.indexArena || sourceRange.location > gpu.size ||
+            sourceRange.length > gpu.size - sourceRange.location || destinationIndex > target.size ||
+            sourceRange.length > target.size - destinationIndex ||
+            (gpu == target && NSIntersectionRange(sourceRange,NSMakeRange(destinationIndex,sourceRange.length)).length)) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid GPU ICB copy");
+            return;
+        }
+        if (sourceRange.length) [self copyFromBuffer:gpu.storage
+            sourceOffset:kNMIcbHeaderBytes + sourceRange.location * kNMIcbRecordBytes
+            toBuffer:target.storage destinationOffset:kNMIcbHeaderBytes + destinationIndex * kNMIcbRecordBytes
+            size:sourceRange.length * kNMIcbRecordBytes];
+        return;
+    }
     auto src = nm4_icb(_underlyingCB, source, sourceRange);
     auto dst = nm4_icb(_underlyingCB, destination, NSMakeRange(destinationIndex, sourceRange.length));
     if (!src || !dst) return;
@@ -2679,6 +2724,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"ICB type mismatch");
         return;
     }
+    if (sourceRange.length) dst.cpuAuthored = YES;
     memmove(dst.commands + destinationIndex, src.commands + sourceRange.location,
             sourceRange.length * sizeof(NMCPUCommand));
 }
@@ -2688,6 +2734,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                             withRange:(NSRange)range {
+    if (auto records = nm_gpu_records(indirectCommandBuffer, NO)) {
+        if (range.location > records.size || range.length > records.size - range.location)
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid GPU ICB optimization range");
+        return;
+    }
     // CPU records are already compact and need no GPU preparation.
     (void)nm4_icb(_underlyingCB, indirectCommandBuffer, range);
 }

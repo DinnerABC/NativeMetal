@@ -12421,6 +12421,7 @@ static void nm_v2_register_spi_protocols(void);
     std::atomic<uint64_t> _purgeGen;
     BOOL _backingPurged;
     BOOL _isArgumentBuffer;
+    __weak id _singleIcb; // Non-owning metadata for a standalone ICB argument.
     uint32_t _trackedAnchorId; // IOSurface buffer wrapper tracked in nm_v2_ubwc_anchor_map().
 }
 @property(copy, nullable) NSString *label;
@@ -25587,6 +25588,9 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     NMDrawRecords *records=nm_gpu_records(indirectCommandBuffer, YES);
     uint64_t va=[records isKindOfClass:[NMDrawRecords class]] ? records.storage.gpuAddress : 0;
     [self _writeHandle:va expectedKind:kNMV2ArgBufIcb atIndex:index];
+    if (_argBuffer && !_argOffset && !index && _slotMap.size() == 1 &&
+        _slotMap.count(0) && _slotMap.at(0).kind == kNMV2ArgBufIcb)
+        _argBuffer->_singleIcb = records;
 }
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
