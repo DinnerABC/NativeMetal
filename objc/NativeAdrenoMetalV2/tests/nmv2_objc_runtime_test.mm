@@ -12009,6 +12009,36 @@ static void test_metal4_hot_encoding(id<MTLDevice> dev) {
         [ce endEncoding];
         check_metal4_feedback(dev, cb, bad ? NM_V2_ERR_INVALID_ARG : 0);
     }
+    // Mirror DrawSweep and DispatchSweep. Break each steady state with
+    // an unresolved VA and check that P0 still reaches commit feedback.
+    desc.maxBufferBindCount = 2;
+    auto stream = [dev newBufferWithLength:1024*256 options:MTLResourceStorageModeShared];
+    for (int bad=0; bad<3; ++bad) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        auto args = [dev newArgumentTableWithDescriptor:desc error:nil];
+        auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+        [re setRenderPipelineState:pipeline];
+        [re setArgumentTable:args atStages:MTLRenderStageFragment];
+        for (int i=0; i<1024; ++i) {
+            [re setScissorRect:MTLScissorRect{0,0,1,1}];
+            [args setAddress:(bad == 1 && i == 1023 ? 1 : stream.gpuAddress+256*i) atIndex:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [re endEncoding];
+        if (bad != 1) {
+            auto ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:compute];
+            [ce setArgumentTable:args];
+            for (int i=0; i<64; ++i) {
+                [args setAddress:stream.gpuAddress+256*i atIndex:0];
+                [args setAddress:(bad == 2 && i == 63 ? 1 : stream.gpuAddress+65536+1024*i) atIndex:1];
+                [ce dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            }
+            [ce endEncoding];
+        }
+        check_metal4_feedback(dev, cb, bad ? NM_V2_ERR_INVALID_ARG : 0);
+    }
     puts("PASS: Metal 4 hot draw and dispatch preserve invalidation and P0 errors");
 }
 

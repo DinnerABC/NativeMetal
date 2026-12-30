@@ -625,6 +625,12 @@ struct NMV2MTL4StageCache {
     uint64_t texRid[kNmV2Mtl4MaxTexs] = {};
     uint64_t smpRid[kNmV2Mtl4MaxSmps] = {};
 
+    // Only reconsider offsets when the entire binding set is unchanged.
+    bool offsetsOnly(__unsafe_unretained NMV2MTL4ArgumentTable *t) const {
+        return t && table == t && bufMask && bufMask == t->_bufMask &&
+               texGen == t->_texGen && smpGen == t->_smpGen;
+    }
+
     bool current(__unsafe_unretained NMV2MTL4ArgumentTable *candidate) const {
         return table == candidate && (!candidate || gen == candidate->_gen);
     }
@@ -1207,6 +1213,29 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     if (__builtin_expect(self->_enc && self->_vCache->current(self->_vt) &&
                          (self->_fCache ? self->_fCache->current(self->_ft) : !self->_ft), 1)) return;
     if (!self->_enc && !nm_v2_mtl4_ensure_render_enc(self)) return;
+    // A streaming fragment constant changes address every draw. The
+    // bound slot owns the resource, so these offset updates need no ARC.
+    __unsafe_unretained NMV2RenderCommandEncoder *re = self->_rawEnc;
+    auto *cache = self->_fCache.get();
+    __unsafe_unretained NMV2MTL4ArgumentTable *ft = self->_ft;
+    if (re && !re->_ended && re->_slots && cache && cache->bufMask == 1 &&
+        cache->offsetsOnly(ft) && self->_vCache->current(self->_vt)) {
+        const auto &b = ft->_buffers[0];
+        auto *slots = re->_slots;
+        if (b.cachedBuf && !b.tensor && slots->fragmentBuffers[0] == b.cachedBuf &&
+            !slots->fragmentTransientBuffers[0] && b.offset <= b.cachedBuf->_length) {
+            slots->fragmentOffsets[0] = b.offset;
+            slots->fragmentSizes[0] = b.cachedBuf->_length - b.offset;
+            re->_fsBufMask |= 1u;
+            re->_fsDirtyBufMask |= 1u;
+            re->_fsDirectUboDirtyBufMask |= 1u;
+            cache->bufAddr[0] = b.gpuAddress;
+            cache->bufStride[0] = b.attributeStride;
+            cache->gen = ft->_gen;
+            cache->bufGen = ft->_bufGen;
+            return;
+        }
+    }
     if (self->_vt || self->_vCache->table) {
         nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, self->_vCache.get(), NO);
     }
@@ -1476,9 +1505,14 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     });
 }
 - (void)setScissorRect:(MTLScissorRect)rect {
+    if (_ended) return;
     _savedState.scissors[0] = rect;
     _savedState.scissorCount = 1u;
     _savedState.validMask |= NMV2MTL4RenderSavedState::kScissors;
+    if (__builtin_expect(_enc != nil, 1)) {
+        [_enc setScissorRect:rect];
+        return;
+    }
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setScissorRect:rect];
     });
@@ -1975,6 +2009,29 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
                                                  NMV2MTL4ArgumentTable *table,
                                                  NMV2MTL4StageCache *cache) {
     if (!ce) return;
+    // Validate both streaming slots before mutating either. Any change in
+    // identity, inline storage, tensors or masks takes the full binding path.
+    if (rawCe && cache->bufMask == 3u && cache->offsetsOnly(table)) {
+        auto matches = [&](unsigned i) {
+            const auto &b = table->_buffers[i];
+            return !b.tensor && b.cachedBuf && b.cachedBuf == rawCe->_boundBuffers[i] &&
+                   !rawCe->_boundTransientBuffers[i] && !rawCe->_boundInlineBytes[i] &&
+                   b.offset <= b.cachedBuf->_length;
+        };
+        if (matches(0) && matches(1)) {
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto &b = table->_buffers[i];
+                rawCe->_boundOffsets[i] = b.offset;
+                rawCe->_boundSizes[i] = b.cachedBuf->_length - b.offset;
+                cache->bufAddr[i] = b.gpuAddress;
+            }
+            rawCe->_csBufMask |= 3u;
+            rawCe->_csDirtyBufMask |= 3u;
+            cache->gen = table->_gen;
+            cache->bufGen = table->_bufGen;
+            return;
+        }
+    }
     const BOOL sameTable = (cache->table == table);
     if (!table) {
         if (sameTable && cache->bufMask == 0u &&
