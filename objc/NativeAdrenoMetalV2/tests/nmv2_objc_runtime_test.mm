@@ -11611,6 +11611,30 @@ static void test_metal4_equivalent_map(id<MTLDevice> dev) {
     puts("PASS: Metal 4 equivalent map and sparse descriptor reuse");
 }
 
+static void test_metal4_indirect_pool(id<MTLDevice> dev) {
+    auto a = [dev newCommandAllocator];
+    auto kernel = make_synthetic_ir3_function(dev, @"pool_cs", MTLFunctionTypeKernel);
+    auto pso = [dev newComputePipelineStateWithFunction:kernel error:nil];
+    auto b = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    MTLDispatchThreadsIndirectArguments grid = {{1,1,1}, {1,1,1}};
+    memcpy(b.contents, &grid, sizeof(grid));
+    for (int i = 0; i < 3; ++i) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:a];
+        auto ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:pso];
+        [ce dispatchThreadsWithIndirectBuffer:b.gpuAddress];
+        assert([[(id)a valueForKey:@"_gridCount"] unsignedIntegerValue] == (i ? 1u : 0u));
+        [ce dispatchThreadsWithIndirectBuffer:b.gpuAddress];
+        [ce endEncoding];
+        [a reset];
+        assert(![[(id)a valueForKey:@"_gridCount"] unsignedIntegerValue]);
+        check_metal4_feedback(dev, cb, 0);
+        assert([[(id)a valueForKey:@"_gridCount"] unsignedIntegerValue] == 2);
+    }
+    puts("PASS: Metal 4 indirect grid slots recycle after retirement");
+}
+
 static void test_metal4_hot_encoding(id<MTLDevice> dev) {
     auto pipeline = make_reflected_pipeline(dev,
         make_synthetic_ir3_function(dev, @"hot_vs", MTLFunctionTypeVertex),
@@ -11912,6 +11936,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_command_options, dev);
         NMV2_RUN_TEST(test_metal4_table_limits, dev);
         NMV2_RUN_TEST(test_metal4_equivalent_map, dev);
+        NMV2_RUN_TEST(test_metal4_indirect_pool, dev);
         NMV2_RUN_TEST(test_metal4_hot_encoding, dev);
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);

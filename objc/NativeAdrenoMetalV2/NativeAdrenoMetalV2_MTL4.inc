@@ -265,6 +265,9 @@ struct NM4Arena {
     __strong id<MTLDevice> _device;
     NSString *_label;
     NM4Arena _arena;
+    NMV2Lock _gridLock;
+    NMV2Buffer *_gridFree[8];
+    NSUInteger _gridCount;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTL4CommandAllocatorDescriptor *)descriptor;
 @end
@@ -600,6 +603,7 @@ struct NMV2MTL4SmpBinding {
 
 @class NMV2MTL4CommandBuffer;
 static NM4Arena &nm4_arena(NMV2MTL4CommandBuffer *cb);
+static NMV2MTL4CommandAllocator *nm4_grid_owner(NMV2MTL4CommandBuffer *cb);
 
 // ---------------------------------------------------------------------------
 // NMV2MTL4RenderCommandEncoder
@@ -2219,7 +2223,17 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
         [self _reportIndirectError:NM_V2_ERR_INVALID_ARG message:@"Invalid indirect grid buffer or pipeline"];
         return;
     }
-    NMV2Buffer *copy = (NMV2Buffer *)[_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    auto pool = nm4_grid_owner(_cmdBuf);
+    NMV2Buffer *copy = nil;
+    if (pool) {
+        NMV2_LOCK_RAW(pool->_gridLock) {
+            if (pool->_gridCount) {
+                copy = pool->_gridFree[--pool->_gridCount];
+                pool->_gridFree[pool->_gridCount] = nil;
+            }
+        }
+    }
+    if (!copy) copy = (NMV2Buffer *)[_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     NMV2CommandBuffer *child = (NMV2CommandBuffer *)[parent->_queue commandBuffer];
     auto encoder = [child computeCommandEncoder];
     if (!copy || !copy->_res.cpu_ptr || !encoder) {
@@ -2274,6 +2288,14 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     }
     target = parent->_segments.lastObject;
     [parent->_retainedObjects addObject:child];
+    // Reset can precede retirement. Return only successful, fully retired slots.
+    if (pool) [parent addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        if (finished.error) return;
+        NMV2_LOCK_RAW(pool->_gridLock) {
+            if (pool->_gridCount < std::size(pool->_gridFree))
+                pool->_gridFree[pool->_gridCount++] = copy;
+        }
+    }];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
@@ -2867,6 +2889,9 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue;
 @end
 
+static NMV2MTL4CommandAllocator *nm4_grid_owner(NMV2MTL4CommandBuffer *cb) {
+    return cb ? cb->_allocator : nil;
+}
 static NM4Arena &nm4_arena(NMV2MTL4CommandBuffer *cb) { return cb->_allocator->_arena; }
 
 // ML runs as an ordered CPU/DSP segment. Its completion is guaranteed by
