@@ -117,22 +117,42 @@ static int indexed(id<MTLDevice> dev, id<MTLLibrary> lib) {
     }
     auto out = [dev newBufferWithLength:3*256 options:MTLResourceStorageModeShared];
     CHECK(out.contents && ab);
-    auto queue = [dev newCommandQueue];
-    auto cb = [queue commandBuffer];
+    auto queue = [dev newMTL4CommandQueue];
+    auto cb = [dev newCommandBuffer];
+    auto allocator = [dev newCommandAllocator];
+    auto rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
+    CHECK(queue && cb && allocator && rs);
+    for (id obj in @[ab,out,buffers[0],buffers[1],textures[0],textures[1],tables[0],tables[1]])
+        [rs addAllocation:obj];
+    [rs commit];
+    [queue addResidencySet:rs];
+    auto ad = [MTL4ArgumentTableDescriptor new];
+    ad.maxBufferBindCount = 3;
+    auto args = [dev newArgumentTableWithDescriptor:ad error:&err];
+    CHECK(args);
+    [args setAddress:ab.gpuAddress atIndex:0];
+    [cb beginCommandBufferWithAllocator:allocator];
     auto enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:ps];
-    [enc setBuffer:ab offset:0 atIndex:0];
-    for (int i=0;i<2;++i) {
-        [enc useResource:buffers[i] usage:MTLResourceUsageRead];
-        [enc useResource:textures[i] usage:MTLResourceUsageRead];
-    }
+    [enc setArgumentTable:args];
     for (int j=0;j<3;++j) {
-        [enc setBuffer:out offset:256*j atIndex:1];
-        [enc setVisibleFunctionTable:tables[j&1] atBufferIndex:2];
+        [args setAddress:out.gpuAddress+256*j atIndex:1];
+        [args setResource:tables[j&1].gpuResourceID atBufferIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     }
     [enc endEncoding];
-    CHECK(finish(cb));
+    [cb endCommandBuffer];
+    auto done = dispatch_semaphore_create(0);
+    auto options = [MTL4CommitOptions new];
+    __block NSError *failure = nil;
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        failure = fb.error;
+        dispatch_semaphore_signal(done);
+    }];
+    [queue commit:&cb count:1 options:options];
+    CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15LL*NSEC_PER_SEC)));
+    err = failure;
+    CHECK(!err);
     unsigned errors=0;
     for (unsigned j=0;j<3;++j) for (unsigned i=0;i<64;++i) {
         unsigned x=14+(i&1)*7+((i>>1)&1)*5+i;

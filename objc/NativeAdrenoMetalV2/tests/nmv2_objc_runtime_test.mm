@@ -9114,6 +9114,7 @@ static void test_metal4_p6_shaders(id<MTLDevice> dev) {
 }
 #endif
 
+extern "C" id<MTLBuffer> nm4_test_vft_storage(id);
 static void test_metal4_p6_vft(id<MTLDevice> dev) {
     auto d = [MTLVisibleFunctionTableDescriptor new];
     d.functionCount = 3;
@@ -9127,6 +9128,12 @@ static void test_metal4_p6_vft(id<MTLDevice> dev) {
     assert(![nm_v2_create_host_test_device() functionHandleWithBinaryFunction:f]);
     [a setFunction:h atIndex:2];
     [b setFunction:h atIndex:0];
+    auto slots = (uint32_t *)nm4_test_vft_storage(a).contents;
+    assert(slots[0] == 3 && !slots[1] && !slots[2] && slots[3]);
+    assert(((uint32_t *)nm4_test_vft_storage(b).contents)[1] == slots[3]);
+    [a setFunction:nil atIndex:2];
+    assert(!slots[3]);
+    [a setFunction:h atIndex:2];
     auto ad = [MTLArgumentDescriptor argumentDescriptor];
     ad.dataType = MTLDataTypeVisibleFunctionTable;
     ad.arrayLength = 2;
@@ -9140,6 +9147,20 @@ static void test_metal4_p6_vft(id<MTLDevice> dev) {
     assert(words[0] == a.gpuResourceID._impl && words[1] == b.gpuResourceID._impl);
     [enc setVisibleFunctionTable:nil atIndex:1];
     assert(words[0] == a.gpuResourceID._impl && !words[1]);
+    std::string prior = getenv("NM_V2_TEST_RAYTRACING") ?: "";
+    setenv("NM_V2_TEST_RAYTRACING","1",1);
+    auto ifd = [MTLIntersectionFunctionTableDescriptor new];
+    ifd.functionCount = 2;
+    id<MTLIntersectionFunctionTable> ift = [(id)dev newIntersectionFunctionTableWithDescriptor:ifd];
+    if (prior.empty()) unsetenv("NM_V2_TEST_RAYTRACING");
+    else setenv("NM_V2_TEST_RAYTRACING",prior.c_str(),1);
+    ad.dataType = MTLDataTypeIntersectionFunctionTable;
+    auto ie = [dev newArgumentEncoderWithArguments:@[ad]];
+    [ie setArgumentBuffer:storage offset:16];
+    [ie setIntersectionFunctionTable:ift atIndex:1];
+    assert(ift.gpuResourceID._impl && words[1] == ift.gpuResourceID._impl);
+    [ie setIntersectionFunctionTable:nil atIndex:1];
+    assert(!words[1]);
     auto td = [MTL4ArgumentTableDescriptor new];
     td.maxBufferBindCount = 3;
     auto table = [dev newArgumentTableWithDescriptor:td error:NULL];
@@ -9154,6 +9175,20 @@ static void test_metal4_p6_vft(id<MTLDevice> dev) {
         assert(mask == (i==3 ? 0u : 4u));
     }
     [ce endEncoding];
+    auto texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:16 height:16 mipmapped:NO];
+    texture.usage = MTLTextureUsageRenderTarget;
+    auto rp = [MTL4RenderPassDescriptor new];
+    rp.colorAttachments[0].texture = [dev newTextureWithDescriptor:texture];
+    auto re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re setArgumentTable:table atStages:MTLRenderStageVertex|MTLRenderStageFragment];
+    for (int j=0;j<4;++j) {
+        auto current = j==3 ? nil : pair[j%2];
+        [table setResource:current ? current.gpuResourceID : MTLResourceID{} atBufferIndex:2];
+        nm_v2_test_mtl4_flush_render_args(re);
+        assert(nm_v2_test_mtl4_fragment_bindings(re,2,current ? nm4_test_vft_storage(current) : nil,0,nil,nil));
+    }
+    [re endEncoding];
     [cb endCommandBuffer];
     puts("PASS: Metal 4 Tier 2 VFT array, clear, binary handle and table switch");
 }

@@ -4501,6 +4501,10 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
 @end
 
 #if defined(NM_V2_HOST_TEST)
+extern "C" id<MTLBuffer> nm4_test_vft_storage(id table) {
+    return ((NMV2VisibleFunctionTable *)table)->_storage;
+}
+
 extern "C" bool nm4_test_matches_private(id<MTLBuffer> dst, NSUInteger offset, NSData *expected) {
     auto *buffer = (NMV2Buffer *)dst;
     return nm_v2_mtl4_valid_span(buffer, offset, expected.length) && buffer->_res.cpu_ptr &&
