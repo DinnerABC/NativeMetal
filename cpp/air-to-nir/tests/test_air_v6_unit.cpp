@@ -952,6 +952,48 @@ bool test_p2_unknown_atomic_reject(struct ir3_compiler *ir3) {
     return true;
 }
 
+bool test_p6_atomic64(struct ir3_compiler *ir3) {
+    for (unsigned opcode : {1u,4u}) {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tp_dev = mb.t_ptr(ti64, 1);
+
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev});
+
+        const uint32_t fidx = mb.add_func("atomic64_cs", fn_t, false);
+        const uint32_t c1 = mb.add_const_int(ti64, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst ca{}; ca.kind = InstKind::AtomicRmw; ca.type_id = ti64;
+        ca.opcode = opcode;
+        ca.operands = {args[0], c1};
+        mb.emit(fidx, 0, ca);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "atomic64_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+
+        };
+        LoweringOptions opts;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != (opcode == 1 ? NM_AIR_OK : NM_AIR_ERR_UNSUPPORTED_OPCODE) ||
+            (opcode == 4 && res.error_detail.find("NAND") == std::string::npos)) {
+            std::fprintf(stderr, "[FAIL] atomic64 opcode %u: %s\n", opcode, res.error_detail.c_str());
+            return false;
+        }
+    }
+    std::puts("[PASS] P6 i64 atomic add compiled and NAND rejected");
+    return true;
+}
+
 // 10. v8 (#403): half4 VS input & output widened to 32-bit full regs (zero half==1, zero gl_Position collision),
 //     flat half4 FS input loads 32-bit flat.b + cov.f32f16, and unmatched generated(...) tag fails link!
 bool test_v8_half_vs_io_and_flat_fs(struct ir3_compiler *ir3) {
@@ -8851,6 +8893,7 @@ int main() {
     if (!test_b1_p0_7_narrow_fb_fetch(ir3)) ++failures;
     if (!test_b1_p0_8_irreducible_scc(ir3)) ++failures;
     if (!test_b2_p0_2_cs_dp_no_wgid(ir3)) ++failures;
+    if (!test_p6_atomic64(ir3)) ++failures;
     if (!test_p2_unknown_atomic_reject(ir3)) ++failures;
     if (!test_v8_half_vs_io_and_flat_fs(ir3)) ++failures;
     if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;

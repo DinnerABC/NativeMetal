@@ -9057,6 +9057,63 @@ static void test_metal4_binary_archive(id<MTLDevice> dev) {
     printf("PASS: Metal 4 binary archive independent descriptors, miss and corruption\n");
 }
 
+#if !defined(NM_V2_NO_AIR_COMPILER)
+static void test_metal4_p6_shaders(id<MTLDevice> dev) {
+    NSError *e = nil;
+    auto lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(getenv("NM_P6_LIB"))] error:&e];
+    assert(lib);
+    for (NSString *name in @[@"count64", @"mat16", @"mat32"]) {
+        auto ps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
+        if (!ps) NSLog(@"P6 %@ %@",name,e);
+        assert(ps);
+    }
+    auto c = p5aCompiler(dev);
+    auto link = [MTL4PipelineStageDynamicLinkingDescriptor new];
+    auto functions = [NSMutableArray new];
+    for (NSString *name in @[@"plus", @"triple"]) {
+        auto bd = [MTL4BinaryFunctionDescriptor new];
+        bd.name = name;
+        bd.functionDescriptor = p5aFunction(lib, name);
+        auto f = [c newBinaryFunctionWithDescriptor:bd compilerTaskOptions:nil error:&e];
+        assert(f && [dev functionHandleWithBinaryFunction:f]);
+        [functions addObject:f];
+    }
+    link.binaryLinkedFunctions = functions;
+    auto cp = [MTL4ComputePipelineDescriptor new];
+    cp.computeFunctionDescriptor = p5aFunction(lib, @"indexed");
+    auto ps = [c newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:link compilerTaskOptions:nil error:&e];
+    if (!ps) NSLog(@"P6 indexed %@", e);
+    assert(ps);
+    auto batch = p5aCompiler(dev);
+    auto url = p5aURL();
+    auto variant = ^MTL4ComputePipelineDescriptor *(uint32_t i) {
+        auto fd = [MTL4SpecializedFunctionDescriptor new];
+        fd.functionDescriptor = p5aFunction(lib, @"batch");
+        auto fc = [MTLFunctionConstantValues new];
+        [fc setConstantValue:&i type:MTLDataTypeUInt atIndex:0];
+        fd.constantValues = fc;
+        auto pd = [MTL4ComputePipelineDescriptor new];
+        pd.computeFunctionDescriptor = fd;
+        return pd;
+    };
+    dispatch_apply(32, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            assert([batch newComputePipelineStateWithDescriptor:variant(i) compilerTaskOptions:nil error:NULL]);
+        }
+    });
+    assert([batch.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:&e]);
+    auto archive = [dev newArchiveWithURL:url error:&e];
+    assert(archive && ![archive newComputePipelineStateWithDescriptor:variant(32) error:NULL]);
+    dispatch_apply(32, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            assert([archive newComputePipelineStateWithDescriptor:variant(i) error:NULL]);
+        }
+    });
+    assert([NSFileManager.defaultManager removeItemAtURL:url error:NULL]);
+    puts("PASS: Metal 4 IR3 atomic64, matrix, indexed VFT and concurrent 32 PSO archive");
+}
+#endif
+
 static void test_metal4_p6_vft(id<MTLDevice> dev) {
     auto d = [MTLVisibleFunctionTableDescriptor new];
     d.functionCount = 3;
@@ -12561,6 +12618,9 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_binary_script, dev);
         NMV2_RUN_TEST(test_metal4_binary_archive, dev);
+#if !defined(NM_V2_NO_AIR_COMPILER)
+        NMV2_RUN_TEST(test_metal4_p6_shaders, dev);
+#endif
         NMV2_RUN_TEST(test_metal4_p6_vft, dev);
         NMV2_RUN_TEST(test_metal4_p6_archive_batch, dev);
         NMV2_RUN_TEST(test_metal4_archive_order, dev);

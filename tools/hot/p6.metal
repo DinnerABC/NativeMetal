@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+// Metal 4 exposes ulong max/min, but no ulong fetch_add. Each ticket
+// contributes the same 64-bit delta. Publish the cumulative sum atomically.
+kernel void count64(device atomic_uint *tickets [[buffer(0)]],
+                    device atomic_ulong *counter [[buffer(1)]]) {
+    uint ticket = atomic_fetch_add_explicit(tickets, 1u, memory_order_relaxed);
+    atomic_max_explicit(counter, (ulong(ticket)+1) * 0x100000001ul, memory_order_relaxed);
+}
+
+template<class T> inline void p6matrix(device T *data) {
+    simdgroup_matrix<T,8,8> a,b,c,d;
+    simdgroup_load(a,data,8);
+    simdgroup_load(b,data+64,8);
+    simdgroup_load(c,data+128,8);
+    simdgroup_multiply_accumulate(d,a,b,c);
+    simdgroup_store(d,data+192,8);
+}
+kernel void mat16(device half *p [[buffer(0)]]) { p6matrix(p); }
+kernel void mat32(device float *p [[buffer(0)]]) { p6matrix(p); }
+
+constant uint variant [[function_constant(0)]];
+kernel void batch(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = i * 17 + variant;
+}
+
+[[visible]] uint plus(uint x) { return x + 13; }
+[[visible]] uint triple(uint x) { return x * 3; }
+using Op = uint(uint);
+struct Resources {
+    array<texture2d<uint,access::read>,2> tex [[id(0)]];
+    array<device uint *,2> buf [[id(2)]];
+};
+kernel void indexed(constant Resources &r [[buffer(0)]], device uint *out [[buffer(1)]],
+                    visible_function_table<Op> f [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint x = r.tex[i&1].read(uint2(0)).x + r.buf[(i>>1)&1][0] + i;
+    out[i] = f[(i>>2)&1](x);
+}
