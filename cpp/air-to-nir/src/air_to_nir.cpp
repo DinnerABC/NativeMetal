@@ -9561,7 +9561,10 @@ private:
             return true;
         }
         if (starts_with(op, "air.normalize.") && a0()) {
-            nir_def *inv_len = nir_frsq(&b_, nir_fdot(&b_, a0(), a0()));
+            nir_def *len2 = nir_fdot(&b_, a0(), a0());
+            nir_def *zero = nir_imm_floatN_t(&b_, 0.0, len2->bit_size);
+            nir_def *pos = nir_flt(&b_, zero, len2);
+            nir_def *inv_len = nir_bcsel(&b_, pos, nir_frsq(&b_, len2), zero);
             out.ssa = nir_fmul(&b_, a0(), inv_len);
             return true;
         }
@@ -9795,8 +9798,15 @@ private:
                     }
                 }
             }
-            nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
-            nir_def *is_neg = nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs));
+            nir_def *zero = nir_imm_floatN_t(&b_, 0.0, bs);
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *abs_x = nir_fabs(&b_, x);
+            nir_def *pos = nir_flt(&b_, zero, abs_x);
+            nir_def *safe_ax = nir_bcsel(&b_, pos, abs_x, one);
+            nir_def *exp_mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, safe_ax)));
+            nir_def *zero_res = nir_bcsel(&b_, nir_feq(&b_, y, zero), one, zero);
+            nir_def *mag = nir_bcsel(&b_, pos, exp_mag, zero_res);
+            nir_def *is_neg = nir_flt(&b_, x, zero);
             nir_def *is_int = nir_feq(&b_, y, nir_ftrunc(&b_, y));
             nir_def *half_y = nir_fmul(&b_, y, nir_imm_floatN_t(&b_, 0.5, bs));
             nir_def *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
