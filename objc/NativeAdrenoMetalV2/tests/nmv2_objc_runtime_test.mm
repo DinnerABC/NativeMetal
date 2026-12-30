@@ -11955,6 +11955,27 @@ static void test_metal4_ml_heap_feedback(id<MTLDevice> dev) {
     puts("PASS: Metal 4 ML private scratch, exhausted, foreign and placement heap feedback");
 }
 
+static void test_metal4_p7_counter(id<MTLDevice> dev) {
+    auto desc = [MTL4CounterHeapDescriptor new];
+    desc.type = MTL4CounterHeapTypeTimestamp;
+    desc.count = 18;
+    auto heap = [dev newCounterHeapWithDescriptor:desc error:nil];
+    id<MTLBuffer> ticks = [(id)heap valueForKey:@"_ticks"];
+    auto words = (uint64_t *)ticks.contents;
+    for (uint64_t i = 0; i < 16; ++i) words[i+1] = UINT64_MAX - i * 0x100010001ULL;
+    auto dst = [dev newBufferWithLength:144 options:MTLResourceStorageModePrivate];
+    for (int bad = 0; bad < 2; ++bad) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        [cb resolveCounterHeap:heap withRange:NSMakeRange(1,16)
+                    intoBuffer:MTL4BufferRange{dst.gpuAddress + (bad ? 1u : 8u),128}
+                     waitFence:nil updateFence:[dev newFence]];
+        check_metal4_feedback(dev, cb, bad ? NM_V2_ERR_INVALID_ARG : 0);
+        assert(nm4_test_matches_private(dst, 8, [heap resolveCounterRange:NSMakeRange(1,16)]));
+    }
+    puts("PASS: Metal 4 P7 private counter shader arithmetic, overflow and alignment");
+}
+
 static void test_metal4_counter_batch(id<MTLDevice> dev) {
     auto desc = [MTL4CounterHeapDescriptor new];
     desc.type = MTL4CounterHeapTypeTimestamp;
@@ -12683,6 +12704,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_p6_tensor_bindings, dev);
         NMV2_RUN_TEST(test_metal4_ml_dynamic_slots, dev);
         NMV2_RUN_TEST(test_metal4_ml_heap_feedback, dev);
+        NMV2_RUN_TEST(test_metal4_p7_counter, dev);
         NMV2_RUN_TEST(test_metal4_counter_batch, dev);
         NMV2_RUN_TEST(test_metal4_private_counters, dev);
         NMV2_RUN_TEST(test_metal4_residency_snapshot, dev);

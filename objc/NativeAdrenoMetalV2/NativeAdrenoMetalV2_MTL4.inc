@@ -514,10 +514,46 @@ struct NMV2MTL4SmpBinding {
 // NMV2MTL4CounterHeap
 // ---------------------------------------------------------------------------
 
+// Long division in base 2^16 avoids backend-dependent 64-bit division.
+// Multiply the quotient modulo 2^64, including the carry from the remainder.
+#define NM4_SCALE_BODY \
+    uint a = (t.y % 12u) * 65536u + (t.x >> 16); \
+    uint b = (a % 12u) * 65536u + (t.x & 65535u); \
+    uint q = ((a / 12u) << 16) | (b / 12u); \
+    uint lo = (q & 65535u) * 625u + (b % 12u) * 625u / 12u; \
+    uint mid = (q >> 16) * 625u + (lo >> 16); \
+    return uint2((lo & 65535u) | (mid << 16), (t.y / 12u) * 625u + (mid >> 16));
+#if NM_V2_HOST_TEST
+static uint64_t nm4_mock_scale(uint64_t ticks) {
+    struct uint2 { uint32_t x, y; uint2(uint32_t lo, uint32_t hi) : x(lo), y(hi) {} };
+    auto convert = [](uint2 t) -> uint2 { NM4_SCALE_BODY };
+    auto result = convert(uint2{(uint32_t)ticks, (uint32_t)(ticks >> 32)});
+    return result.x | ((uint64_t)result.y << 32);
+}
+#else
+#define NM4_MSL_TEXT_(...) #__VA_ARGS__
+#define NM4_MSL_TEXT(...) NM4_MSL_TEXT_(__VA_ARGS__)
+static const char nm4CounterSource[] = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+inline uint2 nm4_ticks(uint2 t) { )MSL" NM4_MSL_TEXT(NM4_SCALE_BODY) R"MSL( }
+kernel void nm4_scale(device const uint2 *ticks [[buffer(0)]],
+                      device uint2 *ns [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    uint2 t = ticks[i];
+    ns[i] = nm4_ticks(t);
+}
+)MSL";
+#undef NM4_MSL_TEXT
+#undef NM4_MSL_TEXT_
+#endif
+#undef NM4_SCALE_BODY
+
 @interface NMV2MTL4CounterHeap : NMV2Object <MTL4CounterHeap> {
 @public
     __strong id<MTLDevice> _device;
     NSString *_label;
+    id<MTLComputePipelineState> _scale;
     MTL4CounterHeapType _type;
     NSUInteger _count;
     os_unfair_lock _lock;
@@ -3266,63 +3302,55 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter wait failed");
         return;
     }
-    // Plain shared memory can receive converted values at retirement, avoiding
-    // a staging allocation and a second GPU segment. Preserve CPU lease and
-    // cache tracking. Fenced, imported and private destinations use the GPU.
-    NMV2PhysRange span{};
-    if (!fenceToWait && !fenceToUpdate && dst.storageMode == MTLStorageModeShared &&
-        !dst->_heap && !dst->_iosurface && !dst->_isHostImport && !dst->_noCopyRoot &&
-        !dst->_noCopyPtr && dst->_res.cpu_ptr && !((uintptr_t)dst->_res.cpu_ptr & 7)) {
-        const BOOL hasSpan = nm_v2_buffer_sub_phys_range(dst, off, bytes, &span);
-        nm_v2_latch_buffer_gpu_written(dst);
-        BOOL ok = [cb _appendDeferredCpuBlitToRootToken:nm_v2_buffer_root_token(dst)
-            iosurfaceId:0 srcPhysRange:nullptr dstPhysRange:(hasSpan ? &span : nullptr) readShadowRoots:nil writeShadowRoots:nil
-            block:^BOOL(NMV2DeviceState *st, uint64_t lease, NSError **err) {
-                std::vector<NMV2PhysRange> ranges;
-                if (hasSpan) ranges.push_back(span);
-                std::vector<NmV2ResourceInfo> tokens{dst->_res};
-                NMV2DirectRootCpuScope scope{};
-                int32_t prep = [st _beginDirectCpuCacheScopeForRanges:ranges extraTokens:tokens
-                    skipLeaseId:lease isCpuWrite:YES doPrepareCpuRead:YES outScope:&scope outHasAlias:nullptr];
-                if (prep != NM_V2_OK) {
-                    if (err) *err = nm_make_error(prep, @"Counter destination synchronization failed");
-                    return NO;
-                }
-                BOOL converted = [heap convert:range into:(uint64_t *)((uint8_t *)dst->_res.cpu_ptr + off)];
-                if (hasSpan) [st _invalidateShadowRootsOverlappingRange:span];
-                [st _endDirectCpuCacheScope:scope writeRanges:ranges writeExtraTokens:tokens];
-                if (!converted && err) *err = nm_make_error(NM_V2_ERR_BACKEND, @"Counter conversion failed");
-                return converted;
-            }];
-        if (!ok) nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter destination unavailable");
-        return;
-    }
-    auto *stage = (NMV2Buffer *)[_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-    // Seal the sampling batch and wait for its retirement before scaling.
-    // Each resolve owns a snapshot, even if the next batch rewrites the heap.
-    if (!stage || !stage->_res.cpu_ptr || ![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t, NSError **err) {
-        auto &r = stage->_res;
-        if (![heap convert:range into:(uint64_t *)r.cpu_ptr] ||
-            nm_v2_resource_mark_cpu_written(st->_dev, r.token_id, r.token_generation,
-                                            r.token_kind, r.token_flags) != NM_V2_OK) {
-            if (err) *err = nm_make_error(NM_V2_ERR_BACKEND, @"GPU timestamp conversion failed");
-            return NO;
-        }
-        return YES;
-    }]) {
-        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter staging failed");
-        return;
-    }
-    if (!cb->_batch) {
-        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter blit unavailable");
-        return;
-    }
-    nm4_copy_validated_buffers(cb, stage, 0, dst, off, bytes);
 #if NM_V2_HOST_TEST
+    // Mock command streams retire NOPs. Emulate only the shader at retirement,
+    // with a separate implementation from the CPU query oracle.
     if (![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **) {
-        if (dst->_res.cpu_ptr) memcpy((uint8_t *)dst->_res.cpu_ptr + off, stage->_res.cpu_ptr, bytes);
+        if (!dst->_res.cpu_ptr) return NO;
+        auto src = (const uint64_t *)heap->_ticks->_res.cpu_ptr + range.location;
+        auto out = (uint64_t *)((uint8_t *)dst->_res.cpu_ptr + off);
+        for (NSUInteger i = 0; i < range.length; ++i)
+            out[i] = nm4_mock_scale(src[i]);
         return YES;
-    }]) nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Mock copy failed");
+    }]) nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter mock failed");
+    (void)bytes;
+#else
+    NSError *error = nil;
+    id<MTLComputePipelineState> scale;
+    @synchronized (heap) {
+        if (!heap->_scale) {
+            auto lib = [_device newLibraryWithSource:@(nm4CounterSource) options:nil error:&error];
+            auto fn = [lib newFunctionWithName:@"nm4_scale"];
+            if (fn) heap->_scale = [_device newComputePipelineStateWithFunction:fn error:&error];
+        }
+        scale = heap->_scale;
+    }
+    // Keep the public blit fence scope. Full barriers bridge CP timestamp
+    // writes to shader loads and publish shader stores to all later stages.
+    if (!scale || !cb->_batch || nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, error.localizedDescription ?: @"Counter pipeline unavailable");
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = [(id<MTLCommandBuffer>)cb computeCommandEncoder];
+    if (!enc) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter dispatch unavailable");
+        return;
+    }
+    [enc setComputePipelineState:scale];
+    [enc setBuffer:(id<MTLBuffer>)heap->_ticks offset:range.location * 8 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)dst offset:off atIndex:1];
+    // Exact grid even on devices without nonuniform threadgroups.
+    NSUInteger width = 1;
+    while (width < 64 && width * 2 <= scale.maxTotalThreadsPerThreadgroup &&
+           range.length % (width * 2) == 0) width *= 2;
+    [enc dispatchThreadgroups:MTLSizeMake(bytes / 8 / width, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    [enc endEncoding];
+    cb->_batchTimestampStorage = nil;
+    if (nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter publication failed");
+        return;
+    }
 #endif
     if (fenceToUpdate && !nm_v2_mtl4_emit_fence_sync(cb, fenceToUpdate, YES, MTLStageBlit, NM_V2_STAGE_BLIT))
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter signal failed");
