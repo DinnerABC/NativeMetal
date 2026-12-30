@@ -2169,8 +2169,6 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
         return;
     }
     target = parent->_segments.lastObject;
-    for (NSArray *allocations in parent->_residencySnapshots)
-        nm_v2_apply_residency_allocs_to_batch(target->_batch, allocations);
     [parent->_retainedObjects addObject:child];
 }
 

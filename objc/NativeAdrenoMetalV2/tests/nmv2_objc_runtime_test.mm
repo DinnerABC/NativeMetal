@@ -11352,6 +11352,37 @@ static void test_serial_declared_buffer_dependencies(id<MTLDevice> dev) {
 
 
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+extern "C" void nm_v2_test_fail_next_residency();
+
+static void check_metal4_feedback(id<MTLDevice> dev, id<MTL4CommandBuffer> cb, NSInteger expected) {
+    assert(nm_v2_test_mtl4_cb_error_code(cb) == expected);
+    [cb endCommandBuffer];
+    auto q = [dev newMTL4CommandQueue];
+    auto opts = [MTL4CommitOptions new];
+    auto done = dispatch_semaphore_create(0);
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        assert((fb.error != nil) == (expected != 0) && fb.error.code == expected);
+        dispatch_semaphore_signal(done);
+    }];
+    const id<MTL4CommandBuffer> batch[] = {cb};
+    [q commit:batch count:1 options:opts];
+    assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)));
+}
+
+static void test_metal4_residency_feedback(id<MTLDevice> dev) {
+    auto rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    [rs addAllocation:[dev newBufferWithLength:256 options:MTLResourceStorageModeShared]];
+    [rs commit];
+    for (bool fail : {false, true}) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        if (fail) nm_v2_test_fail_next_residency();
+        [cb useResidencySet:rs];
+        check_metal4_feedback(dev, cb, fail ? NM_V2_ERR_INVALID_ARG : 0);
+    }
+    printf("PASS: Metal 4 residency feedback\n");
+}
+
 static void test_metal4_totk_fixes(id<MTLDevice> dev) {
     // 1. A740 uncompressed linear texture alignment must allow 128B offset/pitch views
     //    for 8B/16B formats (e.g. RGBA16Float / RGBA32Float) without falling back to private.
@@ -11470,6 +11501,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_sdpa_elem_and_attachment_map, dev);
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
+        NMV2_RUN_TEST(test_metal4_residency_feedback, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);

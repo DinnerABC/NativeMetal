@@ -27852,7 +27852,13 @@ static void nm_v2_ws_drain_pending_submits(void) {
     }
 }
 
-static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+#if defined(NM_V2_HOST_TEST)
+static thread_local bool failNextResidency;
+extern "C" void nm_v2_test_fail_next_residency() { failNextResidency = true; }
+#endif
+
+static void nm_v2_apply_residency_allocs_to_batch(NMV2CommandBuffer *cb,
+                                                  NmV2CommandBatch *batch,
                                                   NSArray<id<MTLAllocation>> *allocs) {
     if (!batch || !allocs || allocs.count == 0) return;
     NmV2UseResourceItem stackItems[64];
@@ -27899,8 +27905,16 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
     }
     const uint32_t total = heapItems.empty() ? stackCount : (uint32_t)heapItems.size();
     if (total > 0u) {
-        (void)nm_v2_batch_use_resources_batch(
+#if defined(NM_V2_HOST_TEST)
+        if (std::exchange(failNextResidency, false)) batch = nullptr;
+#endif
+        const int32_t rc = nm_v2_batch_use_resources_batch(
             batch, heapItems.empty() ? stackItems : heapItems.data(), total);
+        if (__builtin_expect(rc != NM_V2_OK, 0)) {
+            NMV2_LOCK(cb) {
+                if (!cb->_error) cb->_error = nm_make_error(rc, @"Residency batch registration failed");
+            }
+        }
     }
 }
 
@@ -28097,9 +28111,9 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             }
         }
     }
-    if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
+    if (_batch) nm_v2_apply_residency_allocs_to_batch(self, _batch, allocs);
     for (NMV2CmdSegment *seg in _segments) {
-        if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(seg->_batch, allocs);
+        if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(self, seg->_batch, allocs);
     }
     NMV2_LOCK(self) {
         if (!_residencySnapshots) _residencySnapshots = [[NSMutableArray alloc] init];
@@ -28506,6 +28520,9 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         }
         return NO;
     }
+    // Each new batch owns independent leases, including deferred ICB batches.
+    for (NSArray *allocations in _residencySnapshots)
+        nm_v2_apply_residency_allocs_to_batch(self, fresh, allocations);
     NMV2CmdSegment *seg = [[NMV2CmdSegment alloc] init];
     seg->_kind = kNMV2SegGpuBatch;
     NMV2_LOCK(self) {
@@ -42944,8 +42961,6 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
             return;
         }
         target = parent->_segments.lastObject;
-        for (NSArray *allocations in parent->_residencySnapshots)
-            nm_v2_apply_residency_allocs_to_batch(target->_batch, allocations);
         [parent->_retainedObjects addObject:child];
         _hasDrawnInPass = YES;
         _cmdBuf->_hasGpuCommands = YES;
