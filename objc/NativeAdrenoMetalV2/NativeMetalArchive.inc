@@ -35,12 +35,20 @@ static NSDictionary *nm_binary_entry(NMV2Function *fn, NSString *name, NSUIntege
     return @{@"descriptor":meta, @"air":air};
 }
 
+// Include specialization, link symbol, AIR digest and options. A plain name
+// remains a valid legacy key, but is not unique across specializations.
+static NSString *nm_binary_key(NSDictionary *entry) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:entry[@"descriptor"]
+        options:NSJSONWritingSortedKeys error:NULL];
+    return [@"variant:" stringByAppendingString:nm_archive_digest(json)];
+}
+
 static bool nm_binary_valid(NSString *key, id entry) {
     if (![entry isKindOfClass:NSDictionary.class]) return false;
     NSDictionary *d = entry[@"descriptor"];
     NSData *air = entry[@"air"];
     if (![d isKindOfClass:NSDictionary.class] || ![air isKindOfClass:NSData.class] ||
-        ![d[@"name"] isEqual:key] || !key.length || ![d[@"symbol"] isKindOfClass:NSString.class] ||
+        ![d[@"name"] isKindOfClass:NSString.class] || ![d[@"name"] length] || ![d[@"symbol"] isKindOfClass:NSString.class] ||
         ![d[@"symbol"] length] || ![d[@"airSHA256"] isEqual:nm_archive_digest(air)]) return false;
     for (NSString *field in @[@"options", @"type", @"stitched", @"specialized"])
         if (![d[field] isKindOfClass:NSNumber.class]) return false;
@@ -48,6 +56,7 @@ static bool nm_binary_valid(NSString *key, id entry) {
     for (NSString *field in @[@"code", @"constants"])
         if (![d[field] isKindOfClass:NSString.class] ||
             [[NSData alloc] initWithBase64EncodedString:d[field] options:0].length != 32) return false;
+    if (![d[@"name"] isEqual:key] && ![nm_binary_key(entry) isEqual:key]) return false;
     return (air.length || [d[@"stitched"] boolValue]) &&
         ([d[@"type"] isEqual:@(MTLFunctionTypeVisible)] || [d[@"type"] isEqual:@(MTLFunctionTypeIntersection)]);
 }
@@ -129,8 +138,9 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
 }
 - (void)recordBinary:(NMV2MTL4BinaryFunction *)binary {
     if (!_descriptors && !_binaries) return;
+    NSString *key = nm_binary_key(binary->_entry);
     std::lock_guard<std::mutex> guard(_capture);
-    _functions[binary.name] = binary->_entry;
+    _functions[key] = binary->_entry;
 }
 - (void)record:(NMArchiveScope *)scope descriptor:(NSDictionary *)descriptor {
     if (!scope->pipeline) return;
@@ -173,21 +183,30 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
     return NO;
 }
 - (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError **)error {
-    std::lock_guard<std::mutex> guard(_capture);
-    if (!_descriptors || (!_pipelines.count && !_functions.count)) {
-        if (error) *error = nm_v2_archive_unavailable(@"Pipeline script needs CaptureDescriptors and a nonempty dataset");
-        return nil;
+    NSDictionary *pipelines, *entries;
+    {
+        std::lock_guard<std::mutex> guard(_capture);
+        if (!_descriptors || (!_pipelines.count && !_functions.count)) {
+            if (error) *error = nm_v2_archive_unavailable(@"Pipeline script needs CaptureDescriptors and a nonempty dataset");
+            return nil;
+        }
+        pipelines = [_pipelines copy];
+        entries = [_functions copy];
     }
     NSMutableDictionary *functions = [NSMutableDictionary new];
-    for (NSString *key in _functions) functions[key] = _functions[key][@"descriptor"];
+    for (NSString *key in [entries.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *meta = entries[key][@"descriptor"];
+        NSString *name = meta[@"name"];
+        functions[functions[name] ? key : name] = meta;
+    }
     return [NSJSONSerialization dataWithJSONObject:@{@"format":@"NativeMetal-Pipelines-1",
-        @"pipelines":_pipelines, @"binaryFunctions":functions}
+        @"pipelines":pipelines, @"binaryFunctions":functions}
         options:NSJSONWritingSortedKeys error:error];
 }
 @end
 
 @interface NMV2MTL4Archive : NMV2Object <MTL4Archive> {
-    NSDictionary *_data;
+    NSDictionary *_data, *_byName, *_variants;
     id<MTL4Compiler> _compiler;
 }
 - (NSDictionary *)shaderTableForDevice:(id<MTLDevice>)device;
@@ -222,8 +241,16 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
         if (![key hasPrefix:@"cs:"] && ![key hasPrefix:@"gr:"]) return nil;
         if (![info isEqual:@YES] && ![info isKindOfClass:NSDictionary.class]) return nil;
     }
-    for (NSString *key in data[@"functions"])
-        if (!nm_binary_valid(key, data[@"functions"][key])) return nil;
+    NSMutableDictionary *byName = [NSMutableDictionary new], *variants = [NSMutableDictionary new];
+    for (NSString *key in data[@"functions"]) {
+        NSDictionary *entry = data[@"functions"][key];
+        if (!nm_binary_valid(key, entry)) return nil;
+        NSString *name = entry[@"descriptor"][@"name"];
+        byName[name] = byName[name] ? (id)NSNull.null : entry;
+        variants[nm_binary_key(entry)] = entry;
+    }
+    _byName = [byName copy];
+    _variants = [variants copy];
     for (NSString *key in data[@"shaders"]) {
         NSData *blob = data[@"shaders"][key];
         if (key.length != 64 || ![blob isKindOfClass:[NSData class]] || blob.length < 128) return nil;
@@ -257,7 +284,13 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
     NSString *key = d.name;
     if (!key.length && [d.functionDescriptor isKindOfClass:MTL4LibraryFunctionDescriptor.class])
         key = ((MTL4LibraryFunctionDescriptor *)d.functionDescriptor).name;
-    NSDictionary *entry = key.length ? _data[@"functions"][key] : nil;
+    id entry = key.length ? _byName[key] : nil;
+    if (entry == NSNull.null) {
+        auto candidate = nm_binary_function(_compiler.device, d, nil, error);
+        if (!candidate) return nil; // Ambiguous name-only requests must miss.
+        if ([candidate->_entry isEqual:_variants[nm_binary_key(candidate->_entry)]]) return candidate;
+        entry = nil;
+    }
     if (!entry) {
         if (error) *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound, @"Binary function archive miss");
         return nil;

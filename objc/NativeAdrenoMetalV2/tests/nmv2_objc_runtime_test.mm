@@ -9057,6 +9057,40 @@ static void test_metal4_binary_archive(id<MTLDevice> dev) {
     printf("PASS: Metal 4 binary archive independent descriptors, miss and corruption\n");
 }
 
+static void test_metal4_p6_archive_batch(id<MTLDevice> dev) {
+    auto c = p5aCompiler(dev);
+    auto url = p5aURL();
+    dispatch_apply(64, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            assert([c newBinaryFunctionWithDescriptor:p5aBinary(dev, i+1) compilerTaskOptions:nil error:NULL]);
+        }
+    });
+    assert([c.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:NULL]);
+    auto archive = [dev newArchiveWithURL:url error:NULL];
+    assert(archive);
+    auto ambiguous = [MTL4BinaryFunctionDescriptor new];
+    ambiguous.name = @"binary";
+    assert(![archive newBinaryFunctionWithDescriptor:ambiguous error:NULL]);
+    dispatch_apply(256, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            auto d = p5aBinary(dev, i%64+1);
+            assert([archive newBinaryFunctionWithDescriptor:d error:NULL]);
+            auto opts = [MTL4CompilerTaskOptions new];
+            opts.lookupArchives = @[archive];
+            assert([c newBinaryFunctionWithDescriptor:d compilerTaskOptions:opts error:NULL]);
+        }
+    });
+    assert(![archive newBinaryFunctionWithDescriptor:p5aBinary(dev, 99) error:NULL]);
+    auto data = [NSData dataWithContentsOfURL:url];
+    for (NSUInteger len : {NSUInteger(0), NSUInteger(32), data.length-1}) {
+        NSError *error = nil;
+        assert([[data subdataWithRange:NSMakeRange(0,len)] writeToURL:url atomically:YES]);
+        assert(![dev newArchiveWithURL:url error:&error] && error);
+    }
+    assert([NSFileManager.defaultManager removeItemAtURL:url error:NULL]);
+    puts("PASS: Metal 4 archive 64 same-name variants, 256 parallel lookups, truncation");
+}
+
 static void test_metal4_archive_order(id<MTLDevice> dev) {
     NSMutableArray *archives = [NSMutableArray new];
     for (int seed = 1; seed <= 2; ++seed) {
@@ -12475,6 +12509,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_binary_script, dev);
         NMV2_RUN_TEST(test_metal4_binary_archive, dev);
+        NMV2_RUN_TEST(test_metal4_p6_archive_batch, dev);
         NMV2_RUN_TEST(test_metal4_archive_order, dev);
         NMV2_RUN_TEST(test_metal4_stitched_resolution, dev);
         NMV2_RUN_TEST(test_metal4_dynamic_archive, dev);
