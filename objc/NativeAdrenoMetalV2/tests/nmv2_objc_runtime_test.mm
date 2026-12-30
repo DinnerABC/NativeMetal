@@ -12084,6 +12084,59 @@ static void test_metal4_icb(id<MTLDevice> dev) {
     puts("PASS: Metal 4 inherited ICB management, direct and shared range execution");
 }
 
+static void test_metal4_rate_reuse(id<MTLDevice> dev) {
+    const char *prev = getenv("NM_V2_TEST_ENCODERS");
+    std::string saved = prev ? prev : "";
+    setenv("NM_V2_TEST_ENCODERS", "1", 1);
+    float rates[] = {1,1};
+    auto layer = [[MTLRasterizationRateLayerDescriptor alloc]
+        initWithSampleCount:MTLSizeMake(2,2,1) horizontal:rates vertical:rates];
+    auto map = [dev newRasterizationRateMapWithDescriptor:[MTLRasterizationRateMapDescriptor
+        rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(16,16,1) layer:layer]];
+    if (prev) setenv("NM_V2_TEST_ENCODERS", saved.c_str(), 1);
+    else unsetenv("NM_V2_TEST_ENCODERS");
+    assert(map);
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    MTLRenderPassDescriptor *previous = nil;
+    for (int n = 0; n < 2; ++n) {
+        auto rp = metal4_validation_pass(dev);
+        rp.rasterizationRateMap = n ? nil : map;
+        rp.colorAttachments[1].texture = metal4_validation_pass(dev).colorAttachments[0].texture;
+        auto re = [cb renderCommandEncoderWithDescriptor:rp];
+        MTLRenderPassDescriptor *desc = [(id)re valueForKey:@"_origRpd"];
+        assert(desc && (!n || desc == previous));
+        previous = desc;
+        auto swap = [MTLLogicalToPhysicalColorAttachmentMap new];
+        [swap setPhysicalIndex:1 forLogicalIndex:0];
+        [swap setPhysicalIndex:0 forLogicalIndex:1];
+        for (int split = 0; split < 2; ++split) {
+            if (split) [re setColorAttachmentMap:swap];
+            nm_v2_test_mtl4_flush_render_args(re);
+            id raw = [(id)re valueForKey:@"_rawEnc"];
+            assert(raw && desc.rasterizationRateMap == rp.rasterizationRateMap);
+            assert([raw valueForKey:@"_rateAttachment"] == rp.rasterizationRateMap);
+        }
+        [re endEncoding];
+    }
+    check_metal4_feedback(dev, cb, 0);
+    puts("PASS: Metal 4 rate map survives remapping and clears on descriptor reuse");
+}
+
+static void test_metal4_gpu_access(id<MTLDevice> dev) {
+    auto tex = metal4_validation_pass(dev).colorAttachments[0].texture;
+    for (int n = 0; n < 5; ++n) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        auto ce = [cb computeCommandEncoder];
+        [ce optimizeContentsForGPUAccess:n == 1 ? nil : tex];
+        [ce optimizeContentsForGPUAccess:n == 2 ? nil : tex slice:n == 3 ? 1 : 0 level:n == 4 ? NSUIntegerMax : 0];
+        [ce endEncoding];
+        check_metal4_feedback(dev, cb, n ? NM_V2_ERR_INVALID_ARG : 0);
+    }
+    puts("PASS: Metal 4 GPU texture access and invalid subresources");
+}
+
 static void test_metal4_depth_bounds(id<MTLDevice> dev) {
     assert([[(id)dev valueForKey:@"supportsDepthBoundsTesting"] boolValue]);
     const float ranges[][2] = {{0,1},{NAN,1},{0,NAN},{-.1f,1},{0,1.1f},{.8f,.3f}};
@@ -12294,6 +12347,8 @@ int main() {
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
         NMV2_RUN_TEST(test_metal4_icb, dev);
+        NMV2_RUN_TEST(test_metal4_rate_reuse, dev);
+        NMV2_RUN_TEST(test_metal4_gpu_access, dev);
         NMV2_RUN_TEST(test_metal4_depth_bounds, dev);
         NMV2_RUN_TEST(test_metal4_split_visibility, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);

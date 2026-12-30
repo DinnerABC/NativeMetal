@@ -34431,8 +34431,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     }
     enc->_depthMinBound = 0.f;
     enc->_depthMaxBound = 1.f;
-    if(nm_partial_encoders_enabled() && [desc.rasterizationRateMap isKindOfClass:[NMRateMap class]])
-        enc->_rateAttachment=desc.rasterizationRateMap;
+    enc->_rateAttachment = [desc.rasterizationRateMap isKindOfClass:[NMRateMap class]]
+        ? desc.rasterizationRateMap : nil;
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
@@ -34639,9 +34639,26 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     (void)slice; (void)level;
     [self _nmSynchronizeResource:texture];
 }
-- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void)texture; }
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
+    // The cache barrier covers the entire allocation.
+    [self optimizeContentsForGPUAccess:texture slice:0 level:0];
+}
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
-    (void)texture; (void)slice; (void)level;
+    if (!_cmdBuf || !_cmdBuf->_batch) return;
+    auto t = nm_v2_as_texture(texture);
+    const bool cube = t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray;
+    const bool valid = t && t.device == self.device && t->_res.token_id &&
+        level < t.mipmapLevelCount && (cube ? slice / 6 : slice) < t.arrayLength;
+    // replaceRegion publishes CPU data. Invalidate UCHE before subsequent shader reads.
+    int32_t rc = valid ? nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u) : NM_V2_ERR_INVALID_ARG;
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, valid ?
+                @"GPU texture barrier failed" : @"Invalid GPU texture, slice or level");
+        }
+    } else {
+        _cmdBuf->_hasGpuCommands = YES;
+    }
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
     [self _nmSynchronizeResource:texture];

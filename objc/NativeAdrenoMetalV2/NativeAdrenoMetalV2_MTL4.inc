@@ -1153,6 +1153,7 @@ static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4R
     MTLRenderPassDescriptor *rpd = self->_origRpd;
     if (!self->_colorMapIdentity) {
         rpd = [self->_origRpd copy];
+        rpd.rasterizationRateMap = self->_origRpd.rasterizationRateMap;
         for (NSUInteger l = 0u; l < 8u; ++l) {
             const NSUInteger p = self->_logicalToPhysical[l];
             rpd.colorAttachments[l] = (p < 8u)
@@ -2881,6 +2882,8 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         *ioUsedStencil = NO;
     }
 
+    // Always replace the attachment, including mapped -> plain descriptor reuse.
+    rpd.rasterizationRateMap = d4.rasterizationRateMap;
     if (d4) {
         rpd.visibilityResultBuffer = d4.visibilityResultBuffer;
         rpd.visibilityResultType = d4.visibilityResultType;
@@ -2892,7 +2895,6 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         rpd.threadgroupMemoryLength = d4.threadgroupMemoryLength;
         rpd.tileWidth = d4.tileWidth;
         rpd.tileHeight = d4.tileHeight;
-        rpd.rasterizationRateMap = d4.rasterizationRateMap;
         if (spCount > 0u) {
             MTLSamplePosition spBuf[16];
             const NSUInteger n = std::min<NSUInteger>(spCount, 16u);
@@ -2911,7 +2913,6 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         rpd.threadgroupMemoryLength = 0u;
         rpd.tileWidth = 0u;
         rpd.tileHeight = 0u;
-        rpd.rasterizationRateMap = nil;
     }
 }
 
