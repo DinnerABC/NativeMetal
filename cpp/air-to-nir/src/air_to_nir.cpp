@@ -7222,6 +7222,7 @@ private:
             else if (contains(name, "_and_")) aop = nir_atomic_op_iand;
             else if (contains(name, "_or_")) aop = nir_atomic_op_ior;
             else if (contains(name, "_xor_")) aop = nir_atomic_op_ixor;
+            else if (!is_cmpxchg) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unknown texture atomic: " + name);
 
             nir_def *coord = args[1].ssa;
             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
@@ -10910,6 +10911,9 @@ private:
             const bool b_bf16 = bf16_lowering_enabled() && is_bf16_type(args[1].type_id);
             const bool c_bf16 = bf16_lowering_enabled() && is_bf16_type(args[2].type_id);
             const bool d_bf16 = bf16_lowering_enabled() && is_bf16_type(inst.type_id);
+            if (!is_simdgroup_matrix_type(inst.type_id) || a0()->num_components != 2 ||
+                a1()->num_components != 2 || a2()->num_components != 2)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid 8x8 matrix lane layout");
             const bool d_is_f32 = (cur_mod_->types[cur_mod_->types[inst.type_id].elem_type].kind == TypeKind::Float);
             const bool acc_f32 = d_is_f32 || d_bf16 || c_bf16 || a_bf16 || b_bf16 ||
                                  (a0()->bit_size == 32) || (a1()->bit_size == 32) || (a2()->bit_size == 32) ||

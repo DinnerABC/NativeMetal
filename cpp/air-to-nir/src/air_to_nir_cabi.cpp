@@ -616,7 +616,7 @@ const char *nm_air_compiler_revision(void) {
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
         // v134 lowers runtime air.is_null_texture_* via bindless txs width==0 check.
-        std::string tag = "air-to-nir-v134-nulltex-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v134-vft1-nulltex-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -2338,7 +2338,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 return fst;
             }
             const std::string sym = (lf.symbol_name && lf.symbol_name[0]) ? lf.symbol_name : target.entry_name;
-            lopts.runtime_targets.emplace_back(nm_vft_token(lf.entry_name), target);
+            lopts.runtime_targets.emplace_back(nm_vft_token(lf.entry_name ? lf.entry_name : target.entry_name.c_str()), target);
             lopts.linked_functions[sym] = target;
             const std::string base = strip_vis_suffix(sym);
             lopts.linked_functions[base] = target;
