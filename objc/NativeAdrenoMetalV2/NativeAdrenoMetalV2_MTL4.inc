@@ -1043,19 +1043,22 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     id errCb = _rawEnc ? _rawEnc->_cmdBuf : _underlyingCB;
     uint8_t l2p[8];
     uint8_t p2l[8];
+    uint8_t rawMap[8];
     uint8_t usedPhys = 0u;
     for (NSUInteger i = 0u; i < 8u; ++i) {
-        l2p[i] = (uint8_t)i;
-        p2l[i] = (uint8_t)i;
+        l2p[i] = 0xFFu;
+        p2l[i] = 0xFFu;
+        rawMap[i] = (uint8_t)i;
     }
     BOOL isIdentity = YES;
     if (mapping) {
+        // First validate indices and collect raw logical->physical entries.
         for (NSUInteger l = 0u; l < 8u; ++l) {
             const NSUInteger p = [mapping getPhysicalIndexForLogicalIndex:l];
             if (p == NSNotFound) {
-                if (l < 8u && _origRpd &&
+                rawMap[l] = 0xFFu;
+                if (_origRpd &&
                     (_origRpd.colorAttachments[l].texture || _origRpd.colorAttachments[l].resolveTexture)) {
-                    l2p[l] = 0xFFu;
                     isIdentity = NO;
                 }
                 continue;
@@ -1065,35 +1068,50 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
                                            @"MTL4 setColorAttachmentMap: physical index out of range");
                 return;
             }
+            rawMap[l] = (uint8_t)p;
+            if (p != l) isIdentity = NO;
+        }
+        // Pass 1: honor explicit non-identity remaps (p != l) first so an
+        // untouched default slot (l2 == p) does not collide with an explicit remap
+        // like [map setPhysicalIndex:2 forLogicalIndex:0].
+        for (NSUInteger l = 0u; l < 8u; ++l) {
+            const uint8_t p = rawMap[l];
+            if (p >= 8u || p == (uint8_t)l) continue;
             const BOOL physActive = _origRpd &&
                 (_origRpd.colorAttachments[p].texture || _origRpd.colorAttachments[p].resolveTexture);
-            const BOOL logActive = _origRpd &&
-                (_origRpd.colorAttachments[l].texture || _origRpd.colorAttachments[l].resolveTexture);
-            if (p != l) {
-                isIdentity = NO;
-                if (!physActive && logActive) {
-                    nm_v2_mtl4_report_cb_error(errCb, NM_V2_ERR_INVALID_ARG,
-                                               @"MTL4 setColorAttachmentMap: mapped physical attachment is empty");
-                    return;
-                }
-                if (!physActive) {
-                    nm_v2_mtl4_report_cb_error(errCb, NM_V2_ERR_INVALID_ARG,
-                                               @"MTL4 setColorAttachmentMap: mapped physical attachment has no texture");
-                    return;
-                }
-            }
-            if (physActive) {
-                if (usedPhys & (uint8_t)(1u << p)) {
-                    nm_v2_mtl4_report_cb_error(errCb, NM_V2_ERR_INVALID_ARG,
-                                               @"MTL4 setColorAttachmentMap: duplicate physical attachment index");
-                    return;
-                }
+            if (!physActive) continue;
+            if ((usedPhys & (uint8_t)(1u << p)) == 0u) {
                 usedPhys |= (uint8_t)(1u << p);
-                l2p[l] = (uint8_t)p;
+                l2p[l] = p;
+                p2l[p] = (uint8_t)l;
+            }
+        }
+        // Pass 2: assign remaining identity slots (p == l) whose physical
+        // attachment was not already claimed by an explicit remap.
+        for (NSUInteger l = 0u; l < 8u; ++l) {
+            const uint8_t p = rawMap[l];
+            if (p != (uint8_t)l || p >= 8u) continue;
+            const BOOL physActive = _origRpd &&
+                (_origRpd.colorAttachments[p].texture || _origRpd.colorAttachments[p].resolveTexture);
+            if (!physActive) {
+                l2p[l] = p;
+                continue;
+            }
+            if ((usedPhys & (uint8_t)(1u << p)) == 0u) {
+                usedPhys |= (uint8_t)(1u << p);
+                l2p[l] = p;
                 p2l[p] = (uint8_t)l;
             } else {
-                l2p[l] = (uint8_t)p;
+                // Physical slot p was explicitly remapped to another logical index;
+                // leave this untouched default logical slot unmapped (0xFF).
+                l2p[l] = 0xFFu;
+                isIdentity = NO;
             }
+        }
+    } else {
+        for (NSUInteger i = 0u; i < 8u; ++i) {
+            l2p[i] = (uint8_t)i;
+            p2l[i] = (uint8_t)i;
         }
     }
     BOOL changed = (isIdentity != _colorMapIdentity);
