@@ -11766,6 +11766,32 @@ static void test_metal4_ml_heap_feedback(id<MTLDevice> dev) {
     puts("PASS: Metal 4 ML private scratch, exhausted, foreign and placement heap feedback");
 }
 
+static void test_metal4_counter_batch(id<MTLDevice> dev) {
+    auto desc = [MTL4CounterHeapDescriptor new];
+    desc.type = MTL4CounterHeapTypeTimestamp;
+    desc.count = 8;
+    auto heap = [dev newCounterHeapWithDescriptor:desc error:nil];
+    auto dst = [dev newBufferWithLength:128 options:MTLResourceStorageModePrivate];
+    auto shared = [dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    for (NSUInteger i=0; i<8; ++i) [cb writeTimestampIntoHeap:heap atIndex:i];
+    for (id<MTLBuffer> b in @[dst, shared])
+        [cb resolveCounterHeap:heap withRange:NSMakeRange(0,8)
+                    intoBuffer:MTL4BufferRange{b.gpuAddress+32,64} waitFence:nil updateFence:nil];
+    check_metal4_feedback(dev, cb, 0);
+    auto data = [heap resolveCounterRange:NSMakeRange(0,8)];
+    auto t = (const uint64_t *)data.bytes;
+    assert(t && t[0] && data.length == 64 && !dst.contents && nm4_test_matches_private(dst, 32, data));
+    assert(!memcmp((uint8_t *)shared.contents+32,t,64));
+    for (int i=1; i<8; ++i) assert(t[i]>t[i-1]);
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    [cb resolveCounterHeap:heap withRange:NSMakeRange(1,8)
+                intoBuffer:MTL4BufferRange{dst.gpuAddress,64} waitFence:nil updateFence:nil];
+    check_metal4_feedback(dev, cb, NM_V2_ERR_INVALID_ARG);
+    puts("PASS: Metal 4 eight ordered timestamps, private and shared batch resolve");
+}
+
 static void test_metal4_private_counters(id<MTLDevice> dev) {
     auto desc = [MTL4CounterHeapDescriptor new];
     desc.type = MTL4CounterHeapTypeTimestamp;
@@ -12383,6 +12409,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_base_specialization, dev);
         NMV2_RUN_TEST(test_metal4_ml_dynamic_slots, dev);
         NMV2_RUN_TEST(test_metal4_ml_heap_feedback, dev);
+        NMV2_RUN_TEST(test_metal4_counter_batch, dev);
         NMV2_RUN_TEST(test_metal4_private_counters, dev);
         NMV2_RUN_TEST(test_metal4_residency_snapshot, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);

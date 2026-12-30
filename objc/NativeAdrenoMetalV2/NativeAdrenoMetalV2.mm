@@ -14483,6 +14483,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
     NSMutableArray<NMV2CmdSegment *> *_segments;
     NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
+    // Dedicated timestamp storage is retained by the CB until retirement.
+    __unsafe_unretained NMV2Buffer *_batchTimestampStorage;
     std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
     size_t _lastDirectAccIdx[4];
     NSMutableArray<NMV2DeferredUboCopy *> *_curBatchDeferredUboCopies; // #510 P1 #4/#5: submit-time UBO copies
@@ -28595,6 +28597,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         if (!_segments) _segments = [[NSMutableArray alloc] init];
         [_segments addObject:seg];
         _batch = fresh;
+        _batchTimestampStorage = nil;
         // A later GPU batch segment writing new slices into the same arena chunk must
         // re-mark the chunk CPU-dirty before the later segment commits.
         _dataArenaMarkedForBatch = NO;
@@ -34869,6 +34872,31 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     }
     _cmdBuf->_hasGpuCommands = YES;
 }
+// Caller has checked offsets, lengths, write permissions and overlap.
+static void nm4_copy_validated_buffers(__unsafe_unretained NMV2CommandBuffer *cb,
+                                       __unsafe_unretained NMV2Buffer *s, NSUInteger sourceOffset,
+                                       __unsafe_unretained NMV2Buffer *d, NSUInteger destinationOffset,
+                                       NSUInteger size) {
+    std::vector<NMV2CmdPhysAccess> acc;
+    acc.reserve(2);
+    nm_v2_append_buffer_subrange_access(acc, s, (uint64_t)sourceOffset, (uint64_t)size, NO);
+    nm_v2_append_buffer_subrange_access(acc, d, (uint64_t)destinationOffset, (uint64_t)size, YES);
+    if (![cb _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+    [cb->_retainedObjects addObject:s];
+    [cb->_retainedObjects addObject:d];
+    const int32_t crc = nm_v2_batch_blit_copy_buffer(
+        cb->_batch, s->_res.token_id, s->_res.token_generation,
+        s->_res.token_kind, s->_res.token_flags, (uint64_t)sourceOffset,
+        d->_res.token_id, d->_res.token_generation, d->_res.token_kind,
+        d->_res.token_flags, (uint64_t)destinationOffset, (uint64_t)size);
+    if (crc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer failed");
+        }
+        return;
+    }
+    cb->_hasGpuCommands = YES;
+}
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
               toBuffer:(id<MTLBuffer>)destinationBuffer
@@ -34962,24 +34990,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
             return;
         }
     }
-    std::vector<NMV2CmdPhysAccess> acc;
-    nm_v2_append_buffer_subrange_access(acc, s, (uint64_t)sourceOffset, (uint64_t)size, NO);
-    nm_v2_append_buffer_subrange_access(acc, d, (uint64_t)destinationOffset, (uint64_t)size, YES);
-    if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
-    [_cmdBuf->_retainedObjects addObject:s];
-    [_cmdBuf->_retainedObjects addObject:d];
-    const int32_t crc = nm_v2_batch_blit_copy_buffer(
-        _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
-        s->_res.token_kind, s->_res.token_flags, (uint64_t)sourceOffset,
-        d->_res.token_id, d->_res.token_generation, d->_res.token_kind,
-        d->_res.token_flags, (uint64_t)destinationOffset, (uint64_t)size);
-    if (crc != NM_V2_OK) {
-        NMV2_LOCK(_cmdBuf) {
-            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer failed");
-        }
-        return;
-    }
-    _cmdBuf->_hasGpuCommands = YES;
+    nm4_copy_validated_buffers(_cmdBuf, s, sourceOffset, d, destinationOffset, size);
 }
 // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
 // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the

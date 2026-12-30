@@ -786,11 +786,16 @@ static void nm4_sample(id<MTLCommandBuffer> underlying, id<MTL4CounterHeap> heap
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid timestamp heap/index");
         return;
     }
-    auto *ticks = ((NMV2MTL4CounterHeap *)heap)->_ticks;
-    std::vector<NMV2CmdPhysAccess> accesses;
-    nm_v2_append_buffer_subrange_access(accesses, ticks, index * 8, 8, YES);
-    if (![cb _recordCommandAccesses:accesses allowSplit:YES outDidSplit:nullptr]) return;
-    nm_v2_cb_retain_fast(cb, ticks);
+    __unsafe_unretained NMV2Buffer *ticks = ((NMV2MTL4CounterHeap *)heap)->_ticks;
+    // This allocation is exclusive to the heap. Register a conservative
+    // write once per batch, but emit every timestamp at its original position.
+    if (cb->_batchTimestampStorage != ticks) {
+        std::vector<NMV2CmdPhysAccess> accesses;
+        nm_v2_append_buffer_subrange_access(accesses, ticks, 0, ticks->_length, YES);
+        if (![cb _recordCommandAccesses:accesses allowSplit:YES outDidSplit:nullptr]) return;
+        nm_v2_cb_retain_fast(cb, ticks);
+        cb->_batchTimestampStorage = ticks;
+    }
     auto &r = ticks->_res;
     int32_t rc = nm_v2_batch_write_timestamp(cb->_batch, r.token_id, r.token_generation,
                                             r.token_kind, r.token_flags, index * 8);
@@ -3195,13 +3200,44 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         return;
     }
     const NSUInteger bytes = range.length * 8;
-    auto *stage = (NMV2Buffer *)[_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     int32_t rc = NM_V2_OK;
     if (fenceToWait && (!nm_v2_mtl4_emit_fence_sync(cb, fenceToWait, NO, MTLStageBlit, NM_V2_STAGE_BLIT, &rc)
                         || rc != NM_V2_OK)) {
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter wait failed");
         return;
     }
+    // Plain shared memory can receive converted values at retirement, avoiding
+    // a staging allocation and a second GPU segment. Preserve CPU lease and
+    // cache tracking. Fenced, imported and private destinations use the GPU.
+    NMV2PhysRange span{};
+    if (!fenceToWait && !fenceToUpdate && dst.storageMode == MTLStorageModeShared &&
+        !dst->_heap && !dst->_iosurface && !dst->_isHostImport && !dst->_noCopyRoot &&
+        !dst->_noCopyPtr && dst->_res.cpu_ptr && !((uintptr_t)dst->_res.cpu_ptr & 7)) {
+        const BOOL hasSpan = nm_v2_buffer_sub_phys_range(dst, off, bytes, &span);
+        nm_v2_latch_buffer_gpu_written(dst);
+        BOOL ok = [cb _appendDeferredCpuBlitToRootToken:nm_v2_buffer_root_token(dst)
+            iosurfaceId:0 srcPhysRange:nullptr dstPhysRange:(hasSpan ? &span : nullptr) readShadowRoots:nil writeShadowRoots:nil
+            block:^BOOL(NMV2DeviceState *st, uint64_t lease, NSError **err) {
+                std::vector<NMV2PhysRange> ranges;
+                if (hasSpan) ranges.push_back(span);
+                std::vector<NmV2ResourceInfo> tokens{dst->_res};
+                NMV2DirectRootCpuScope scope{};
+                int32_t prep = [st _beginDirectCpuCacheScopeForRanges:ranges extraTokens:tokens
+                    skipLeaseId:lease isCpuWrite:YES doPrepareCpuRead:YES outScope:&scope outHasAlias:nullptr];
+                if (prep != NM_V2_OK) {
+                    if (err) *err = nm_make_error(prep, @"Counter destination synchronization failed");
+                    return NO;
+                }
+                BOOL converted = [heap convert:range into:(uint64_t *)((uint8_t *)dst->_res.cpu_ptr + off)];
+                if (hasSpan) [st _invalidateShadowRootsOverlappingRange:span];
+                [st _endDirectCpuCacheScope:scope writeRanges:ranges writeExtraTokens:tokens];
+                if (!converted && err) *err = nm_make_error(NM_V2_ERR_BACKEND, @"Counter conversion failed");
+                return converted;
+            }];
+        if (!ok) nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter destination unavailable");
+        return;
+    }
+    auto *stage = (NMV2Buffer *)[_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     // Seal the sampling batch and wait for its retirement before scaling.
     // Each resolve owns a snapshot, even if the next batch rewrites the heap.
     if (!stage || !stage->_res.cpu_ptr || ![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t, NSError **err) {
@@ -3217,13 +3253,11 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter staging failed");
         return;
     }
-    auto blit = [cb blitCommandEncoder];
-    if (!blit) {
+    if (!cb->_batch) {
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Counter blit unavailable");
         return;
     }
-    [blit copyFromBuffer:stage sourceOffset:0 toBuffer:dst destinationOffset:off size:bytes];
-    [blit endEncoding];
+    nm4_copy_validated_buffers(cb, stage, 0, dst, off, bytes);
 #if NM_V2_HOST_TEST
     if (![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **) {
         if (dst->_res.cpu_ptr) memcpy((uint8_t *)dst->_res.cpu_ptr + off, stage->_res.cpu_ptr, bytes);
