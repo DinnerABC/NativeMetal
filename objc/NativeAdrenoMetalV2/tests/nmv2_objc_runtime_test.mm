@@ -8606,6 +8606,7 @@ static void test_metal4_arena_rotation(id<MTLDevice> dev) {
     [cb beginCommandBufferWithAllocator:(id)[NSObject new]];
     assert(nm_v2_test_mtl4_cb_error_code(cb) == NM_V2_ERR_INVALID_ARG);
     assert(![cb computeCommandEncoder]);
+    puts("PASS: Metal 4 arena_rotation");
 }
 
 static void test_metal4_command_options(id<MTLDevice> dev) {
@@ -8619,6 +8620,7 @@ static void test_metal4_command_options(id<MTLDevice> dev) {
     [cb beginCommandBufferWithAllocator:a options:opts];
     assert(nm_v2_test_mtl4_cb_error_code(cb) == NM_V2_ERR_UNSUPPORTED);
     assert(![cb computeCommandEncoder]);
+    puts("PASS: Metal 4 command_options");
 }
 
 static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
@@ -11448,8 +11450,10 @@ static void test_metal4_base_specialization(id<MTLDevice> dev) {
     assert(!specialize(first) && err);
     err = nil;
     assert(!specialize(nil) && err);
+    puts("PASS: Metal 4 base_specialization");
 }
 
+extern "C" bool nm4_test_matches_private(id<MTLBuffer>, NSUInteger, NSData *);
 static void test_metal4_private_counters(id<MTLDevice> dev) {
     auto desc = [MTL4CounterHeapDescriptor new];
     desc.type = MTL4CounterHeapTypeTimestamp;
@@ -11471,6 +11475,7 @@ static void test_metal4_private_counters(id<MTLDevice> dev) {
     auto data = [heap resolveCounterRange:NSMakeRange(0,2)];
     auto t = (const uint64_t *)data.bytes;
     assert(t && t[0] && t[1] > t[0]);
+    assert(!dst.contents && nm4_test_matches_private(dst, 16, data));
     [heap invalidateCounterRange:NSMakeRange(1,1)];
     assert(!*(const uint64_t *)[heap resolveCounterRange:NSMakeRange(1,1)].bytes);
     assert(![heap resolveCounterRange:NSMakeRange(NSUIntegerMax,2)]);
@@ -11482,6 +11487,7 @@ static void test_metal4_private_counters(id<MTLDevice> dev) {
                           waitFence:nil updateFence:nil];
         check_metal4_feedback(dev, cb, NM_V2_ERR_INVALID_ARG);
     }
+    puts("PASS: Metal 4 private_counters");
 }
 
 static void test_metal4_residency_feedback(id<MTLDevice> dev) {

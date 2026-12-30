@@ -45209,7 +45209,7 @@ static inline Class nm_v2_device_superclass(void) {
 #if NM_V2_HOST_TEST
     return YES;
 #else
-    return st->_devInfo.chip_id == 0x43050a01u;
+    return st->_devInfo.chip_id == NM_ADRENO740_CHIP_ID;
 #endif
 }
 #else

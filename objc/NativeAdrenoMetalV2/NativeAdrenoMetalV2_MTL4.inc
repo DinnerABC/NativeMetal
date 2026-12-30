@@ -3881,7 +3881,9 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     }
     auto built = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
     if (built && base) {
-        @synchronized (built) {
+        static std::mutex templateLock;
+        {
+            std::lock_guard guard(templateLock);
             if (!objc_getAssociatedObject(built, &nm4TemplateKey))
                 objc_setAssociatedObject(built, &nm4TemplateKey, base, OBJC_ASSOCIATION_RETAIN);
         }
@@ -4244,6 +4246,12 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 @end
 
 #if defined(NM_V2_HOST_TEST)
+extern "C" bool nm4_test_matches_private(id<MTLBuffer> dst, NSUInteger offset, NSData *expected) {
+    auto *buffer = (NMV2Buffer *)dst;
+    return nm_v2_mtl4_valid_span(buffer, offset, expected.length) && buffer->_res.cpu_ptr &&
+           !memcmp((uint8_t *)buffer->_res.cpu_ptr + offset, expected.bytes, expected.length);
+}
+
 extern "C" uint32_t nm_v2_test_mtl4_barrier_mode(MTLStages src, MTLStages dst,
                                                    MTL4VisibilityOptions visibility, bool compute) {
     return nm_v2_mtl4_barrier_mode(src, dst, visibility, compute);
