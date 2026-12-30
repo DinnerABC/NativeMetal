@@ -4,6 +4,7 @@ static bool nm_partial_encoders_enabled() {
     const char *flag=getenv("NM_V2_TEST_ENCODERS");
     return flag && strcmp(flag,"1")==0;
 }
+#include "RateClip.h"
 @interface NMRateMap : NSObject <MTLRasterizationRateMap> {
     @public float _axes[2][259];
 }

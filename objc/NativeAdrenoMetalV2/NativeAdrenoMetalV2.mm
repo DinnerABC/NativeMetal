@@ -34476,7 +34476,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         enc->_slots->viewports[0].height=screen.height;
         enc->_slots->scissors[0]=MTLScissorRect{0,0,screen.width,screen.height};
     }
-    enc->_viewportScissorDirty = NO;
+    enc->_viewportScissorDirty = (enc->_rateAttachment != nil);
     enc->_cullMode = NM_CULL_NONE;
     // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
     enc->_frontFacingCw = 1u;
@@ -42452,29 +42452,37 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
 }
 
 - (void)_commitRateMappedDraw:(const NMV2DrawTail *)drawTail {
-    // Opt-in, single viewport, full-screen direct/indexed draws. Each
+    // Opt-in, single viewport, direct/indexed draws. Each
     // physical tile gets its own affine viewport and disjoint scissor.
     NMRateMap *map = (NMRateMap *)_rateAttachment;
     const auto vp = _slots->viewports[0];
     const auto sc = _slots->scissors[0];
     auto phys = [map physicalSizeForLayer:0];
-    if (_viewportCount != 1 || _scissorCount != 1 || sc.x || sc.y ||
-        sc.width < map.screenSize.width || sc.height < map.screenSize.height ||
+    const auto screen = map.screenSize;
+    if (_viewportCount != 1 || _scissorCount != 1 ||
+        sc.x > screen.width || sc.width > screen.width-sc.x ||
+        sc.y > screen.height || sc.height > screen.height-sc.y ||
         phys.width > _renderWidth || phys.height > _renderHeight) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported rate-map viewport or attachment"];
         return;
     }
-    for (NSUInteger y = 0; y < phys.height; y += 32) {
-        for (NSUInteger x = 0; x < phys.width; x += 32) {
+    for (NSUInteger y = 0, h; y < phys.height; y += h) {
+        h = nm_rate_run(map->_axes[1],y,phys.height);
+        const auto *v = map->_axes[1] + 2 + y / 32;
+        double sy = std::min<NSUInteger>(32,h) / double(v[1]-v[0]);
+        auto top = nm_rate_edge(sc.y,v[0],sy,h);
+        auto bottom = nm_rate_edge(sc.y+sc.height,v[0],sy,h);
+        if (top >= bottom) continue;
+        for (NSUInteger x = 0, w; x < phys.width; x += w) {
+            w = nm_rate_run(map->_axes[0],x,phys.width);
             const auto *u = map->_axes[0] + 2 + x / 32;
-            const auto *v = map->_axes[1] + 2 + y / 32;
-            NSUInteger w = std::min<NSUInteger>(32, phys.width - x);
-            NSUInteger h = std::min<NSUInteger>(32, phys.height - y);
-            double sx = w / (u[1] - u[0]);
-            double sy = h / (v[1] - v[0]);
+            double sx = std::min<NSUInteger>(32,w) / double(u[1]-u[0]);
+            auto left = nm_rate_edge(sc.x,u[0],sx,w);
+            auto right = nm_rate_edge(sc.x+sc.width,u[0],sx,w);
+            if (left >= right) continue;
             [self setViewport:MTLViewport{x + (vp.originX - u[0]) * sx, y + (vp.originY - v[0]) * sy,
                 vp.width * sx, vp.height * sy, vp.znear, vp.zfar}];
-            [self setScissorRect:MTLScissorRect{x, y, w, h}];
+            [self setScissorRect:MTLScissorRect{x+left, y+top, right-left, bottom-top}];
             if (![self _flushDrawStateAndCommitDraw:drawTail]) {
                 [self setViewport:vp];
                 [self setScissorRect:sc];

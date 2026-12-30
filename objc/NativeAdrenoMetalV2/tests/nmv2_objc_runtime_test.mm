@@ -12562,6 +12562,20 @@ static void test_metal4_icb(id<MTLDevice> dev) {
     puts("PASS: Metal 4 inherited ICB management, direct and shared range execution");
 }
 
+#include "../RateClip.h"
+static void test_metal4_rate_clip(id<MTLDevice>) {
+    float axis[] = {4,103,0,64,128,160,167};
+    assert(nm_rate_run(axis,0,103)==64);
+    assert(nm_rate_run(axis,64,103)==39);
+    assert(nm_rate_run(axis,96,103)==7);
+    assert(nm_rate_edge(1,0,.5,64)==0);
+    assert(nm_rate_edge(2,0,.5,64)==1);
+    assert(nm_rate_edge(0,128,1,39)==0);
+    assert(nm_rate_edge(167,128,1,39)==39);
+    assert(nm_rate_edge(NSUIntegerMax,128,1,39)==39);
+    puts("PASS: test_metal4_rate_clip");
+}
+
 static void test_metal4_rate_reuse(id<MTLDevice> dev) {
     const char *prev = getenv("NM_V2_TEST_ENCODERS");
     std::string saved = prev ? prev : "";
@@ -12585,6 +12599,9 @@ static void test_metal4_rate_reuse(id<MTLDevice> dev) {
         MTLRenderPassDescriptor *desc = [(id)re valueForKey:@"_origRpd"];
         assert(desc && (!n || desc == previous));
         previous = desc;
+        [re setViewport:MTLViewport{1,2,12,11,0,1}];
+        [re setScissorRect:MTLScissorRect{3,4,7,6}];
+        [re setStencilReferenceValue:19];
         auto swap = [MTLLogicalToPhysicalColorAttachmentMap new];
         [swap setPhysicalIndex:1 forLogicalIndex:0];
         [swap setPhysicalIndex:0 forLogicalIndex:1];
@@ -12841,6 +12858,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
         NMV2_RUN_TEST(test_metal4_p7_icb, dev);
         NMV2_RUN_TEST(test_metal4_icb, dev);
+        NMV2_RUN_TEST(test_metal4_rate_clip, dev);
         NMV2_RUN_TEST(test_metal4_rate_reuse, dev);
         NMV2_RUN_TEST(test_metal4_gpu_access, dev);
         NMV2_RUN_TEST(test_metal4_depth_bounds, dev);
