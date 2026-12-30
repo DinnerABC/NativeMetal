@@ -621,6 +621,10 @@ struct NMV2MTL4StageCache {
     uint64_t texRid[kNmV2Mtl4MaxTexs] = {};
     uint64_t smpRid[kNmV2Mtl4MaxSmps] = {};
 
+    bool current(__unsafe_unretained NMV2MTL4ArgumentTable *candidate) const {
+        return table == candidate && (!candidate || gen == candidate->_gen);
+    }
+
     void reset() {
         table = nil;
         gen = 0ULL;
@@ -1163,8 +1167,11 @@ static inline void nm_v2_mtl4_defer_or_apply(NMV2MTL4RenderCommandEncoder *self,
     [self->_pendingState addObject:[block copy]];
 }
 
-static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *self) {
-    (void)nm_v2_mtl4_ensure_render_enc(self);
+static inline __attribute__((always_inline)) void
+nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder *self) {
+    if (__builtin_expect(self->_enc && self->_vCache->current(self->_vt) &&
+                         self->_fCache->current(self->_ft), 1)) return;
+    if (!self->_enc && !nm_v2_mtl4_ensure_render_enc(self)) return;
     if (self->_vt || self->_vCache->table) {
         nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, self->_vCache.get(), NO);
     }
@@ -1557,7 +1564,7 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
            vertexCount:(NSUInteger)vertexCount {
     if (vertexCount == 0u) return;
     nm_v2_mtl4_flush_render_tables(self);
-    [_enc drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount];
+    [_enc drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:1 baseInstance:0];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -1569,7 +1576,7 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     [_enc drawPrimitives:primitiveType
              vertexStart:vertexStart
              vertexCount:vertexCount
-           instanceCount:instanceCount];
+           instanceCount:instanceCount baseInstance:0];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -1614,7 +1621,7 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
                      indexCount:indexCount
                       indexType:indexType
                     indexBuffer:buf
-              indexBufferOffset:off];
+              indexBufferOffset:off instanceCount:1 baseVertex:0 baseInstance:0];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -1636,7 +1643,7 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
                       indexType:indexType
                     indexBuffer:buf
               indexBufferOffset:off
-                  instanceCount:instanceCount];
+                  instanceCount:instanceCount baseVertex:0 baseInstance:0];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -1686,13 +1693,13 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                       withRange:(NSRange)executionRange {
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     [_enc executeCommandsInBuffer:indirectCommandBuffer withRange:executionRange];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                  indirectBuffer:(MTLGPUAddress)indirectRangeBuffer {
-    [self _flushArgumentTables];
+    nm_v2_mtl4_flush_render_tables(self);
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectRangeBuffer, &off);
     if ((indirectRangeBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLIndirectCommandBufferExecutionRange))) {
@@ -2159,21 +2166,27 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
 }
 
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
-    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
+    if (!_computeEnc) [self _ensureCompute];
+    __unsafe_unretained id<MTLComputeCommandEncoder> ce = _computeEnc;
+    if (__builtin_expect(!_cCache->current(_argTable), 0))
+        nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
     [ce dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
-    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
+    if (!_computeEnc) [self _ensureCompute];
+    __unsafe_unretained id<MTLComputeCommandEncoder> ce = _computeEnc;
+    if (__builtin_expect(!_cCache->current(_argTable), 0))
+        nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
     [ce dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
 - (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    id<MTLComputeCommandEncoder> ce = _computeEnc ?: [self _ensureCompute];
-    nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
+    if (!_computeEnc) [self _ensureCompute];
+    __unsafe_unretained id<MTLComputeCommandEncoder> ce = _computeEnc;
+    if (__builtin_expect(!_cCache->current(_argTable), 0))
+        nm_v2_mtl4_flush_compute_args(ce, _rawComputeEnc, _argTable, _cCache.get());
     NSUInteger off = 0u;
     NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectBuffer, &off);
     if ((indirectBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLDispatchThreadgroupsIndirectArguments))) {

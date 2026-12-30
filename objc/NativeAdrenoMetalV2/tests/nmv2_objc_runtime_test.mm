@@ -11580,6 +11580,45 @@ static void test_metal4_equivalent_map(id<MTLDevice> dev) {
     puts("PASS: Metal 4 equivalent map and sparse descriptor reuse");
 }
 
+static void test_metal4_hot_encoding(id<MTLDevice> dev) {
+    auto pipeline = make_reflected_pipeline(dev,
+        make_synthetic_ir3_function(dev, @"hot_vs", MTLFunctionTypeVertex),
+        make_synthetic_ir3_function(dev, @"hot_fs", MTLFunctionTypeFragment));
+    auto kernel = make_synthetic_ir3_function(dev, @"hot_cs", MTLFunctionTypeKernel);
+    auto compute = [dev newComputePipelineStateWithFunction:kernel error:nil];
+    auto b = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    auto desc = [MTL4ArgumentTableDescriptor new];
+    desc.maxBufferBindCount = 1;
+    auto table = [dev newArgumentTableWithDescriptor:desc error:nil];
+    assert(compute && table && b);
+    for (int bad = 0; bad < 3; ++bad) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        [table setAddress:b.gpuAddress atIndex:0];
+        auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+        [re setRenderPipelineState:pipeline];
+        [re setArgumentTable:table atStages:MTLRenderStageVertex];
+        for (int i = 0; i < 1024; ++i) {
+            if (i == 512) [table setAddress:b.gpuAddress + 64 atIndex:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        assert(!nm_v2_test_mtl4_cb_error_code(cb));
+        if (bad == 1) [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+            indexType:MTLIndexTypeUInt16 indexBuffer:b.gpuAddress indexBufferLength:4];
+        [re endEncoding];
+        auto ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:compute];
+        [ce setArgumentTable:table];
+        for (int i = 0; i < 64; ++i) {
+            if (bad == 2 && i == 63) [table setAddress:1 atIndex:0];
+            [ce dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        }
+        [ce endEncoding];
+        check_metal4_feedback(dev, cb, bad ? NM_V2_ERR_INVALID_ARG : 0);
+    }
+    puts("PASS: Metal 4 hot draw and dispatch preserve invalidation and P0 errors");
+}
+
 static void test_metal4_index_ranges(id<MTLDevice> dev) {
     auto b = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
     auto va = b.gpuAddress;
@@ -11841,6 +11880,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_command_options, dev);
         NMV2_RUN_TEST(test_metal4_table_limits, dev);
         NMV2_RUN_TEST(test_metal4_equivalent_map, dev);
+        NMV2_RUN_TEST(test_metal4_hot_encoding, dev);
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
