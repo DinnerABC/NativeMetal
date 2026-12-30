@@ -75,6 +75,8 @@ extern "C" uint64_t nm_v2_test_tex_backing_gen(id texObj);
 extern "C" void nm_v2_test_tex_ubwc_vas(id texObj, uint64_t *outRootVa, uint64_t *outPxVa, uint64_t *outFlagVa);
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
 extern "C" void nm_v2_test_mtl4_flush_render_args(id encObj);
+extern "C" BOOL nm_v2_test_mtl4_fragment_bindings(id encObj, unsigned slot, id buffer,
+                                                  NSUInteger offset, id texture, id sampler);
 extern "C" BOOL nm_v2_test_mtl4_render_slot_state(id encObj,
                                                   uint32_t *outVsBufMask,
                                                   uint32_t *outFsBufMask,
@@ -11973,6 +11975,55 @@ static void test_metal4_indirect_pool(id<MTLDevice> dev) {
     puts("PASS: Metal 4 indirect grid slots recycle after retirement");
 }
 
+static void test_metal4_reused_fragment_table(id<MTLDevice> dev) {
+    auto pipeline = make_reflected_pipeline(dev,
+        make_synthetic_ir3_function(dev, @"reuse_vs", MTLFunctionTypeVertex),
+        make_synthetic_ir3_function(dev, @"reuse_fs", MTLFunctionTypeFragment));
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    auto b = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    auto desc = [MTL4ArgumentTableDescriptor new];
+    desc.maxBufferBindCount = 3;
+    desc.maxTextureBindCount = 4;
+    desc.maxSamplerStateBindCount = 1;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:4 height:4 mipmapped:NO];
+    auto texture = [dev newTextureWithDescriptor:td];
+    auto sampler = [dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    auto lighting = [dev newArgumentTableWithDescriptor:desc error:nil];
+    auto args = [dev newArgumentTableWithDescriptor:desc error:nil];
+    [args setAddress:b.gpuAddress atIndex:0];
+    assert(texture && sampler && b && args && lighting);
+    for (id<MTL4ArgumentTable> table in @[args, lighting]) {
+        [table setTexture:texture.gpuResourceID atIndex:1];
+        [table setSamplerState:sampler.gpuResourceID atIndex:0];
+    }
+    [lighting setAddress:b.gpuAddress atIndex:2];
+    __weak id previous = nil;
+    // Distinct targets force fresh backing encoders. Drain the returned
+    // wrapper's autorelease so the command buffer can actually reuse it.
+    for (int pass = 0; pass < 4; ++pass) @autoreleasepool {
+        auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+        assert(!pass || previous == re);
+        previous = re;
+        [re setRenderPipelineState:pipeline];
+        [re setArgumentTable:(pass == 3 ? lighting : args) atStages:MTLRenderStageFragment];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        // Same table, then an offset change, then two tables sharing
+        // frame constants at slot 2 (geometry followed by lighting).
+        assert(nm_v2_test_mtl4_fragment_bindings(re, pass < 2 ? 0 : 2, b, 0, texture, sampler));
+        if (pass == 1) {
+            [args setAddress:b.gpuAddress + 256 atIndex:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            assert(nm_v2_test_mtl4_fragment_bindings(re, 0, b, 256, texture, sampler));
+            [args setAddress:b.gpuAddress atIndex:2];
+        }
+        [re endEncoding];
+    }
+    check_metal4_feedback(dev, cb, 0);
+    puts("PASS: Metal 4 reused encoder binds unchanged fragment table on first draw");
+}
+
 static void test_metal4_hot_encoding(id<MTLDevice> dev) {
     auto pipeline = make_reflected_pipeline(dev,
         make_synthetic_ir3_function(dev, @"hot_vs", MTLFunctionTypeVertex),
@@ -12448,6 +12499,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_table_limits, dev);
         NMV2_RUN_TEST(test_metal4_equivalent_map, dev);
         NMV2_RUN_TEST(test_metal4_indirect_pool, dev);
+        NMV2_RUN_TEST(test_metal4_reused_fragment_table, dev);
         NMV2_RUN_TEST(test_metal4_hot_encoding, dev);
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);

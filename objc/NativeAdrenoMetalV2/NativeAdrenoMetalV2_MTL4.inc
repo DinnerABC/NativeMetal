@@ -1288,6 +1288,9 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     _vt = nil;
     _ft = nil;
     _tt = nil;
+    // A recycled wrapper targets fresh slots. Even a different table can
+    // share addresses with the last pass and hit the per-slot delta checks.
+    _fCache.reset();
     _vCache = nm4_arena(cmdBuf).make<NMV2MTL4StageCache>();
     _lastIdxEpoch = 0ULL;
     _lastIdxBaseVa = 0ULL;
@@ -4517,6 +4520,15 @@ extern "C" void nm_v2_test_mtl4_flush_render_args(id encObj) {
     if ([encObj isKindOfClass:[NMV2MTL4RenderCommandEncoder class]]) {
         [(NMV2MTL4RenderCommandEncoder *)encObj _flushArgumentTables];
     }
+}
+
+extern "C" BOOL nm_v2_test_mtl4_fragment_bindings(id encObj, unsigned slot, id buffer,
+                                                  NSUInteger offset, id texture, id sampler) {
+    auto *re = ((NMV2MTL4RenderCommandEncoder *)encObj)->_rawEnc;
+    if (!re || !re->_slots || slot >= kNMV2MaxComputeBufferSlots) return NO;
+    auto *slots = re->_slots;
+    return slots->fragmentBuffers[slot] == buffer && slots->fragmentOffsets[slot] == offset &&
+           slots->fragmentTextures[1] == texture && slots->fragmentSamplers[0] == sampler;
 }
 
 extern "C" BOOL nm_v2_test_mtl4_render_slot_state(id encObj,
