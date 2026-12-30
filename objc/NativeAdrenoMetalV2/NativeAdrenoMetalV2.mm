@@ -540,6 +540,7 @@ struct NMArchiveScope {
     NSDictionary *source;
     NSMutableDictionary *records;
     NSString *pipeline;
+    NSDictionary *linkage = nil;
     NSArray<NSDictionary *> *lookups;
     explicit NMArchiveScope(bool capture, NSDictionary *input = nil, NSArray<NSDictionary *> *tables = nil)
         : previous(nmArchive), source(input), records(capture ? [NSMutableDictionary new] : nil), pipeline(nil), lookups(tables) {
@@ -548,7 +549,15 @@ struct NMArchiveScope {
     ~NMArchiveScope() { nmArchive = previous; }
     bool accepts(NSString *key) {
         pipeline = key;
-        return !source || source[@"pipelines"][key] != nil;
+        if (linkage) {
+            NSData *json = [NSJSONSerialization dataWithJSONObject:linkage options:NSJSONWritingSortedKeys error:NULL];
+            if (!json) return false;
+            unsigned char digest[32];
+            CC_SHA256(json.bytes, (CC_LONG)json.length, digest);
+            NSData *hash = [NSData dataWithBytes:digest length:sizeof(digest)];
+            pipeline = [key stringByAppendingFormat:@":%@", [hash base64EncodedStringWithOptions:0]];
+        }
+        return !source || source[@"pipelines"][pipeline] != nil;
     }
 #if NM_V2_HAS_AIR_CACHE
     void save(const uint8_t *bytes, const NmAirCompiledShader *compiled) {
@@ -22987,7 +22996,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
     NMV2_LOCK(fn) {
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
-        if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
+        if (!(nmArchive && (nmArchive->source || nmArchive->lookups.count)) &&
+            !constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
             !binningPass && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
 #if NM_V2_HAS_AIR_CACHE
@@ -52083,6 +52093,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     NSArray<NMV2Function *> *vsResolvedLinked =
         nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked,
                                        nm_v2_effective_preloaded_libraries(vsPreloaded, vsFn));
+    // Separate the vertex and fragment lists in both PSO keys.
+    if (vsResolvedLinked.count) {
+        uint8_t separator[32]{};
+        linkedHashes.insert(linkedHashes.end(), separator, separator + 32);
+    }
     NSArray<NMV2Function *> *fsResolvedLinked =
         nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked,
                                        nm_v2_effective_preloaded_libraries(fsPreloaded, fsFn));

@@ -3538,12 +3538,6 @@ struct NMV2MTL4PendingWait {
 @end
 
 // ---------------------------------------------------------------------------
-// NMV2MTL4Archive & NMV2MTL4PipelineDataSetSerializer
-// ---------------------------------------------------------------------------
-
-#include "NativeMetalArchive.inc"
-
-// ---------------------------------------------------------------------------
 // NMV2MTL4BinaryFunction
 // ---------------------------------------------------------------------------
 
@@ -3554,6 +3548,7 @@ struct NMV2MTL4PendingWait {
     __strong id<MTLFunction> _function;
     MTLFunctionType _functionType;
     MTL4BinaryFunctionOptions _options;
+    NSDictionary *_entry;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                           name:(nullable NSString *)name
@@ -3664,6 +3659,8 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
     return nil;
 }
 
+#include "NativeMetalArchive.inc"
+
 @interface NMV2MTL4CompilerTask : NMV2Object <MTL4CompilerTask> {
 @public
     __strong id<MTL4Compiler> _compiler;
@@ -3712,18 +3709,42 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
 
 static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *stage,
                                    id<MTLDevice> device, NSError **error) {
-    if (stage.binaryLinkedFunctions.count) {
-        if (error) *error = nm_v2_archive_unavailable(@"Metal 4 binary linked functions unavailable");
-        return false;
+    for (NMV2MTL4BinaryFunction *binary in stage.binaryLinkedFunctions) {
+        if (![binary isKindOfClass:NMV2MTL4BinaryFunction.class] || binary->_device != device ||
+            ![binary->_function isKindOfClass:NMV2Function.class]) {
+            if (error) *error = nm_v2_archive_unavailable(@"Foreign or incompatible Metal 4 binary linked function");
+            return false;
+        }
     }
     for (id library in stage.preloadedLibraries) {
         if (![library isKindOfClass:[NMV2DynamicLibrary class]] ||
-            [(NMV2DynamicLibrary *)library device] != device) {
+            [(NMV2DynamicLibrary *)library device] != device ||
+            ((NMV2DynamicLibrary *)library)->_library.device != device) {
             if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Incompatible preloaded library");
             return false;
         }
     }
     return true;
+}
+
+static MTLLinkedFunctions *nm_stage_functions(MTL4PipelineStageDynamicLinkingDescriptor *stage) {
+    if (!stage.binaryLinkedFunctions.count) return nil;
+    NSMutableArray *functions = [NSMutableArray new];
+    for (NMV2MTL4BinaryFunction *binary in stage.binaryLinkedFunctions)
+        [functions addObject:binary->_function];
+    auto linked = [MTLLinkedFunctions new];
+    linked.binaryFunctions = functions;
+    return linked;
+}
+
+static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *stage) {
+    NSMutableArray *names = [NSMutableArray new], *libraries = [NSMutableArray new];
+    for (NMV2MTL4BinaryFunction *fn in stage.binaryLinkedFunctions)
+        [names addObject:fn->_entry[@"descriptor"]];
+    for (NMV2DynamicLibrary *library in stage.preloadedLibraries)
+        [libraries addObject:@{@"installName":library.installName ?: @"",
+                               @"sha256":nm_archive_digest(library->_library->_metallibData)}];
+    return @{@"binaryLinkedFunctions":names, @"preloadedLibraries":libraries, @"maxCallStackDepth":@(stage.maxCallStackDepth)};
 }
 
 @interface NM4RenderTemplate : NSObject {
@@ -3796,7 +3817,7 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     if (!descriptor) return nil;
     auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
         ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
-    NMArchiveScope recording(serializer && serializer->_binaries, nil,
+    NMArchiveScope recording(serializer && (serializer->_binaries || serializer->_descriptors), nil,
                              nm_task_tables(compilerTaskOptions, _device));
     id<MTLFunction> fn = nm_v2_mtl4_resolve_function(descriptor.computeFunctionDescriptor, error);
     if (!fn) return nil;
@@ -3813,11 +3834,16 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     }
     cpd.supportIndirectCommandBuffers = (descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
     if (!nm_validate_stage_link(dynamicLinkingDescriptor, _device, error)) return nil;
+    cpd.linkedFunctions = nm_stage_functions(dynamicLinkingDescriptor);
     cpd.preloadedLibraries = dynamicLinkingDescriptor.preloadedLibraries;
     if (dynamicLinkingDescriptor.maxCallStackDepth)
         cpd.maxCallStackDepth = dynamicLinkingDescriptor.maxCallStackDepth;
+    if (nmArchive && (cpd.linkedFunctions.binaryFunctions.count || cpd.preloadedLibraries.count))
+        nmArchive->linkage = nm_stage_script(dynamicLinkingDescriptor);
     auto built = [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
-    if (built && recording.records) [serializer record:&recording];
+    if (built && recording.records) [serializer record:&recording descriptor:@{
+        @"kind":@"compute", @"function":fn.name, @"link":nm_stage_script(dynamicLinkingDescriptor),
+        @"maxThreads":@(cpd.maxTotalThreadsPerThreadgroup)}];
     return built;
 }
 
@@ -3838,7 +3864,7 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     }
     auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
         ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
-    NMArchiveScope recording(serializer && serializer->_binaries, nil,
+    NMArchiveScope recording(serializer && (serializer->_binaries || serializer->_descriptors), nil,
                              nm_task_tables(compilerTaskOptions, _device));
     MTL4RenderPipelineDescriptor *d4 = (MTL4RenderPipelineDescriptor *)descriptor;
     id<MTLFunction> vs = nm_v2_mtl4_resolve_function(d4.vertexFunctionDescriptor, error);
@@ -3894,6 +3920,15 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
         auto fragment = dynamicLinkingDescriptor.fragmentLinkingDescriptor;
         if (!nm_validate_stage_link(vertex, _device, error) ||
             !nm_validate_stage_link(fragment, _device, error)) return nil;
+        for (MTL4PipelineStageDynamicLinkingDescriptor *stage in @[dynamicLinkingDescriptor.tileLinkingDescriptor,
+                dynamicLinkingDescriptor.meshLinkingDescriptor, dynamicLinkingDescriptor.objectLinkingDescriptor]) {
+            if (stage.binaryLinkedFunctions.count || stage.preloadedLibraries.count) {
+                if (error) *error = nm_v2_archive_unavailable(@"Tile, mesh and object linkage unavailable for traditional render pipelines");
+                return nil;
+            }
+        }
+        rpd.vertexLinkedFunctions = nm_stage_functions(vertex);
+        rpd.fragmentLinkedFunctions = nm_stage_functions(fragment);
         rpd.vertexPreloadedLibraries = vertex.preloadedLibraries;
         rpd.fragmentPreloadedLibraries = fragment.preloadedLibraries;
         if (vertex.maxCallStackDepth) rpd.maxVertexCallStackDepth = vertex.maxCallStackDepth;
@@ -3907,6 +3942,10 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
                                 base64EncodedStringWithOptions:0];
         objc_setAssociatedObject(rpd, &nm4TemplateKey, suffix, OBJC_ASSOCIATION_COPY_NONATOMIC);
     }
+    if (nmArchive && (rpd.vertexLinkedFunctions.binaryFunctions.count || rpd.fragmentLinkedFunctions.binaryFunctions.count ||
+                      rpd.vertexPreloadedLibraries.count || rpd.fragmentPreloadedLibraries.count))
+        nmArchive->linkage = @{@"vertex":nm_stage_script(dynamicLinkingDescriptor.vertexLinkingDescriptor),
+                               @"fragment":nm_stage_script(dynamicLinkingDescriptor.fragmentLinkingDescriptor)};
     auto built = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
     if (built && base) {
         static std::mutex templateLock;
@@ -3916,7 +3955,10 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
                 objc_setAssociatedObject(built, &nm4TemplateKey, base, OBJC_ASSOCIATION_RETAIN);
         }
     }
-    if (built && recording.records) [serializer record:&recording];
+    if (built && recording.records) [serializer record:&recording descriptor:@{
+        @"kind":@"render", @"vertex":vs.name, @"fragment":fs.name ?: @"", @"samples":@(rpd.rasterSampleCount),
+        @"vertexLink":nm_stage_script(dynamicLinkingDescriptor.vertexLinkingDescriptor),
+        @"fragmentLink":nm_stage_script(dynamicLinkingDescriptor.fragmentLinkingDescriptor)}];
     return built;
 }
 
@@ -3969,28 +4011,26 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
                                                compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                              error:(NSError **)error {
-    (void)compilerTaskOptions;
-    if (!descriptor || !descriptor.functionDescriptor) {
-        if (error) {
-            *error = [NSError errorWithDomain:MTLLibraryErrorDomain
-                                         code:MTLLibraryErrorFunctionNotFound
-                                     userInfo:@{NSLocalizedDescriptionKey: @"MTL4BinaryFunctionDescriptor missing functionDescriptor"}];
+    auto serializer = [_serializer isKindOfClass:NMV2MTL4PipelineDataSetSerializer.class]
+        ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
+    NSUInteger index = 0;
+    for (id archive in compilerTaskOptions.lookupArchives) {
+        if ([archive isKindOfClass:NMV2MTL4Archive.class] &&
+            [(NMV2MTL4Archive *)archive shaderTableForDevice:_device]) {
+            auto hit = (NMV2MTL4BinaryFunction *)[archive newBinaryFunctionWithDescriptor:descriptor error:NULL];
+            if (hit) {
+                if (nm_v2_log_cache_enabled())
+                    fprintf(stderr, "NM binary archive hit index=%lu\n", (unsigned long)index);
+                [serializer recordBinary:hit];
+                if (error) *error = nil;
+                return hit;
+            }
         }
-        return nil;
+        ++index;
     }
-    id<MTLFunction> fn = nm_v2_mtl4_resolve_function(descriptor.functionDescriptor, error);
-    if (!fn) {
-        if (error && !*error) {
-            *error = [NSError errorWithDomain:MTLLibraryErrorDomain
-                                         code:MTLLibraryErrorFunctionNotFound
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to resolve function for MTL4BinaryFunction"}];
-        }
-        return nil;
-    }
-    return [[NMV2MTL4BinaryFunction alloc] initWithDevice:_device
-                                                     name:descriptor.name
-                                                 function:fn
-                                                  options:descriptor.options];
+    auto result = nm_binary_function(_device, descriptor, nil, error);
+    if (result) [serializer recordBinary:result];
+    return result;
 }
 
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
@@ -4249,9 +4289,9 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 }
 
 - (nullable id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor {
-    (void)descriptor;
     if (!nm_v2_metal4_enabled()) return nil;
     auto result = [[NMV2MTL4PipelineDataSetSerializer alloc] initWithDevice:(id<MTLDevice>)self];
+    if (result) result->_descriptors = (descriptor.configuration & MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors) != 0;
     if (result) result->_binaries = (descriptor.configuration & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries) != 0;
     return result;
 }

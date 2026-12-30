@@ -9009,6 +9009,82 @@ static id<MTL4Compiler> p5aCompiler(id<MTLDevice> dev, NSUInteger flags = 3) {
     return [dev newCompilerWithDescriptor:cd error:NULL];
 }
 
+static NSURL *p5aURL() {
+    return [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+}
+
+static void test_metal4_binary_script(id<MTLDevice> dev) {
+    NSError *e = nil;
+    for (NSUInteger flags = 1; flags <= 3; ++flags) {
+        auto c = p5aCompiler(dev, flags);
+        auto ser = c.pipelineDataSetSerializer;
+        assert(![ser serializeAsPipelinesScriptWithError:&e] && e);
+        assert([c newBinaryFunctionWithDescriptor:p5aBinary(dev, 3) compilerTaskOptions:nil error:&e]);
+        e = nil;
+        auto script = [ser serializeAsPipelinesScriptWithError:&e];
+        if (flags & 1) {
+            assert(script && !e && [script isEqual:[ser serializeAsPipelinesScriptWithError:NULL]]);
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:script options:0 error:&e];
+            assert([json[@"binaryFunctions"][@"binary"][@"symbol"] isEqual:@"visible"]);
+        } else assert(!script && e);
+    }
+    printf("PASS: Metal 4 binary script and capture flags\n");
+}
+
+static void test_metal4_binary_archive(id<MTLDevice> dev) {
+    NSError *e = nil;
+    auto url = p5aURL();
+    auto c = p5aCompiler(dev);
+    assert([c newBinaryFunctionWithDescriptor:p5aBinary(dev, 4) compilerTaskOptions:nil error:&e]);
+    assert([c.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:&e]);
+    assert(![c.pipelineDataSetSerializer serializeAsPipelinesScriptWithError:&e]);
+    auto a = [dev newArchiveWithURL:url error:&e];
+    auto f = [a newBinaryFunctionWithDescriptor:p5aBinary(dev, 4) error:&e];
+    assert(f && !e && [[dev functionHandleWithBinaryFunction:f].name isEqual:@"binary"]);
+    assert(![a newBinaryFunctionWithDescriptor:p5aBinary(dev, 5) error:&e] && e);
+    auto name = [MTL4BinaryFunctionDescriptor new];
+    name.name = @"absent";
+    assert(![a newBinaryFunctionWithDescriptor:name error:&e] && e);
+    name.name = @"binary";
+    assert([a newBinaryFunctionWithDescriptor:name error:&e] && !e);
+    NSMutableData *data = [NSMutableData dataWithContentsOfURL:url];
+    ((uint8_t *)data.mutableBytes)[32] ^= 1;
+    assert([data writeToURL:url atomically:YES]);
+    assert(![dev newArchiveWithURL:url error:&e] && e);
+    assert([[NSFileManager defaultManager] removeItemAtURL:url error:NULL]);
+    printf("PASS: Metal 4 binary archive independent descriptors, miss and corruption\n");
+}
+
+static void test_metal4_archive_order(id<MTLDevice> dev) {
+    NSMutableArray *archives = [NSMutableArray new];
+    for (int seed = 1; seed <= 2; ++seed) {
+        auto c = p5aCompiler(dev);
+        auto url = p5aURL();
+        assert([c newBinaryFunctionWithDescriptor:p5aBinary(dev, seed) compilerTaskOptions:nil error:NULL]);
+        assert([c.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:NULL]);
+        [archives addObject:[dev newArchiveWithURL:url error:NULL]];
+        assert([[NSFileManager defaultManager] removeItemAtURL:url error:NULL]);
+    }
+    auto d = [MTL4BinaryFunctionDescriptor new];
+    d.name = @"binary";
+    auto opts = [MTL4CompilerTaskOptions new];
+    auto c = p5aCompiler(dev);
+    NSError *e = nil;
+    assert(![c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e] && e);
+    for (NSUInteger seed = 1; seed <= 2; ++seed) {
+        opts.lookupArchives = archives;
+        assert([c newBinaryFunctionWithDescriptor:d compilerTaskOptions:opts error:&e] && !e);
+        auto url = p5aURL();
+        assert([c.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:&e]);
+        auto captured = [dev newArchiveWithURL:url error:&e];
+        assert([captured newBinaryFunctionWithDescriptor:p5aBinary(dev, seed) error:&e]);
+        assert([[NSFileManager defaultManager] removeItemAtURL:url error:NULL]);
+        [archives exchangeObjectAtIndex:0 withObjectAtIndex:1];
+    }
+    assert([c newBinaryFunctionWithDescriptor:p5aBinary(dev, 9) compilerTaskOptions:opts error:&e] && !e);
+    printf("PASS: Metal 4 ordered archive hits, recapture and fallback\n");
+}
+
 static void test_metal4_stitched_resolution(id<MTLDevice> dev) {
     auto c = p5aCompiler(dev);
     auto d = p5aBinary(dev, 7);
@@ -9022,11 +9098,83 @@ static void test_metal4_stitched_resolution(id<MTLDevice> dev) {
     NSError *e = nil;
     auto fn = [c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e];
     assert(fn && !e && fn.functionType == MTLFunctionTypeVisible);
+    auto url = p5aURL();
+    assert([c.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:&e]);
+    auto archive = [dev newArchiveWithURL:url error:&e];
+    assert([archive newBinaryFunctionWithDescriptor:d error:&e] && !e);
+    assert([[NSFileManager defaultManager] removeItemAtURL:url error:NULL]);
     node.arguments = @[(id)[NSObject new]];
     sd.functionGraph = graph;
     d.functionDescriptor = sd;
     assert(![c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e] && e);
     printf("PASS: Metal 4 stitched AIR graph and unsupported argument\n");
+}
+
+static void test_metal4_dynamic_archive(id<MTLDevice> dev) {
+    auto c = p5aCompiler(dev);
+    NSError *e = nil;
+    auto link = [MTL4PipelineStageDynamicLinkingDescriptor new];
+    auto render = [MTL4RenderPipelineDynamicLinkingDescriptor new];
+    auto cp = [MTL4ComputePipelineDescriptor new];
+    auto rp = [MTL4RenderPipelineDescriptor new];
+    rp.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+#if defined(NM_V2_NO_AIR_COMPILER)
+    auto lib = make_synthetic_visible_library(dev, @[@"p5aCompute", @"p5aVertex", @"p5aFragment"], 7);
+#else
+    assert(getenv("NM_P5A_LIB"));
+    auto lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(getenv("NM_P5A_LIB"))] error:&e];
+#endif
+    assert(lib);
+    cp.computeFunctionDescriptor = p5aFunction(lib, @"p5aCompute");
+    rp.vertexFunctionDescriptor = p5aFunction(lib, @"p5aVertex");
+    rp.fragmentFunctionDescriptor = p5aFunction(lib, @"p5aFragment");
+    link.binaryLinkedFunctions = @[(id)[NSObject new]];
+    render.fragmentLinkingDescriptor.binaryLinkedFunctions = link.binaryLinkedFunctions;
+    assert(![c newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:link compilerTaskOptions:nil error:&e] && e);
+    e = nil;
+    assert(![c newRenderPipelineStateWithDescriptor:rp dynamicLinkingDescriptor:render compilerTaskOptions:nil error:&e] && e);
+#if !defined(NM_V2_NO_AIR_COMPILER)
+    auto d = [MTL4BinaryFunctionDescriptor new];
+    d.name = @"p5aVisible";
+    d.functionDescriptor = p5aFunction(lib, d.name);
+    auto binary = [c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e];
+    assert(binary && !e);
+    link.binaryLinkedFunctions = @[binary];
+    render.fragmentLinkingDescriptor.binaryLinkedFunctions = @[binary];
+    assert([c newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:link compilerTaskOptions:nil error:&e]);
+    assert([c newRenderPipelineStateWithDescriptor:rp dynamicLinkingDescriptor:render compilerTaskOptions:nil error:&e]);
+    auto preload = [MTL4PipelineStageDynamicLinkingDescriptor new];
+    auto dynamic = [dev newDynamicLibrary:lib error:&e];
+    assert(dynamic);
+    preload.preloadedLibraries = @[dynamic];
+    assert([c newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:preload compilerTaskOptions:nil error:&e]);
+    auto script = [c.pipelineDataSetSerializer serializeAsPipelinesScriptWithError:&e];
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:script options:0 error:&e];
+    assert([json[@"pipelines"] count] == 3);
+    auto url = p5aURL();
+    assert([c.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:&e]);
+    auto a = [dev newArchiveWithURL:url error:&e];
+    auto restored = [a newBinaryFunctionWithDescriptor:d error:&e];
+    assert(restored);
+    link.binaryLinkedFunctions = @[restored];
+    render.fragmentLinkingDescriptor.binaryLinkedFunctions = @[restored];
+    assert([a newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:link error:&e]);
+    assert([a newRenderPipelineStateWithDescriptor:rp dynamicLinkingDescriptor:render error:&e]);
+    assert([a newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:preload error:&e]);
+    render.vertexLinkingDescriptor.binaryLinkedFunctions = @[restored];
+    render.fragmentLinkingDescriptor.binaryLinkedFunctions = nil;
+    assert(![a newRenderPipelineStateWithDescriptor:rp dynamicLinkingDescriptor:render error:&e] && e);
+    render.vertexLinkingDescriptor.binaryLinkedFunctions = nil;
+    render.fragmentLinkingDescriptor.binaryLinkedFunctions = @[restored];
+    assert(![a newComputePipelineStateWithDescriptor:cp error:&e] && e);
+    assert(![a newRenderPipelineStateWithDescriptor:rp error:&e] && e);
+    auto opt = [MTL4CompilerTaskOptions new];
+    opt.lookupArchives = @[a];
+    assert([c newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:link compilerTaskOptions:opt error:&e]);
+    assert([c newRenderPipelineStateWithDescriptor:rp dynamicLinkingDescriptor:render compilerTaskOptions:opt error:&e]);
+    assert([[NSFileManager defaultManager] removeItemAtURL:url error:NULL]);
+#endif
+    printf("PASS: Metal 4 dynamic link validation and Mesa archive paths when enabled\n");
 }
 
 static void test_metal4_compiler_tasks_and_counter_entry_size(id<MTLDevice> dev) {
@@ -12028,7 +12176,11 @@ int main() {
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
+        NMV2_RUN_TEST(test_metal4_binary_script, dev);
+        NMV2_RUN_TEST(test_metal4_binary_archive, dev);
+        NMV2_RUN_TEST(test_metal4_archive_order, dev);
         NMV2_RUN_TEST(test_metal4_stitched_resolution, dev);
+        NMV2_RUN_TEST(test_metal4_dynamic_archive, dev);
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
         NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
         NMV2_RUN_TEST(test_metal4_deferred_drawable, dev);

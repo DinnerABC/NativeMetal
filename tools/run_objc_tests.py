@@ -193,7 +193,13 @@ def main() -> int:
                 str(bin_path),
             ]
         )
-        run([str(bin_path)])
+        if with_air and not env.get("NM_P5A_LIB") and env.get("NMV2_OBJC_TEST_FILTER", "") in "test_metal4_dynamic_archive":
+            air = str(td_path / "p5a.air")
+            env["NM_P5A_LIB"] = str(td_path / "p5a.metallib")
+            run(["xcrun", "metal", "-std=metal4.0", f"-fmodules-cache-path={td_path}/modules",
+                 "-c", str(repo_root / "tools/hot/p5a.metal"), "-o", air])
+            run(["xcrun", "metallib", air, "-o", env["NM_P5A_LIB"]])
+        run([str(bin_path)], env=env)
     return 0
 
 
