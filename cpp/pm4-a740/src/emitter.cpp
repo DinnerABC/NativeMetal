@@ -2429,7 +2429,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     f.tile_reset_mask |= NM_DYN_RESET_DEPTH_BIAS;
                     continue;
                 case NM_CMD_SET_DEPTH_BOUNDS:
-                    if (!fused) f.sys_words += 8u;
+                    if (!fused) f.sys_words += 16u;
+                    f.tile_reset_mask |= NM_DYN_RESET_DEPTH_STENCIL;
                     continue;
                 case NM_CMD_SET_BLEND_COLOR:
                     if (!fused) f.sys_words += 8u;
@@ -3203,7 +3204,15 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if (record_only && pstate.per_draw_sds != nullptr && !pstate.binning_only) {
                     auto &ctx = *pstate.per_draw_sds;
                     rs = ctx.begin_scratch_group(128u, 64u);
-                    if (rs == NM_EMIT_OK) rs = emit_depth_stencil_state(ctx.scratch_gw, ds, pstate.dbounds_enabled);
+                    if (rs == NM_EMIT_OK && pstate.last_dbounds_valid) {
+                        const auto bits = pstate.last_dbounds_a0;
+                        rs = emit_depth_bounds_state(ctx.scratch_gw,
+                            std::bit_cast<float>(static_cast<uint32_t>(bits)),
+                            std::bit_cast<float>(static_cast<uint32_t>(bits >> 32)),
+                            pstate.dbounds_enabled, &ds);
+                    } else if (rs == NM_EMIT_OK) {
+                        rs = emit_depth_stencil_state(ctx.scratch_gw, ds, false);
+                    }
                     if (rs == NM_EMIT_OK) {
                         rs = ctx.end_and_emit_scratch_group(
                             dst_writer, PassInnerState::PerDrawSdsCtx::kGidDepthStencil);
@@ -3226,7 +3235,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
             }
             case NM_CMD_SET_DEPTH_BOUNDS: {
                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
-                const bool enable = (c.inline_args[1] & 1ULL) != 0ULL;
+                const bool enable = pstate.has_depth_plane && (c.inline_args[1] & 1ULL) != 0ULL;
                 if (pstate.last_dbounds_valid &&
                     pstate.dbounds_enabled == enable &&
                     pstate.last_dbounds_a0 == c.inline_args[0]) {
@@ -3238,11 +3247,18 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 std::memcpy(&min_b, &min_u, 4);
                 std::memcpy(&max_b, &max_u, 4);
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(8, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(16, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_depth_bounds_state(dst_writer, min_b, max_b, enable,
-                                             pstate.last_ds_valid ? &pstate.last_ds : nullptr);
+                auto *group = record_only && !pstate.binning_only ? pstate.per_draw_sds : nullptr;
+                if (group) {
+                    rs = group->begin_scratch_group(128u, 64u);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                rs = emit_depth_bounds_state(group ? group->scratch_gw : dst_writer, min_b, max_b,
+                                             enable, pstate.last_ds_valid ? &pstate.last_ds : nullptr);
+                if (group && rs == NM_EMIT_OK)
+                    rs = group->end_and_emit_scratch_group(dst_writer, PassInnerState::PerDrawSdsCtx::kGidDepthStencil);
                 if (rs == NM_EMIT_OK) {
                     pstate.last_dbounds_valid = true;
                     pstate.dbounds_enabled = enable;
@@ -5188,6 +5204,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
                                     const auto &c = commands[j];
                                     switch (c.opcode) {
+                                        case NM_CMD_SET_DEPTH_BOUNDS:
                                         case NM_CMD_SET_DEPTH_STENCIL_STATE:
                                             mask |= NM_DYN_RESET_DEPTH_STENCIL;
                                             break;
@@ -5245,7 +5262,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         };
                         auto tile_reset_dwords = [](uint32_t mask) -> uint64_t {
                             uint64_t dw = 0ULL;
-                            if (mask & NM_DYN_RESET_DEPTH_STENCIL) dw += 12ULL;
+                            if (mask & NM_DYN_RESET_DEPTH_STENCIL) dw += 15ULL;
                             if (mask & NM_DYN_RESET_BLEND_COLOR)   dw += 5ULL;
                             if (mask & NM_DYN_RESET_DEPTH_BIAS)    dw += 10ULL;
                             if (mask & NM_DYN_RESET_VIEWPORT)      dw += 30ULL;

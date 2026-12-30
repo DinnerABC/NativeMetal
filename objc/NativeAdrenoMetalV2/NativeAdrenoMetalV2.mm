@@ -14811,6 +14811,7 @@ struct NMV2SingleSampleResolveCopy {
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
     NMV2DepthStencilState *_depthStencil;
+    float _depthMinBound, _depthMaxBound;
     // All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
     // for the full command-buffer lifetime; `__unsafe_unretained` avoids 476 ARC store/release
     // operations per render pass (inspired by ios-on-switch-lmao RenderEncoder slimming).
@@ -34428,6 +34429,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
         enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
     }
+    enc->_depthMinBound = 0.f;
+    enc->_depthMaxBound = 1.f;
     if(nm_partial_encoders_enabled() && [desc.rasterizationRateMap isKindOfClass:[NMRateMap class]])
         enc->_rateAttachment=desc.rasterizationRateMap;
     enc->_renderWidth = derivedWidth;
@@ -42914,6 +42917,7 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
         NSArray *resSnap = _icbResources ? [_icbResources copy] : @[];
         id<MTLRenderPipelineState> psoSnap = _pipeline;
         id<MTLDepthStencilState> dsSnap = _depthStencil;
+        const float lo = _depthMinBound, hi = _depthMaxBound;
         MTLRenderPassDescriptor *passDesc = [_passDesc copy];
         if (_hasDrawnInPass) {
             // Preserve prior draws if any already happened in this pass.
@@ -42985,6 +42989,7 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
             }
             [re setRenderPipelineState:psoSnap];
             if (dsSnap) [re setDepthStencilState:dsSnap];
+            if (lo != 0.f || hi != 1.f) [re setDepthTestMinBound:lo maxBound:hi];
             for (id<MTLBuffer> b in resSnap) {
                 [re useResource:b usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
             }
@@ -43801,7 +43806,7 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
     }
 }
 // Tessellation, tile shaders and depth-bounds testing are not supported (supportsTessellation,
-// supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
+// supportsTileShaders is NO). State setters are ignored; draws and
 // dispatches that need them fail the command buffer instead of drawing something else.
 - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
@@ -43814,6 +43819,9 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
     const int32_t rc = nm_v2_batch_set_depth_bounds(_cmdBuf->_batch, minBound, maxBound);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_set_depth_bounds failed"];
+    } else {
+        _depthMinBound = minBound;
+        _depthMaxBound = maxBound;
     }
 }
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
@@ -45224,7 +45232,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsRenderPassWithoutRenderTarget { return NO; }
 - (BOOL)supportsLayeredRendering { return YES; }
 - (BOOL)supportsFragmentOnlyEncoders { return NO; }
-- (BOOL)supportsDepthBoundsTesting { return NO; }
+- (BOOL)supportsDepthBoundsTesting { return YES; }
 - (BOOL)supportsSparseTextures { return NO; }
 - (BOOL)supportsSparseHeaps { return NO; }
 - (BOOL)supportsPlacementSparse { return NO; }

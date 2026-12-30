@@ -12026,6 +12026,26 @@ static void test_metal4_barrier_visibility(id<MTLDevice> dev) {
     printf("PASS: Metal 4 execution and visibility barriers\n");
 }
 
+static void test_metal4_depth_bounds(id<MTLDevice> dev) {
+    assert([[(id)dev valueForKey:@"supportsDepthBoundsTesting"] boolValue]);
+    const float ranges[][2] = {{0,1},{NAN,1},{0,NAN},{-.1f,1},{0,1.1f},{.8f,.3f}};
+    for (const auto &r : ranges) {
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+        [re setDepthTestMinBound:.35f maxBound:.65f];
+        nm_v2_test_mtl4_flush_render_args(re);
+        id raw = [(id)re valueForKey:@"_rawEnc"];
+        assert([[raw valueForKey:@"_depthMinBound"] floatValue] == .35f);
+        [re setDepthTestMinBound:r[0] maxBound:r[1]];
+        bool valid = r[0] == 0 && r[1] == 1;
+        assert([[raw valueForKey:@"_depthMaxBound"] floatValue] == (valid ? 1.f : .65f));
+        [re endEncoding];
+        check_metal4_feedback(dev, cb, valid ? 0 : NM_V2_ERR_INVALID_ARG);
+    }
+    printf("PASS: Metal 4 depth bounds and invalid ranges\n");
+}
+
 static void test_metal4_split_visibility(id<MTLDevice> dev) {
     auto rp = metal4_validation_pass(dev);
     rp.colorAttachments[1].texture = metal4_validation_pass(dev).colorAttachments[0].texture;
@@ -12051,6 +12071,7 @@ static void test_metal4_split_visibility(id<MTLDevice> dev) {
         auto re = [cb renderCommandEncoderWithDescriptor:rp];
         MTLRenderPassDescriptor *desc = [(id)re valueForKey:@"_origRpd"];
         assert(desc.visibilityResultType == rp.visibilityResultType);
+        [re setDepthTestMinBound:.35f maxBound:.65f];
         [re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
         nm_v2_test_mtl4_flush_render_args(re);
         [re setColorAttachmentMap:map];
@@ -12062,6 +12083,8 @@ static void test_metal4_split_visibility(id<MTLDevice> dev) {
         assert(desc.visibilityResultBuffer == rp.visibilityResultBuffer);
         assert(desc.visibilityResultType == MTLVisibilityResultTypeAccumulate);
         id raw = [(id)re valueForKey:@"_rawEnc"];
+        assert([[raw valueForKey:@"_depthMinBound"] floatValue] == .35f);
+        assert([[raw valueForKey:@"_depthMaxBound"] floatValue] == .65f);
         assert([[raw valueForKey:@"_visibilityMode"] unsignedIntegerValue] == MTLVisibilityResultModeCounting);
         assert([[raw valueForKey:@"_visibilityOffset"] unsignedIntegerValue] == 8);
         [re setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
@@ -12212,6 +12235,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
+        NMV2_RUN_TEST(test_metal4_depth_bounds, dev);
         NMV2_RUN_TEST(test_metal4_split_visibility, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif

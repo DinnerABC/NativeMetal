@@ -2566,7 +2566,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         A6XX_SP_PS_CNTL_0(.dword = 0u),
         SP_VS_CONST_CONFIG(A7XX, .constlen = 8u, .enabled = true),
         A6XX_RB_DEPTH_BOUND_MIN(.dword = 0u),
-        A6XX_RB_DEPTH_BOUND_MAX(.dword = 0u),
+        A6XX_RB_DEPTH_BOUND_MAX(.dword = 0x3f800000u),
         GRAS_SU_POLY_OFFSET_SCALE(A7XX, .dword = 0u),
         GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .dword = 0u),
         GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .dword = 0u),

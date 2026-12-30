@@ -5560,6 +5560,29 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
 }
 
 void test_stage_b_run5_frame2_fixes() {
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+        assert(w.ensure_budget(128, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        using nm::pm4::emit_depth_bounds_state;
+        assert(emit_depth_bounds_state(w, .8f, .2f, true, nullptr) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(emit_depth_bounds_state(w, .25f, .75f, true, nullptr) == NM_EMIT_OK);
+        NmDepthStencilPayload ds{};
+        ds.depth_test_enable = ds.depth_write_enable = 1;
+        assert(nm::pm4::emit_depth_stencil_state(w, ds, true) == NM_EMIT_OK);
+        assert(emit_depth_bounds_state(w, 0.f, 1.f, false, nullptr) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch batch{};
+        assert(w.finish(batch) == NM_EMIT_OK);
+        // The first segment also contains the chip initialization stream.
+        assert(batch.words.size() >= 42);
+        const auto *v = batch.words.data() + batch.words.size() - 42;
+        assert(((v[0] >> 8) & 0x3ffff) == REG_A6XX_RB_DEPTH_BOUND_MIN);
+        assert(v[1] == 0x3e800000 && v[2] == 0x3f400000);
+        assert(((v[3] >> 8) & 0x3ffff) == REG_A6XX_RB_DEPTH_CNTL);
+        const auto mask = A6XX_RB_DEPTH_CNTL_Z_BOUNDS_ENABLE | A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE;
+        assert((v[4] & mask) == mask && (v[16] & mask) == mask);
+        assert(v[16] & A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE);
+        assert(v[28] == 0 && v[29] == 0x3f800000 && !(v[31] & mask));
+    }
     // 1. VFD_FETCH_INSTR.UNK30 = 1 + 100% PKT4 for VFD/DS/DB (0 CRB).
     {
         nm::pm4::IbLimits lim{};

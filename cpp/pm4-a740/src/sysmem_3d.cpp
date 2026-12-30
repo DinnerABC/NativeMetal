@@ -4045,14 +4045,14 @@ NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInpu
 
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl,
                                       bool z_bounds_enable) {
-    const bool ztest = pl.depth_test_enable != 0;
+    const bool ztest = pl.depth_test_enable != 0 || z_bounds_enable;
     const bool zwrite = pl.depth_write_enable != 0;
     const bool sten = pl.stencil_enable != 0;
 
     const auto rb_dc = A6XX_RB_DEPTH_CNTL(
         .z_test_enable = ztest,
         .z_write_enable = zwrite,
-        .zfunc = map_compare_func(pl.depth_compare_func),
+        .zfunc = pl.depth_test_enable ? map_compare_func(pl.depth_compare_func) : FUNC_ALWAYS,
         .z_clamp_enable = true,
         .z_read_enable = ztest,
         .z_bounds_enable = z_bounds_enable,
@@ -4127,28 +4127,20 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
 
 NmEmitStatus emit_depth_bounds_state(IbWriter &writer, float min_bound, float max_bound,
                                      bool enable, const NmDepthStencilPayload *ds) {
+    if (!(0.f <= min_bound && min_bound <= max_bound && max_bound <= 1.f))
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
     uint32_t min_bits = 0u, max_bits = 0u;
     std::memcpy(&min_bits, &min_bound, sizeof(min_bits));
     std::memcpy(&max_bits, &max_bound, sizeof(max_bits));
     const uint32_t bounds[2] = {min_bits, max_bits};
     NmEmitStatus st = writer.emit_pkt4(REG_A6XX_RB_DEPTH_BOUND_MIN, bounds, 2);
     if (st != NM_EMIT_OK) return st;
-    if (ds != nullptr) {
-        const auto rb_dc = A6XX_RB_DEPTH_CNTL(
-            .z_test_enable = ds->depth_test_enable != 0,
-            .z_write_enable = ds->depth_write_enable != 0,
-            .zfunc = map_compare_func(ds->depth_compare_func),
-            .z_clamp_enable = true,
-            .z_read_enable = ds->depth_test_enable != 0,
-            .z_bounds_enable = enable,
-        );
-        return writer.emit_reg32(rb_dc);
-    }
-    const auto rb_dc = A6XX_RB_DEPTH_CNTL(
-        .z_clamp_enable = true,
-        .z_bounds_enable = enable,
-    );
-    return writer.emit_reg32(rb_dc);
+    // Keep RB and GRAS consistent even for bounds without a comparison.
+    // A deferred draw-state group must include the entire stencil state too.
+    NmDepthStencilPayload defaults{};
+    defaults.depth_compare_func = NM_COMPARE_ALWAYS;
+    defaults.stencil_read_write_mask = 0xffffffffu;
+    return emit_depth_stencil_state(writer, ds ? *ds : defaults, enable);
 }
 
 // Phase 3 Layer 8A: Dynamic polygon depth bias (GRAS_SU_POLY_OFFSET_{SCALE,OFFSET,CLAMP} +
@@ -4228,7 +4220,7 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
         NmDepthStencilPayload def_ds{};
         def_ds.depth_compare_func = NM_COMPARE_ALWAYS;
         def_ds.stencil_read_write_mask = 0xFFFFFFFFu;
-        st = emit_depth_stencil_state(writer, def_ds);
+        st = emit_depth_bounds_state(writer, 0.f, 1.f, false, &def_ds);
         if (st != NM_EMIT_OK) return st;
     }
     if ((reset_mask & NM_DYN_RESET_BLEND_COLOR) != 0u) {
