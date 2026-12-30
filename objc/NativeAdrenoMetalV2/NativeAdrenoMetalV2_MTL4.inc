@@ -753,6 +753,31 @@ static inline bool nm_v2_mtl4_valid_span(NMV2Buffer *buf, NSUInteger offset, NSU
     return buf && buf->_res.token_id && offset <= buf->_length && size <= buf->_length - offset;
 }
 
+static NMCPUICB *nm4_icb(id<MTLCommandBuffer> cb, id buffer, NSRange range) {
+    NMCPUICB *icb = [buffer isKindOfClass:[NMCPUICB class]] ? buffer : nil;
+    if (!icb || icb.storage.device != cb.device || range.location > icb.size ||
+        range.length > icb.size - range.location) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid CPU ICB or command range");
+        return nil;
+    }
+    return icb;
+}
+
+static bool nm4_icb_range(id<MTLCommandBuffer> cb, MTLGPUAddress va, NSRange *range) {
+    NSUInteger off = 0;
+    auto buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(cb.device), va, &off);
+    MTLIndirectCommandBufferExecutionRange args{};
+    // CPU expansion cannot observe a pending GPU producer.
+    if (!va || (va & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(args)) ||
+        buf.storageMode != MTLStorageModeShared || buf->_gpuEverWritten.load() || !buf.contents) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Expected CPU-authored shared ICB range");
+        return false;
+    }
+    memcpy(&args, (const uint8_t *)buf.contents + off, sizeof(args));
+    *range = NSMakeRange(args.location, args.length);
+    return true;
+}
+
 static void nm4_sample(id<MTLCommandBuffer> underlying, id<MTL4CounterHeap> heap, NSUInteger index) {
     NMV2CommandBuffer *cb = (NMV2CommandBuffer *)underlying;
     if (!cb || !cb->_batch) return;
@@ -1695,25 +1720,33 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
                        indexLimit:indexBufferLength];
 }
 
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
-                      withRange:(NSRange)executionRange {
-    nm_v2_mtl4_flush_render_tables(self);
-    [_enc executeCommandsInBuffer:indirectCommandBuffer withRange:executionRange];
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if ([buffer isKindOfClass:[NMDrawRecords class]] && nm_partial_encoders_enabled()) {
+        nm_v2_mtl4_flush_render_tables(self);
+        [_enc executeCommandsInBuffer:buffer withRange:range];
+        return;
+    }
+    NMCPUICB *icb = nm4_icb(_underlyingCB, buffer, range);
+    if (!icb) return;
+    if (icb.type != MTLIndirectCommandTypeDraw) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Wrong ICB encoder type");
+        return;
+    }
+    for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) {
+        const auto cmd = icb.commands[i];
+        if (!cmd.kind) continue;
+        if (cmd.kind != icb.type || !_savedPso) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid ICB command or missing pipeline");
+            return;
+        }
+        [self drawPrimitives:cmd.primitive vertexStart:cmd.first vertexCount:cmd.count
+               instanceCount:cmd.instances baseInstance:cmd.base];
+    }
 }
 
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
-                 indirectBuffer:(MTLGPUAddress)indirectRangeBuffer {
-    nm_v2_mtl4_flush_render_tables(self);
-    NSUInteger off = 0u;
-    NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectRangeBuffer, &off);
-    if ((indirectRangeBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLIndirectCommandBufferExecutionRange))) {
-        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid ICB range address");
-        return;
-    } else {
-        [_enc executeCommandsInBuffer:indirectCommandBuffer
-                       indirectBuffer:buf
-                 indirectBufferOffset:off];
-    }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(MTLGPUAddress)va {
+    NSRange range{};
+    if (nm4_icb_range(_underlyingCB, va, &range)) [self executeCommandsInBuffer:buffer withRange:range];
 }
 
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
@@ -2298,25 +2331,30 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
     }];
 }
 
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
-                      withRange:(NSRange)executionRange {
-    id<MTLComputeCommandEncoder> ce = [self _ensureCompute];
-    [self _flushComputeArgs:ce];
-    [ce executeCommandsInBuffer:indirectCommandBuffer withRange:executionRange];
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    NMCPUICB *icb = nm4_icb(_underlyingCB, buffer, range);
+    if (!icb) return;
+    if (icb.type == MTLIndirectCommandTypeDraw) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Wrong ICB encoder type");
+        return;
+    }
+    for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) {
+        const auto cmd = icb.commands[i];
+        if (!cmd.kind) continue;
+        if (cmd.kind != icb.type || !_pso) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid ICB command or missing pipeline");
+            return;
+        }
+        if (cmd.kind == MTLIndirectCommandTypeConcurrentDispatch)
+            [self dispatchThreadgroups:cmd.grid threadsPerThreadgroup:cmd.group];
+        else
+            [self dispatchThreads:cmd.grid threadsPerThreadgroup:cmd.group];
+    }
 }
 
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer
-                 indirectBuffer:(MTLGPUAddress)indirectRangeBuffer {
-    id<MTLComputeCommandEncoder> ce = [self _ensureCompute];
-    [self _flushComputeArgs:ce];
-    NSUInteger off = 0u;
-    NMV2Buffer *buf = nm_v2_mtl4_lookup_buf_va(nm_v2_state(_device), indirectRangeBuffer, &off);
-    if ((indirectRangeBuffer & 3) || !nm_v2_mtl4_valid_span(buf, off, sizeof(MTLIndirectCommandBufferExecutionRange))) {
-        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid ICB range address");
-        return;
-    } else {
-        [ce executeCommandsInBuffer:indirectCommandbuffer indirectBuffer:buf indirectBufferOffset:off];
-    }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(MTLGPUAddress)va {
+    NSRange range{};
+    if (nm4_icb_range(_underlyingCB, va, &range)) [self executeCommandsInBuffer:buffer withRange:range];
 }
 
 // --- Blit / Copy operations unified onto MTL4ComputeCommandEncoder ---
@@ -2506,20 +2544,30 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
-    [[self _ensureBlit] resetCommandsInBuffer:buffer withRange:range];
+    [nm4_icb(_underlyingCB, buffer, range) resetWithRange:range];
 }
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
                       sourceRange:(NSRange)sourceRange
                       destination:(id<MTLIndirectCommandBuffer>)destination
                  destinationIndex:(NSUInteger)destinationIndex {
-    [[self _ensureBlit] copyIndirectCommandBuffer:source
-                                      sourceRange:sourceRange
-                                      destination:destination
-                                 destinationIndex:destinationIndex];
+    auto src = nm4_icb(_underlyingCB, source, sourceRange);
+    auto dst = nm4_icb(_underlyingCB, destination, NSMakeRange(destinationIndex, sourceRange.length));
+    if (!src || !dst) return;
+    if (src.type != dst.type) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"ICB type mismatch");
+        return;
+    }
+    memmove(dst.commands + destinationIndex, src.commands + sourceRange.location,
+            sourceRange.length * sizeof(NMCPUCommand));
+}
+- (void)copyCommandsInBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)range
+                 destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)index {
+    [self copyIndirectCommandBuffer:source sourceRange:range destination:destination destinationIndex:index];
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                             withRange:(NSRange)range {
-    [[self _ensureBlit] optimizeIndirectCommandBuffer:indirectCommandBuffer withRange:range];
+    // CPU records are already compact and need no GPU preparation.
+    (void)nm4_icb(_underlyingCB, indirectCommandBuffer, range);
 }
 
 // --- Acceleration Structure operations: backed by SoftRayTracing.inc when NM_V2_TEST_RAYTRACING=1 ---

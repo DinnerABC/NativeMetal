@@ -54434,10 +54434,22 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
     return [self newIndirectArgumentEncoderWithLayout:layout];
 }
-// No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+// Full GPU-authored ICB capability remains disabled.
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {
+    if (descriptor.inheritBuffers && descriptor.inheritPipelineState && maxCount &&
+        maxCount <= 1048576 && !(options & MTLResourceStorageModeMask) &&
+        (descriptor.commandTypes == MTLIndirectCommandTypeDraw ||
+         descriptor.commandTypes == MTLIndirectCommandTypeConcurrentDispatch ||
+         descriptor.commandTypes == MTLIndirectCommandTypeConcurrentDispatchThreads)) {
+        auto icb = [NMCPUICB new];
+        icb.type = descriptor.commandTypes;
+        icb.storage = [(id<MTLDevice>)self newBufferWithLength:maxCount * sizeof(NMCPUCommand) options:options];
+        if (!icb.storage.contents) return nil;
+        [icb resetWithRange:NSMakeRange(0, maxCount)];
+        return (id<MTLIndirectCommandBuffer>)icb;
+    }
     const MTLIndirectCommandType allowedTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
     if(!nm_partial_encoders_enabled() || !maxCount || maxCount>1048576 ||
        !descriptor.commandTypes || (descriptor.commandTypes & ~allowedTypes) != 0 ||

@@ -133,3 +133,54 @@ static_assert(kNMIcbOffIndexType + 4u <= kNMIcbRecordBytes, "record fits");
                0, kNMIcbRecordBytes*range.length);
 }
 @end
+
+// CPU-authored, inherited bindings only. Never interpret GPU memory as ObjC
+// objects. Execute expands a snapshot into ordinary draws or dispatches.
+struct NMCPUCommand {
+    MTLIndirectCommandType kind;
+    MTLSize grid, group;
+    MTLPrimitiveType primitive;
+    NSUInteger first, count, instances, base;
+};
+@interface NMCPUICB : NSObject
+@property(nonatomic,strong) id<MTLBuffer> storage;
+@property(nonatomic) MTLIndirectCommandType type;
+- (NSUInteger)size;
+- (NMCPUCommand *)commands;
+- (void)resetWithRange:(NSRange)range;
+@end
+@interface NMCPUCommandSlot : NSObject
+@property(nonatomic,strong) NMCPUICB *owner;
+@property(nonatomic) NSUInteger index;
+@end
+@implementation NMCPUCommandSlot
+- (void)reset { _owner.commands[_index] = {}; }
+- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n
+         instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+    _owner.commands[_index] = {MTLIndirectCommandTypeDraw, {}, {}, p, s, n, i, b};
+}
+- (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+    _owner.commands[_index] = {MTLIndirectCommandTypeConcurrentDispatch, grid, group, {}, 0,0,0,0};
+}
+- (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+    _owner.commands[_index] = {MTLIndirectCommandTypeConcurrentDispatchThreads, grid, group, {}, 0,0,0,0};
+}
+@end
+@implementation NMCPUICB
+- (id)forwardingTargetForSelector:(SEL)sel { return _storage; }
+- (NSUInteger)size { return _storage.length / sizeof(NMCPUCommand); }
+- (NMCPUCommand *)commands { return (NMCPUCommand *)_storage.contents; }
+- (void)resetWithRange:(NSRange)range {
+    if (range.location <= self.size && range.length <= self.size - range.location)
+        memset(self.commands + range.location, 0, range.length * sizeof(NMCPUCommand));
+}
+- (id)slot:(NSUInteger)i render:(BOOL)render {
+    if (i >= self.size || render != (_type == MTLIndirectCommandTypeDraw)) return nil;
+    auto slot = [NMCPUCommandSlot new];
+    slot.owner = self;
+    slot.index = i;
+    return slot;
+}
+- (id)indirectRenderCommandAtIndex:(NSUInteger)i { return [self slot:i render:YES]; }
+- (id)indirectComputeCommandAtIndex:(NSUInteger)i { return [self slot:i render:NO]; }
+@end

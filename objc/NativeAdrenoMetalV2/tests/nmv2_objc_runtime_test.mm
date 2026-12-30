@@ -12026,6 +12026,64 @@ static void test_metal4_barrier_visibility(id<MTLDevice> dev) {
     printf("PASS: Metal 4 execution and visibility barriers\n");
 }
 
+static void test_metal4_icb(id<MTLDevice> dev) {
+    auto pipeline = make_reflected_pipeline(dev,
+        make_synthetic_ir3_function(dev, @"icb_vs", MTLFunctionTypeVertex),
+        make_synthetic_ir3_function(dev, @"icb_fs", MTLFunctionTypeFragment));
+    auto kernel = make_synthetic_ir3_function(dev, @"icb_cs", MTLFunctionTypeKernel);
+    auto compute = [dev newComputePipelineStateWithFunction:kernel error:nil];
+    auto ranges = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    for (int draw = 0; draw <= 1; ++draw) {
+        auto d = [MTLIndirectCommandBufferDescriptor new];
+        d.commandTypes = draw ? MTLIndirectCommandTypeDraw : MTLIndirectCommandTypeConcurrentDispatch;
+        d.inheritBuffers = d.inheritPipelineState = YES;
+        auto src = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:2 options:0];
+        auto dst = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:2 options:0];
+        assert(src && dst && src.size == 2);
+        auto one = NSMakeRange(0,1), last = NSMakeRange(1,1), bad = NSMakeRange(1,NSUIntegerMax);
+        for (int n = 0; n < 12; ++n) {
+            auto cb = [dev newCommandBuffer];
+            [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+            auto ce = [cb computeCommandEncoder];
+            [ce resetCommandsInBuffer:src withRange:n == 1 ? bad : one];
+            if (draw)
+                [[src indirectRenderCommandAtIndex:0] drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+            else
+                [[src indirectComputeCommandAtIndex:0] concurrentDispatchThreadgroups:MTLSizeMake(1,1,1)
+                    threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [ce copyIndirectCommandBuffer:src sourceRange:n == 2 ? bad : one destination:dst
+                         destinationIndex:n == 3 ? NSUIntegerMax : 1];
+            [ce resetCommandsInBuffer:src withRange:one];
+            [ce optimizeIndirectCommandBuffer:dst withRange:n == 4 ? bad : last];
+            auto va = ranges.gpuAddress + 4;
+            *(MTLIndirectCommandBufferExecutionRange *)((char *)ranges.contents + 4) =
+                MTLIndirectCommandBufferExecutionRangeMake(1,n == 5 ? 2 : 1);
+            if (n == 6) va++;
+            if (n == 7) va += 8;
+            if (n == 8) va = 0;
+            if (n == 9) va = UINT64_MAX - 3;
+            auto execute = [&](auto e) {
+                [e executeCommandsInBuffer:n == 10 ? nil : dst withRange:n == 11 ? bad : last];
+                [e executeCommandsInBuffer:dst indirectBuffer:va];
+            };
+            if (draw) {
+                [ce endEncoding];
+                auto re = [cb renderCommandEncoderWithDescriptor:metal4_validation_pass(dev)];
+                [re setRenderPipelineState:pipeline];
+                execute(re);
+                [re endEncoding];
+            } else {
+                [ce setComputePipelineState:compute];
+                execute(ce);
+                [ce endEncoding];
+            }
+            check_metal4_feedback(dev, cb, n ? NM_V2_ERR_INVALID_ARG : 0);
+        }
+    }
+    puts("PASS: Metal 4 inherited ICB management, direct and shared range execution");
+}
+
 static void test_metal4_depth_bounds(id<MTLDevice> dev) {
     assert([[(id)dev valueForKey:@"supportsDepthBoundsTesting"] boolValue]);
     const float ranges[][2] = {{0,1},{NAN,1},{0,NAN},{-.1f,1},{0,1.1f},{.8f,.3f}};
@@ -12235,6 +12293,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);
+        NMV2_RUN_TEST(test_metal4_icb, dev);
         NMV2_RUN_TEST(test_metal4_depth_bounds, dev);
         NMV2_RUN_TEST(test_metal4_split_visibility, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
