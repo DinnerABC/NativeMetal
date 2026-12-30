@@ -616,7 +616,7 @@ const char *nm_air_compiler_revision(void) {
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
         // v134 lowers runtime air.is_null_texture_* via bindless txs width==0 check.
-        std::string tag = "air-to-nir-v134-vft1-icb2-nulltex-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v134-vft1-icb2-occ1-nulltex-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";

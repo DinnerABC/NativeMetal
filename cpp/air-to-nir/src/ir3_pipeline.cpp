@@ -1,3 +1,4 @@
+#include "large_compute.h"
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
@@ -12494,9 +12495,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // growth (`vc->info.sizedwords <= v->info.sizedwords`) so tight-sy never breaks multi-tap texture batching;
     // loop shaders (`pre_licm_nir != nullptr`) allow <= +10% instruction growth across tight-sy / LICM fallbacks.
     if (!s_no_w8_occ_retry && v->pvtmem_size == 0u) {
+        const bool large_cs = eligible_cs_w8_occ_retry && v->info.double_threadsize &&
+            nm_air::retry_large_compute(cs_wg_size, v->info.max_waves, v->instrlen,
+                                        res.meta.uses_subgroups, v->pvtmem_size);
         const bool want_w128_w8 =
             (eligible_w128_retry || eligible_cs_w8_occ_retry) &&
-            v->info.double_threadsize && v->info.max_waves == 6;
+            v->info.double_threadsize && (v->info.max_waves == 6 || large_cs);
         const bool want_w64_cs_boost =
             eligible_cs_w8_occ_retry && !v->info.double_threadsize &&
             v->info.max_waves < 16 && v->info.max_reg >= 12 && v->info.max_reg <= 23;
@@ -12541,6 +12545,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 if (vc->pvtmem_size != 0u) return false;
                 if (vc->info.double_threadsize != v->info.double_threadsize) return false;
                 if (vc->info.sizedwords > max_dwords) return false;
+                if (large_cs)
+                    return nm_air::better_large_compute(v->info.max_waves, vc->info.max_waves,
+                        v->info.sizedwords, vc->info.sizedwords, vc->pvtmem_size);
                 return want_w128_w8 ? (static_cast<int>(vc->info.max_waves) >= 8)
                                     : (static_cast<int>(vc->info.max_waves) >= static_cast<int>(v->info.max_waves) + 2);
             };

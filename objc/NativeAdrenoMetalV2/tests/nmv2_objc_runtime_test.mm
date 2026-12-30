@@ -10166,6 +10166,20 @@ static void test_metal4_ml_pipeline_and_encoder_e2e(id<MTLDevice> dev) {
     printf("PASS: Metal 4 MLLibrary (.mtlpackage), MTL4MachineLearningPipelineState, and MTL4MachineLearningCommandEncoder E2E\n");
 }
 
+#include "../../../cpp/air-to-nir/src/large_compute.h"
+static void test_metal4_large_compute(id<MTLDevice>) {
+    using namespace nm_air;
+    assert(retry_large_compute(512,4,507,false,0));
+    assert(!retry_large_compute(512,4,507,true,0));
+    assert(!retry_large_compute(128,4,507,false,0));
+    assert(!retry_large_compute(512,4,507,false,512));
+    assert(better_large_compute(4,6,128,128,0));
+    assert(!better_large_compute(4,6,128,129,0));
+    assert(!better_large_compute(4,6,128,120,16));
+    assert(!better_large_compute(4,4,128,120,0));
+    printf("PASS: test_metal4_large_compute\n");
+}
+
 static void test_metal4_rate_map_invariants(id<MTLDevice> dev) {
     const char *prevEnc = getenv("NM_V2_TEST_ENCODERS");
     std::string savedEnc = prevEnc ? prevEnc : "";
@@ -12797,6 +12811,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_reference_workflows_e2e, dev);
         NMV2_RUN_TEST(test_metal4_tensor_lifecycle_slices_and_copies, dev);
         NMV2_RUN_TEST(test_metal4_ml_pipeline_and_encoder_e2e, dev);
+        NMV2_RUN_TEST(test_metal4_large_compute, dev);
         NMV2_RUN_TEST(test_metal4_rate_map_invariants, dev);
         NMV2_RUN_TEST(test_metal4_ml_fp16_prewarm_and_fallback, dev);
         NMV2_RUN_TEST(test_metal4_soft_rt_bvh_instancing_motion_and_curves, dev);
