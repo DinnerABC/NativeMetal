@@ -2979,8 +2979,31 @@ static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL u
 
 static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> ucb, const NMV2MTL4MLDispatch &d);
 
-static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d) {
+static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d, id<MTLHeap> heap) {
     if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
+    auto cb = cb4->_underlyingCB;
+    if (d.pso.device != cb4->_device || d.tensors.size() != d.pso->_bindings.size()) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid ML pipeline or table");
+        return;
+    }
+    for (auto *t : d.tensors) {
+        if (t.device != cb4->_device) {
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Missing or foreign ML tensor");
+            return;
+        }
+    }
+    if (heap) {
+        if (![heap isKindOfClass:[NMV2Heap class]] || heap.device != cb4->_device ||
+            heap.type != MTLHeapTypeAutomatic || !heap.size) {
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid or foreign ML intermediates heap");
+            return;
+        }
+        d.scratch = (NMV2Buffer *)[heap newBufferWithLength:d.pso.intermediatesHeapSize options:heap.resourceOptions];
+        if (!d.scratch || !d.scratch->_res.cpu_ptr) {
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Insufficient or unavailable ML intermediates heap");
+            return;
+        }
+    }
     if (nm_v2_mtl4_try_gpu_matmul(cb4->_device, cb4->_underlyingCB, d)) return;
     // Seal prior GPU work and retain the bindings in the command segment.
     // Subsequent GPU batches and queue feedback must follow ML completion.
@@ -2990,7 +3013,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         if (nm_v2_mtl4_execute_ml_dispatch(snapshot)) return YES;
         if (err) *err = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid or unsupported ML tensor binding");
         return NO;
-    }]) nm_v2_oslog_err("Failed to record ML command segment");
+    }]) nm_v2_mtl4_report_cb_error(parent, NM_V2_ERR_BACKEND, @"Failed to record ML command segment");
 }
 
 @implementation NMV2MTL4CommandBuffer

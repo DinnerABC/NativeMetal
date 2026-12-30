@@ -277,8 +277,8 @@ static inline NMV2Tensor *nm_v2_mtl4_lookup_tensor_rid(uint64_t rid) {
 
     NMV2Buffer *backing = nil;
     if (bufferBacked) {
-        if (![wrappedBuffer isKindOfClass:[NMV2Buffer class]]) {
-            if (error) *error = nm_v2_tensor_error(MTLTensorErrorInvalidDescriptor, @"Backing buffer is not an NMV2Buffer");
+        if (![wrappedBuffer isKindOfClass:[NMV2Buffer class]] || wrappedBuffer.device != device) {
+            if (error) *error = nm_v2_tensor_error(MTLTensorErrorInvalidDescriptor, @"Expected a backing buffer from the tensor device");
             return nil;
         }
         if ((offset % elemSize) != 0u) {

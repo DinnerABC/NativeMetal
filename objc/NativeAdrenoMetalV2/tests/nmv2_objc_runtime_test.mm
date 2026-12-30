@@ -11719,6 +11719,53 @@ static void test_metal4_base_specialization(id<MTLDevice> dev) {
 }
 
 extern "C" bool nm4_test_matches_private(id<MTLBuffer>, NSUInteger, NSData *);
+#include "../../../tools/hot/p5c_chain.h"
+
+static void test_metal4_ml_dynamic_slots(id<MTLDevice> dev) {
+    for (unsigned inputs : {6u, 30u}) {
+        NSError *err = nil;
+        P5CChain chain{};
+        assert(chain.init(dev, inputs, &err));
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        chain.encode(cb, nil);
+        [chain.table setResource:MTLResourceID{} atBufferIndex:inputs+1];
+        check_metal4_feedback(dev, cb, 0);
+        assert(chain.errors() == 0);
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        chain.encode(cb, nil);
+        check_metal4_feedback(dev, cb, NM_V2_ERR_INVALID_ARG);
+    }
+    P5CChain oversized{};
+    NSError *err = nil;
+    assert(!oversized.init(dev, 31, &err) && err);
+    puts("PASS: Metal 4 ML 8/32 slots, snapshots, missing high slot and overflow");
+}
+
+static void test_metal4_ml_heap_feedback(id<MTLDevice> dev) {
+    NSError *err = nil;
+    P5CChain chain{};
+    assert(chain.init(dev, 6, &err));
+    auto other = nm_v2_create_host_test_device();
+    assert(other && other != dev);
+    auto hd = [MTLHeapDescriptor new];
+    hd.storageMode = MTLStorageModePrivate;
+    assert(chain.pipeline.intermediatesHeapSize == 8192);
+    for (int mode=0; mode<4; ++mode) {
+        hd.size = mode == 1 ? 4096 : chain.pipeline.intermediatesHeapSize;
+        hd.type = mode == 3 ? MTLHeapTypePlacement : MTLHeapTypeAutomatic;
+        auto heap = [(mode == 2 ? other : dev) newHeapWithDescriptor:hd];
+        assert(heap && !heap.usedSize);
+        auto cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+        chain.encode(cb, heap);
+        assert(heap.usedSize == (mode ? 0 : hd.size));
+        check_metal4_feedback(dev, cb, mode ? NM_V2_ERR_INVALID_ARG : 0);
+        if (!mode) assert(!chain.errors());
+    }
+    puts("PASS: Metal 4 ML private scratch, exhausted, foreign and placement heap feedback");
+}
+
 static void test_metal4_private_counters(id<MTLDevice> dev) {
     auto desc = [MTL4CounterHeapDescriptor new];
     desc.type = MTL4CounterHeapTypeTimestamp;
@@ -12334,6 +12381,8 @@ int main() {
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
         NMV2_RUN_TEST(test_metal4_base_specialization, dev);
+        NMV2_RUN_TEST(test_metal4_ml_dynamic_slots, dev);
+        NMV2_RUN_TEST(test_metal4_ml_heap_feedback, dev);
         NMV2_RUN_TEST(test_metal4_private_counters, dev);
         NMV2_RUN_TEST(test_metal4_residency_snapshot, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);

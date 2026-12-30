@@ -401,6 +401,8 @@ enum NMV2MLOpKind : uint32_t {
     NM_V2_ML_OP_SIGMOID   = 13u,
     NM_V2_ML_OP_SDPA      = 14u,
     NM_V2_ML_OP_CONV2D    = 15u,
+    NM_V2_ML_OP_CHAIN,
+    NM_V2_ML_OP_EMIT,
 };
 
 static inline bool nm_v2_ml_is_unary_op(NMV2MLOpKind k) {
@@ -508,7 +510,7 @@ static bool nm_v2_ml_apply_unary_in_place(NMV2MLOpKind op,
     return true;
 }
 
-static bool nm_v2_ml_apply_post_ops(const std::vector<NMV2MLOpKind> &postOps, NMV2Tensor *outTensor) {
+static bool nm_v2_ml_apply_post_ops(const std::vector<NMV2MLOpKind> &postOps, NMV2Tensor *outTensor, NMV2Buffer *scratch) {
     if (postOps.empty()) return true;
     if (!outTensor || !outTensor->_backingBuffer) return false;
     const bool fp16 = outTensor->_dataType == MTLTensorDataTypeFloat16;
@@ -539,6 +541,19 @@ static bool nm_v2_ml_apply_post_ops(const std::vector<NMV2MLOpKind> &postOps, NM
         if (outTensor->_rank == 4 &&
             (op == NM_V2_ML_OP_SOFTMAX || op == NM_V2_ML_OP_LAYERNORM || op == NM_V2_ML_OP_RMSNORM))
             return false;
+    }
+    if (scratch) {
+        // Row-local unary operators share one workspace across the entire chain.
+        auto *row = (uint8_t *)scratch->_res.cpu_ptr;
+        const size_t bytes = cols * elemSz;
+        if (!row || bytes > scratch.length) return false;
+        for (size_t r = 0; r < rows; ++r) {
+            memcpy(row, base + r * bytes, bytes);
+            for (auto op : postOps)
+                if (!nm_v2_ml_apply_unary_in_place(op, row, cols, 1, fp16)) return false;
+            memcpy(base + r * bytes, row, bytes);
+        }
+        return true;
     }
     for (const NMV2MLOpKind op : postOps) {
         if (!nm_v2_ml_apply_unary_in_place(op, base, cols, rows, fp16)) return false;
@@ -697,8 +712,17 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                (c >= '0' && c <= '9') || c == '_';
     };
+    // Explicit linear program for NativeMetal packages. Never infer extra
+    // inputs or observable outputs from unordered MLIR string tables.
+    constexpr char header[] = "nmv2_chain_f32 ";
+    const bool chain = modelData.length >= sizeof(header)-1 &&
+                       !memcmp(bytes, header, sizeof(header)-1);
     std::vector<NMV2MLOpKind> seqOps;
-    for (size_t i = 0; i < modelData.length;) {
+    for (size_t i = chain ? sizeof(header)-1 : 0; i < modelData.length;) {
+        if (chain && !isName(bytes[i]) && !isspace(bytes[i])) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid ML chain token");
+            return nil;
+        }
         if (!isName(bytes[i])) { ++i; continue; }
         size_t start = i++;
         while (i < modelData.length && isName(bytes[i])) ++i;
@@ -721,8 +745,36 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         else if (matches("sigmoid")) found = NM_V2_ML_OP_SIGMOID;
         else if (matches("scaled_dot_product_attention") || matches("sdpa") || matches("attention")) found = NM_V2_ML_OP_SDPA;
         else if (matches("conv2d") || matches("convolution_2d")) found = NM_V2_ML_OP_CONV2D;
-        else continue;
+        else if (chain && matches("emit")) found = NM_V2_ML_OP_EMIT;
+        else if (!chain) continue;
         seqOps.push_back(found);
+    }
+    if (chain) {
+        // Start with input 0. Binary ops consume one more input, unary
+        // ops update the accumulator and emit snapshots it to the next output.
+        size_t inputs = 1, outputs = 0;
+        bool valid = !seqOps.empty() && seqOps.back() == NM_V2_ML_OP_EMIT;
+        for (auto op : seqOps) {
+            if (op == NM_V2_ML_OP_EMIT) ++outputs;
+            else if (op == NM_V2_ML_OP_ADD || op == NM_V2_ML_OP_MUL ||
+                     op == NM_V2_ML_OP_SUB || op == NM_V2_ML_OP_DIV) ++inputs;
+            else if (!nm_v2_ml_is_unary_op(op)) valid = false;
+        }
+        if (!valid || inputs + outputs > kNmV2Mtl4MaxBufs) {
+            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid ML chain or too many bindings");
+            return nil;
+        }
+        std::vector<NMV2MLBindingSpec> layout;
+        for (size_t i = 0; i < inputs + outputs; ++i) {
+            bool output = i >= inputs;
+            layout.push_back({(output ? "output" : "input") + std::to_string(output ? i-inputs : i),
+                              i, (BOOL)output, MTLTensorDataTypeFloat32, 2u});
+        }
+        auto *lib = [[NMV2MLLibrary alloc] initWithDevice:device entryName:@"main"
+                                                   opKind:NM_V2_ML_OP_CHAIN specs:std::move(layout)];
+        lib->_postOps = std::move(seqOps);
+        lib.label = url.lastPathComponent;
+        return lib;
     }
     if (!seqOps.empty()) {
         bool validChain = true;
@@ -878,7 +930,18 @@ struct NMV2MLConcreteBinding {
     }
 
     // Infer output shapes (Metal tensor extents are innermost-first: [cols, rows])
-    if (_opKind == NM_V2_ML_OP_MATMUL && _bindings.size() == 3u) {
+    if (_opKind == NM_V2_ML_OP_CHAIN) {
+        const auto &first = _bindings.front();
+        for (auto &b : _bindings) {
+            if (!b.isOutput && (b.dims[0] != first.dims[0] || b.dims[1] != first.dims[1])) {
+                if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"ML chain requires matching input shapes");
+                return nil;
+            }
+            b.dims[0] = first.dims[0];
+            b.dims[1] = first.dims[1];
+        }
+        _intermediatesHeapSize = first.dims[0] * first.dims[1] * sizeof(float);
+    } else if (_opKind == NM_V2_ML_OP_MATMUL && _bindings.size() == 3u) {
         const auto &a = _bindings[0]; // [K, M]
         const auto &b = _bindings[1]; // [N, K]
         auto &out = _bindings[2];
@@ -953,6 +1016,22 @@ struct NMV2MLConcreteBinding {
         return nil;
     }
 
+    if (!_postOps.empty() && _opKind != NM_V2_ML_OP_CHAIN) {
+        const auto &out = _bindings.back();
+        NSUInteger row = out.dataType == MTLTensorDataTypeFloat16 ? 2 : 4;
+        for (unsigned i = 0; i < (out.rank == 4 ? 2u : 1u); ++i) {
+            if (__builtin_mul_overflow(row, (NSUInteger)out.dims[i], &row)) {
+                if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"ML scratch size overflow");
+                return nil;
+            }
+        }
+        _intermediatesHeapSize = std::max(_intermediatesHeapSize, row);
+    }
+    if (_intermediatesHeapSize > UINT32_MAX - 63u) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ML scratch exceeds heap buffer limit");
+        return nil;
+    }
+    _intermediatesHeapSize = (_intermediatesHeapSize + 63u) & ~NSUInteger(63);
     NSMutableArray<id<MTLBinding>> *reflBindings = [NSMutableArray arrayWithCapacity:_bindings.size()];
     for (const auto &cb : _bindings) {
         MTLTensorExtents *ext = [[MTLTensorExtents alloc] initWithRank:cb.rank values:cb.dims];
@@ -981,8 +1060,8 @@ struct NMV2MLConcreteBinding {
 
 struct NMV2MTL4MLDispatch {
     __strong NMV2MTL4MachineLearningPipelineState *pso;
-    __strong NMV2Tensor *tensors[4] = {nil, nil, nil, nil};
-    uint32_t tensorCount = 0u;
+    std::vector<NMV2Tensor *> tensors;
+    __strong NMV2Buffer *scratch = nil;
 };
 
 static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(bool fp32) {
@@ -997,10 +1076,10 @@ static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(bool fp32) {
 }
 
 static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
-    if (!d.pso || d.tensorCount < 2u) return false;
+    if (!d.pso || d.tensors.size() < 2u) return false;
     NMV2MTL4MachineLearningPipelineState *pso = d.pso;
-    if (d.tensorCount != pso->_bindings.size() || d.tensorCount > 4u) return false;
-    for (uint32_t i = 0; i < d.tensorCount; ++i) {
+    if (d.tensors.size() != pso->_bindings.size() || d.tensors.size() > kNmV2Mtl4MaxBufs) return false;
+    for (uint32_t i = 0; i < d.tensors.size(); ++i) {
         const auto &spec = pso->_bindings[i];
         NMV2Tensor *t = d.tensors[i];
         if (!t || t->_rank != spec.rank || t->_dataType != spec.dataType) return false;
@@ -1018,17 +1097,57 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             return false;
         }
     }
-    NMV2Tensor *out = d.tensors[d.tensorCount - 1];
-    for (uint32_t i = 0; i + 1 < d.tensorCount; ++i) {
-        NMV2Tensor *in = d.tensors[i];
-        if (in->_backingBuffer == out->_backingBuffer &&
-            in->_bufferOffset < out->_bufferOffset + out->_byteSize &&
-            out->_bufferOffset < in->_bufferOffset + in->_byteSize) return false;
+    for (size_t i = 0; i < d.tensors.size(); ++i) {
+        if (!pso->_bindings[i].isOutput) continue;
+        auto *out = d.tensors[i];
+        for (size_t j = 0; j < i; ++j) {
+            auto *in = d.tensors[j];
+            if (in->_backingBuffer == out->_backingBuffer &&
+                in->_bufferOffset < out->_bufferOffset + out->_byteSize &&
+                out->_bufferOffset < in->_bufferOffset + in->_byteSize) return false;
+        }
+    }
+    if (pso->_opKind == NM_V2_ML_OP_CHAIN) {
+        size_t cols = pso->_bindings[0].dims[0], rows = pso->_bindings[0].dims[1];
+        const size_t count = cols * rows, bytes = count * sizeof(float);
+        std::vector<float *> data;
+        size_t input = 1, output = 0;
+        for (auto *t : d.tensors) {
+            auto *ptr = (uint8_t *)t->_backingBuffer.contents;
+            if (!ptr || t->_bufferOffset % alignof(float) ||
+                t->_bufferOffset > t->_backingBuffer.length ||
+                bytes > t->_backingBuffer.length - t->_bufferOffset) return false;
+            if (!pso->_bindings[data.size()].isOutput) ++output;
+            data.push_back((float *)(ptr + t->_bufferOffset));
+        }
+        std::vector<float> fallback;
+        if (!d.scratch) fallback.resize(count);
+        float *acc = d.scratch ? (float *)d.scratch->_res.cpu_ptr : fallback.data();
+        memcpy(acc, data[0], bytes);
+        for (auto op : pso->_postOps) {
+            if (op == NM_V2_ML_OP_EMIT) {
+                memcpy(data[output++], acc, bytes);
+            } else if (nm_v2_ml_is_unary_op(op)) {
+                if (!nm_v2_ml_apply_unary_in_place(op, (uint8_t *)acc, cols, rows, false)) return false;
+            } else {
+                const float *rhs = data[input++];
+                for (size_t i = 0; i < count; ++i) {
+                    switch (op) {
+                        case NM_V2_ML_OP_ADD: acc[i] += rhs[i]; break;
+                        case NM_V2_ML_OP_SUB: acc[i] -= rhs[i]; break;
+                        case NM_V2_ML_OP_MUL: acc[i] *= rhs[i]; break;
+                        case NM_V2_ML_OP_DIV: acc[i] /= rhs[i]; break;
+                        default: return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
     auto &htp = nm_v2_mtl4_htp_runtime();
 
     if (pso->_opKind == NM_V2_ML_OP_CONV2D) {
-        if (d.tensorCount != 3u) return false;
+        if (d.tensors.size() != 3u) return false;
         auto tX = d.tensors[0];
         auto tW = d.tensors[1];
         auto tY = d.tensors[2];
@@ -1114,7 +1233,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         return true;
     }
 
-    if (pso->_opKind == NM_V2_ML_OP_MATMUL && d.tensorCount >= 3u &&
+    if (pso->_opKind == NM_V2_ML_OP_MATMUL && d.tensors.size() >= 3u &&
         d.tensors[0] && d.tensors[1] && d.tensors[2]) {
         NMV2Tensor *tA = d.tensors[0];
         NMV2Tensor *tB = d.tensors[1];
@@ -1298,7 +1417,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
     // Elementwise ADD / MUL / RELU (FP16 natively on Hexagon HTP, FP32 fallback)
     if ((pso->_opKind == NM_V2_ML_OP_ADD || pso->_opKind == NM_V2_ML_OP_MUL || pso->_opKind == NM_V2_ML_OP_RELU)) {
         const bool unary = (pso->_opKind == NM_V2_ML_OP_RELU);
-        if (d.tensorCount < (unary ? 2u : 3u)) return false;
+        if (d.tensors.size() < (unary ? 2u : 3u)) return false;
         NMV2Tensor *tX = d.tensors[0];
         NMV2Tensor *tW = unary ? nil : d.tensors[1];
         NMV2Tensor *tY = d.tensors[unary ? 1u : 2u];
@@ -1347,7 +1466,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         return true;
     }
     if (pso->_opKind == NM_V2_ML_OP_SUB || pso->_opKind == NM_V2_ML_OP_DIV) {
-        if (d.tensorCount < 3u || pso->_bindings[0].dims[0] <= 0 || pso->_bindings[0].dims[1] <= 0)
+        if (d.tensors.size() < 3u || pso->_bindings[0].dims[0] <= 0 || pso->_bindings[0].dims[1] <= 0)
             return false;
         NMV2Tensor *tX = d.tensors[0];
         NMV2Tensor *tW = d.tensors[1];
@@ -1386,7 +1505,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         return true;
     }
     if (pso->_opKind == NM_V2_ML_OP_SDPA) {
-        if (d.tensorCount < 4u) return false;
+        if (d.tensors.size() < 4u) return false;
         NMV2Tensor *tQ = d.tensors[0], *tK = d.tensors[1], *tV = d.tensors[2], *tO = d.tensors[3];
         if (!tQ || !tK || !tV || !tO ||
             !tQ->_backingBuffer || !tK->_backingBuffer || !tV->_backingBuffer || !tO->_backingBuffer)
@@ -1427,7 +1546,9 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             else reinterpret_cast<float *>(base)[i] = static_cast<float>(v);
         };
         const double scale = 1.0 / sqrt(static_cast<double>(d_k));
-        std::vector<double> scores(seq_k);
+        std::vector<double> fallback;
+        if (!d.scratch) fallback.resize(seq_k);
+        double *scores = d.scratch ? (double *)d.scratch->_res.cpu_ptr : fallback.data();
         htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
         for (size_t i = 0; i < seq_q; ++i) {
             double maxScore = -INFINITY;
@@ -1459,7 +1580,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         pso->_opKind == NM_V2_ML_OP_SOFTMAX ||
         pso->_opKind == NM_V2_ML_OP_LAYERNORM ||
         pso->_opKind == NM_V2_ML_OP_RMSNORM) {
-        if (d.tensorCount < 2u || pso->_bindings[0].dims[0] <= 0 || pso->_bindings[0].dims[1] <= 0)
+        if (d.tensors.size() < 2u || pso->_bindings[0].dims[0] <= 0 || pso->_bindings[0].dims[1] <= 0)
             return false;
         NMV2Tensor *tX = d.tensors[0];
         NMV2Tensor *tY = d.tensors[1];
@@ -1617,9 +1738,9 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
 
 static bool nm_v2_mtl4_execute_ml_dispatch(const NMV2MTL4MLDispatch &d) {
     if (!nm_v2_mtl4_execute_ml_dispatch_impl(d)) return false;
-    if (!d.pso || d.pso->_postOps.empty()) return true;
-    if (d.tensorCount == 0u || d.tensorCount > 4u) return false;
-    return nm_v2_ml_apply_post_ops(d.pso->_postOps, d.tensors[d.tensorCount - 1u]);
+    if (!d.pso || d.pso->_opKind == NM_V2_ML_OP_CHAIN || d.pso->_postOps.empty()) return true;
+    if (d.tensors.size() == 0u || d.tensors.size() > kNmV2Mtl4MaxBufs) return false;
+    return nm_v2_ml_apply_post_ops(d.pso->_postOps, d.tensors.back(), d.scratch);
 }
 
 // ---------------------------------------------------------------------------
@@ -1955,7 +2076,7 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
     if (dis && dis[0] != '\0' && dis[0] != '0') return false;
     NMV2MTL4MachineLearningPipelineState *pso = d.pso;
     if (!pso || pso->_opKind != NM_V2_ML_OP_MATMUL || !pso->_postOps.empty()) return false;
-    if (d.tensorCount < 3u || !d.tensors[0] || !d.tensors[1] || !d.tensors[2]) return false;
+    if (d.tensors.size() < 3u || !d.tensors[0] || !d.tensors[1] || !d.tensors[2]) return false;
     NMV2Tensor *tA = d.tensors[0];
     NMV2Tensor *tB = d.tensors[1];
     NMV2Tensor *tY = d.tensors[2];
@@ -2058,7 +2179,7 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
 @end
 
 // Forward declaration for the ordered ML segment helper (defined after NMV2MTL4CommandBuffer)
-static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d);
+static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d, id<MTLHeap> heap);
 
 static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL update);
 
@@ -2110,20 +2231,19 @@ static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL u
 }
 
 - (void)dispatchNetworkWithIntermediatesHeap:(id<MTLHeap>)heap {
-    (void)heap;
     if (_ended || !_cb4 || !_pso || !_argTable) return;
     NMV2MTL4MLDispatch d;
     d.pso = _pso;
-    const size_t n = std::min<size_t>(_pso->_bindings.size(), 4u);
-    d.tensorCount = (uint32_t)n;
+    const size_t n = _pso->_bindings.size();
+    d.tensors.reserve(n);
     for (size_t i = 0u; i < n; ++i) {
         const NSUInteger idx = _pso->_bindings[i].index;
-        if (idx < kNmV2Mtl4MaxBufs) {
-            const uint64_t rid = _argTable->_buffers[idx].gpuAddress;
-            d.tensors[i] = nm_v2_mtl4_lookup_tensor_rid(rid);
+        if (idx < _argTable->_bufCount && _argTable->_device == _device) {
+            // setResource already resolved and retained this RID under the registry lock.
+            d.tensors.push_back(_argTable->_buffers[idx].tensor);
         }
     }
-    nm_v2_mtl4_cb_append_ml_dispatch(_cb4, std::move(d));
+    nm_v2_mtl4_cb_append_ml_dispatch(_cb4, std::move(d), heap);
 }
 
 - (void)endEncoding {
