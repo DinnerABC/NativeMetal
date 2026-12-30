@@ -12592,6 +12592,20 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
 - (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size;
 @end
 
+// Purge/restore and IOSurface promotion can change tokens without editing a set.
+// Advance only on backing changes, never on ordinary allocations or submissions.
+static std::atomic<uint64_t> nmResidencyEpoch{1};
+@interface NMV2ResidencySnapshot : NSObject {
+@public
+    NSArray<id<MTLAllocation>> *owners;
+    NSMutableArray<NMV2Texture *> *anchors;
+    std::vector<NmV2UseResourceItem> items;
+    uint64_t epoch;
+}
+@end
+@implementation NMV2ResidencySnapshot
+@end
+
 @interface NMV2ResidencySet : NMV2Object <MTLResidencySet> {
 @public
     NMV2Lock _lock;
@@ -12599,10 +12613,12 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
     NSString *_label;
     NSMutableOrderedSet<id<MTLAllocation>> *_pending;
     NSArray<id<MTLAllocation>> *_committed;
+    NMV2ResidencySnapshot *_resolved;
+    uint64_t _pendingVersion, _committedVersion, _sizeEpoch;
     uint64_t _allocatedSize;
     BOOL _resident;
 }
-- (NSArray<id<MTLAllocation>> *)_snapshotAllocations;
+- (NMV2ResidencySnapshot *)_snapshotAllocations;
 @end
 
 // ============================================================================
@@ -14151,7 +14167,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     NSUInteger _numInternalSampleCounters;
     NSUInteger _numRequestedCounters;
     id _counterInfo;
-    NSMutableArray<NMV2ResidencySet *> *_residencySets;
+    NSArray<NMV2ResidencySet *> *_residencySets;
     NSMutableArray<NMV2TransientBO *> *_queueOqScratchIdle;
 }
 - (NMV2TransientBO *)_takeQueueOqScratchBo;
@@ -14561,7 +14577,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _diagMaxCsTpgY;
     uint32_t _diagMaxCsPvt;
     uint32_t _diagMaxCsRegs;
-    NSMutableArray<NSArray<id<MTLAllocation>> *> *_residencySnapshots;
+    NSMutableArray<NMV2ResidencySnapshot *> *_residencySnapshots;
     MTLCommandBufferErrorOption _errorOptions;
     BOOL _profilingEnabled;
     BOOL _sharedIndirectionTable;
@@ -16554,6 +16570,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         _purgedAllocBytes = _res.size_bytes ? _res.size_bytes : (uint64_t)_length;
         toDestroy = _res;
         _res = NmV2ResourceInfo{};
+        nmResidencyEpoch.fetch_add(1, std::memory_order_release);
         _ownedPoolEpoch = 0ULL;
         _backingPurged = YES;
         _purgeableState = MTLPurgeableStateEmpty;
@@ -16590,6 +16607,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                 _purgedAllocBytes = _res.size_bytes ? _res.size_bytes : (uint64_t)_length;
                 toDestroy = _res;
                 _res = NmV2ResourceInfo{};
+                nmResidencyEpoch.fetch_add(1, std::memory_order_release);
                 _ownedPoolEpoch = 0ULL;
             }
             _backingPurged = YES;
@@ -16665,6 +16683,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                     NMV2_LOCK_RAW(_purgeLock) {
                         if (_backingPurged) {
                             _res = info;
+                            nmResidencyEpoch.fetch_add(1, std::memory_order_release);
                             _backingPurged = NO;
                             _purgeableState = MTLPurgeableStateNonVolatile;
                             _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
@@ -17774,6 +17793,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
         _purgedAllocBytes = _res.size_bytes;
         toDestroy = _res;
         _res = NmV2ResourceInfo{};
+        nmResidencyEpoch.fetch_add(1, std::memory_order_release);
         if (_hasUbwcMipLayout) {
             _ubwcRootBoVa = 0ULL;
             _ubwcPixelVa = 0ULL;
@@ -17825,6 +17845,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
                 _purgedAllocBytes = _res.size_bytes;
                 toDestroy = _res;
                 _res = NmV2ResourceInfo{};
+                nmResidencyEpoch.fetch_add(1, std::memory_order_release);
                 if (_hasUbwcMipLayout) {
                     _ubwcRootBoVa = 0ULL;
                     _ubwcPixelVa = 0ULL;
@@ -17973,6 +17994,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
                         NMV2_LOCK_RAW(_purgeLock) {
                             if (_backingPurged) {
                                 _res = info;
+                                nmResidencyEpoch.fetch_add(1, std::memory_order_release);
                                 if (_hasUbwcMipLayout) {
                                     _ubwcRootBoVa = info.gpu_va;
                                     _ubwcPixelVa = info.gpu_va + _ubwcMipLayout.base.pixel_offset;
@@ -21183,6 +21205,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         _purgedAllocBytes = _res.size_bytes;
         toDestroy = _res;
         _res = NmV2ResourceInfo{};
+        nmResidencyEpoch.fetch_add(1, std::memory_order_release);
         _freeRanges.clear();
         _backingPurged = YES;
         _purgeableState = MTLPurgeableStateEmpty;
@@ -21218,6 +21241,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                 _purgedAllocBytes = _res.size_bytes;
                 toDestroy = _res;
                 _res = NmV2ResourceInfo{};
+                nmResidencyEpoch.fetch_add(1, std::memory_order_release);
                 _freeRanges.clear();
                 _backingPurged = YES;
                 _purgeableState = MTLPurgeableStateEmpty;
@@ -21292,6 +21316,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                     NMV2_LOCK(self) {
                         if (_backingPurged) {
                             _res = info;
+                            nmResidencyEpoch.fetch_add(1, std::memory_order_release);
                             _freeRanges.clear();
                             _freeRanges.push_back({0ULL, info.size_bytes});
                             _usedBytes = 0ULL;
@@ -21378,38 +21403,48 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
 - (void)addAllocation:(id<MTLAllocation>)allocation {
     if (!allocation) return;
     NMV2_LOCK(self) {
+        NSUInteger before = _pending.count;
         if (!_pending) _pending = [[NSMutableOrderedSet alloc] init];
         [_pending addObject:allocation];
+        if (before != _pending.count) ++_pendingVersion;
     }
 }
 - (void)addAllocations:(const id<MTLAllocation> _Nonnull[_Nonnull])allocations
                  count:(NSUInteger)count {
     if (!allocations || count == 0) return;
     NMV2_LOCK(self) {
+        NSUInteger before = _pending.count;
         if (!_pending) _pending = [[NSMutableOrderedSet alloc] initWithCapacity:count];
         for (NSUInteger i = 0; i < count; ++i) {
             if (allocations[i]) [_pending addObject:allocations[i]];
         }
+        if (before != _pending.count) ++_pendingVersion;
     }
 }
 - (void)removeAllocation:(id<MTLAllocation>)allocation {
     if (!allocation) return;
     NMV2_LOCK(self) {
+        NSUInteger before = _pending.count;
         [_pending removeObject:allocation];
+        if (before != _pending.count) ++_pendingVersion;
     }
 }
 - (void)removeAllocations:(const id<MTLAllocation> _Nonnull[_Nonnull])allocations
                     count:(NSUInteger)count {
     if (!allocations || count == 0) return;
     NMV2_LOCK(self) {
+        NSUInteger before = _pending.count;
         for (NSUInteger i = 0; i < count; ++i) {
             if (allocations[i]) [_pending removeObject:allocations[i]];
         }
+        if (before != _pending.count) ++_pendingVersion;
     }
 }
 - (void)removeAllAllocations {
     NMV2_LOCK(self) {
+        NSUInteger before = _pending.count;
         [_pending removeAllObjects];
+        if (before != _pending.count) ++_pendingVersion;
     }
 }
 - (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation {
@@ -21430,7 +21465,14 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
 }
 - (void)commit {
     NMV2_LOCK(self) {
-        _committed = _pending ? [_pending.array copy] : @[];
+        const auto epoch = nmResidencyEpoch.load(std::memory_order_acquire);
+        if (_pendingVersion == _committedVersion && _sizeEpoch == epoch) return;
+        if (_pendingVersion != _committedVersion) {
+            _committed = [_pending.array copy];
+            _committedVersion = _pendingVersion;
+            _resolved = nil;
+        }
+        _sizeEpoch = epoch;
         uint64_t total = 0;
         for (id<MTLAllocation> a in _committed) {
             if ([a respondsToSelector:@selector(allocatedSize)]) {
@@ -21442,10 +21484,42 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         _allocatedSize = total;
     }
 }
-- (NSArray<id<MTLAllocation>> *)_snapshotAllocations {
+- (NMV2ResidencySnapshot *)_snapshotAllocations {
     NMV2_LOCK(self) {
-        if (_committed) return _committed;
-        return _pending ? [_pending.array copy] : @[];
+        if (!_committed.count) return nil;
+        const auto epoch = nmResidencyEpoch.load(std::memory_order_acquire);
+        if (_resolved && _resolved->epoch == epoch) return _resolved;
+        auto snap = [NMV2ResidencySnapshot new];
+        snap->owners = _committed;
+        snap->epoch = epoch;
+        snap->items.reserve(_committed.count);
+        auto append = [&](const NmV2ResourceInfo &r, uint32_t write) {
+            if (r.token_id) snap->items.push_back({r.token_id, r.token_generation,
+                                                  r.token_kind, r.token_flags, write, 0u});
+        };
+        for (id a in _committed) {
+            if ([a isKindOfClass:[NMV2Buffer class]]) {
+                auto *buf = (NMV2Buffer *)a;
+                NMV2_LOCK_RAW(buf->_purgeLock) { append(buf->_res, 1); }
+                nm_v2_latch_buffer_gpu_written(buf);
+            } else if ([a isKindOfClass:[NMV2Texture class]]) {
+                auto *tex = (NMV2Texture *)a;
+                const bool write = tex->_desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+                NMV2_LOCK_RAW(tex->_purgeLock) {
+                    append(tex->_res, write);
+                    append(tex->_plane1Res, write);
+                }
+                if (tex->_hasIosurfaceBacking) {
+                    if (!snap->anchors) snap->anchors = [NSMutableArray array];
+                    [snap->anchors addObject:tex];
+                }
+            } else if ([a isKindOfClass:[NMV2Heap class]]) {
+                auto *heap = (NMV2Heap *)a;
+                NMV2_LOCK(heap) { append(heap->_res, 0); }
+            }
+        }
+        _resolved = snap;
+        return snap;
     }
 }
 @end
@@ -27279,9 +27353,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet {
     if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
     NMV2_LOCK(self) {
-        if (!_residencySets) _residencySets = [[NSMutableArray alloc] init];
-        if ([_residencySets indexOfObjectIdenticalTo:(NMV2ResidencySet *)residencySet] == NSNotFound) {
-            [_residencySets addObject:(NMV2ResidencySet *)residencySet];
+        if (!_residencySets || [_residencySets indexOfObjectIdenticalTo:(NMV2ResidencySet *)residencySet] == NSNotFound) {
+            _residencySets = [(_residencySets ?: @[]) arrayByAddingObject:(NMV2ResidencySet *)residencySet];
         }
     }
 }
@@ -27292,7 +27365,9 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet {
     if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
     NMV2_LOCK(self) {
-        [_residencySets removeObjectIdenticalTo:(NMV2ResidencySet *)residencySet];
+        NSMutableArray *updated = [_residencySets mutableCopy];
+        [updated removeObjectIdenticalTo:(NMV2ResidencySet *)residencySet];
+        _residencySets = updated.count ? [updated copy] : nil;
     }
 }
 - (void)removeResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
@@ -27356,7 +27431,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     // still retire in order, but cannot reference a queue residency allocation.
     if (!cb->_mtl4InternalEventOnly) {
         NMV2_LOCK(self) {
-            if (_residencySets.count > 0) queueSets = [_residencySets copy];
+            queueSets = _residencySets;
         }
     }
     for (NMV2ResidencySet *rs in queueSets) {
@@ -27862,57 +27937,15 @@ extern "C" void nm_v2_test_fail_next_residency() { failNextResidency = true; }
 
 static void nm_v2_apply_residency_allocs_to_batch(NMV2CommandBuffer *cb,
                                                   NmV2CommandBatch *batch,
-                                                  NSArray<id<MTLAllocation>> *allocs) {
-    if (!batch || !allocs || allocs.count == 0) return;
-    NmV2UseResourceItem stackItems[64];
-    uint32_t stackCount = 0u;
-    std::vector<NmV2UseResourceItem> heapItems;
-    auto pushItem = [&](uint64_t tid, uint32_t tgen, uint16_t tkind, uint16_t tflags, uint32_t usageFlags) {
-        NmV2UseResourceItem it{tid, tgen, tkind, tflags, usageFlags, 0u};
-        if (heapItems.empty() && stackCount < 64u) {
-            stackItems[stackCount++] = it;
-        } else {
-            if (heapItems.empty()) {
-                heapItems.reserve(128u);
-                heapItems.insert(heapItems.end(), stackItems, stackItems + stackCount);
-            }
-            heapItems.push_back(it);
-        }
-    };
-    for (id<MTLAllocation> a in allocs) {
-        if ([a isKindOfClass:[NMV2Buffer class]]) {
-            NMV2Buffer *b = (NMV2Buffer *)a;
-            if (b->_res.token_id != 0) {
-                nm_v2_latch_buffer_gpu_written(b);
-                pushItem(b->_res.token_id, b->_res.token_generation,
-                         b->_res.token_kind, b->_res.token_flags, 1u);
-            }
-        } else if ([a isKindOfClass:[NMV2Texture class]]) {
-            NMV2Texture *t = (NMV2Texture *)a;
-            const uint32_t isWr = (t->_desc && (t->_desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) ? 1u : 0u;
-            if (t->_res.token_id != 0) {
-                pushItem(t->_res.token_id, t->_res.token_generation,
-                         t->_res.token_kind, t->_res.token_flags, isWr);
-            }
-            if (t->_plane1Res.token_id != 0) {
-                pushItem(t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                         t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWr);
-            }
-        } else if ([a isKindOfClass:[NMV2Heap class]]) {
-            NMV2Heap *h = (NMV2Heap *)a;
-            if (h->_res.token_id != 0) {
-                pushItem(h->_res.token_id, h->_res.token_generation,
-                         h->_res.token_kind, h->_res.token_flags, 0u);
-            }
-        }
-    }
-    const uint32_t total = heapItems.empty() ? stackCount : (uint32_t)heapItems.size();
+                                                  NMV2ResidencySnapshot *snapshot) {
+    if (!batch || !snapshot) return;
+    const uint32_t total = (uint32_t)snapshot->items.size();
     if (total > 0u) {
 #if defined(NM_V2_HOST_TEST)
         if (std::exchange(failNextResidency, false)) batch = nullptr;
 #endif
         const int32_t rc = nm_v2_batch_use_resources_batch(
-            batch, heapItems.empty() ? stackItems : heapItems.data(), total);
+            batch, snapshot->items.data(), total);
         if (__builtin_expect(rc != NM_V2_OK, 0)) {
             NMV2_LOCK(cb) {
                 if (!cb->_error) cb->_error = nm_make_error(rc, @"Residency batch registration failed");
@@ -27954,6 +27987,7 @@ static inline void nm_v2_swap_tex_to_ubwc_backing(NMV2Texture *tex,
         }
         tex->_retiredWsLinearRes = tex->_res;
         tex->_res = newViewInfo;
+        nmResidencyEpoch.fetch_add(1, std::memory_order_release);
         tex->_layout = NM_LAYOUT_UBWC_4;
         tex->_hwSampleCount = 1u;
         tex->_physRange = newRange;
@@ -28104,16 +28138,11 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
     if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
     NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
-    NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
-    if (allocs.count == 0) return;
-    for (id<MTLAllocation> a in allocs) {
-        if ([a isKindOfClass:[NMV2Texture class]]) {
-            NMV2Texture *t = (NMV2Texture *)a;
-            if (__builtin_expect(t->_hasIosurfaceBacking, 0)) {
-                [self _recordLinearAnchorUse:t];
-            }
-        }
-    }
+    auto allocs = [rs _snapshotAllocations];
+    if (!allocs) return;
+    // New segments inherit every registered snapshot in _sealCurrentBatchSegment.
+    if (_residencySnapshots && [_residencySnapshots indexOfObjectIdenticalTo:allocs] != NSNotFound) return;
+    for (NMV2Texture *tex in allocs->anchors) [self _recordLinearAnchorUse:tex];
     if (_batch) nm_v2_apply_residency_allocs_to_batch(self, _batch, allocs);
     for (NMV2CmdSegment *seg in _segments) {
         if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(self, seg->_batch, allocs);
@@ -28524,7 +28553,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         return NO;
     }
     // Each new batch owns independent leases, including deferred ICB batches.
-    for (NSArray *allocations in _residencySnapshots)
+    for (NMV2ResidencySnapshot *allocations in _residencySnapshots)
         nm_v2_apply_residency_allocs_to_batch(self, fresh, allocations);
     NMV2CmdSegment *seg = [[NMV2CmdSegment alloc] init];
     seg->_kind = kNMV2SegGpuBatch;

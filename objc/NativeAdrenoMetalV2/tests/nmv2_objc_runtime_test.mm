@@ -11490,6 +11490,37 @@ static void test_metal4_private_counters(id<MTLDevice> dev) {
     puts("PASS: Metal 4 private_counters");
 }
 
+static void test_metal4_residency_snapshot(id<MTLDevice> dev) {
+    auto rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    auto a = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    auto b = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    [rs addAllocation:a];
+    [rs commit];
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    [cb useResidencySet:rs];
+    id first = [(id)rs valueForKey:@"_resolved"];
+    [rs addAllocation:a];
+    [rs commit];
+    [cb useResidencySet:rs];
+    assert(first && first == [(id)rs valueForKey:@"_resolved"]);
+    [rs removeAllocation:a];
+    [rs addAllocation:b];
+    [cb useResidencySet:rs]; // Pending changes must not leak into recorded work.
+    id raw = [(id)cb valueForKey:@"_underlyingCB"];
+    NSArray *snapshots = [raw valueForKey:@"_residencySnapshots"];
+    assert(snapshots.count == 1);
+    [rs commit];
+    [cb useResidencySet:rs];
+    assert(snapshots.count == 2 && first != [(id)rs valueForKey:@"_resolved"]);
+    [rs removeAllAllocations];
+    [rs commit];
+    [cb useResidencySet:rs];
+    assert(![(id)rs valueForKey:@"_resolved"] && !rs.allocatedSize);
+    check_metal4_feedback(dev, cb, 0);
+    puts("PASS: Metal 4 committed residency version and per-batch deduplication");
+}
+
 static void test_metal4_residency_feedback(id<MTLDevice> dev) {
     auto rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     [rs addAllocation:[dev newBufferWithLength:256 options:MTLResourceStorageModeShared]];
@@ -11875,6 +11906,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
         NMV2_RUN_TEST(test_metal4_base_specialization, dev);
         NMV2_RUN_TEST(test_metal4_private_counters, dev);
+        NMV2_RUN_TEST(test_metal4_residency_snapshot, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);
         NMV2_RUN_TEST(test_metal4_arena_rotation, dev);
         NMV2_RUN_TEST(test_metal4_command_options, dev);
