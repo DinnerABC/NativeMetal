@@ -11408,6 +11408,48 @@ static void check_metal4_feedback(id<MTLDevice> dev, id<MTL4CommandBuffer> cb, N
     assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)));
 }
 
+@interface NM4TestLibrary : NSObject
+@property(nonatomic, strong) id<MTLDevice> device;
+@property(nonatomic) NSUInteger resolutions;
+@end
+@implementation NM4TestLibrary
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name {
+    ++_resolutions;
+    return make_synthetic_ir3_function(_device, name, [name isEqual:@"p3vs"] ?
+                                      MTLFunctionTypeVertex : MTLFunctionTypeFragment);
+}
+@end
+
+static void test_metal4_base_specialization(id<MTLDevice> dev) {
+    auto lib = [NM4TestLibrary new];
+    lib.device = dev;
+    auto fn = [MTL4LibraryFunctionDescriptor new];
+    fn.library = (id)lib;
+    auto d = [MTL4RenderPipelineDescriptor new];
+    fn.name = @"p3vs";
+    d.vertexFunctionDescriptor = fn;
+    fn.name = @"p3fs";
+    d.fragmentFunctionDescriptor = fn;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatUnspecialized;
+    d.colorAttachments[0].writeMask = MTLColorWriteMaskUnspecialized;
+    auto compiler = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
+    NSError *err = nil;
+    auto base = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&err];
+    assert(base && !err && lib.resolutions == 2);
+    auto delta = [MTL4RenderPipelineDescriptor new];
+    delta.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    auto specialize = [&](id<MTLRenderPipelineState> pso) {
+        return [compiler newRenderPipelineStateBySpecializationWithDescriptor:delta pipeline:pso error:&err];
+    };
+    auto first = specialize(base);
+    assert(first && first != base && specialize(base) == first && !err);
+    delta.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
+    assert(specialize(base) && specialize(base) != first && lib.resolutions == 2);
+    assert(!specialize(first) && err);
+    err = nil;
+    assert(!specialize(nil) && err);
+}
+
 static void test_metal4_private_counters(id<MTLDevice> dev) {
     auto desc = [MTL4CounterHeapDescriptor new];
     desc.type = MTL4CounterHeapTypeTimestamp;
@@ -11761,6 +11803,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_sdpa_elem_and_attachment_map, dev);
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
+        NMV2_RUN_TEST(test_metal4_base_specialization, dev);
         NMV2_RUN_TEST(test_metal4_private_counters, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);
         NMV2_RUN_TEST(test_metal4_arena_rotation, dev);

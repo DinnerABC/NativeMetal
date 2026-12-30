@@ -13399,6 +13399,9 @@ struct NMV2FastSpecEntry {
 static constexpr uint32_t kNMV2MaxVertexBindings = 16;
 static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
 
+// Keep unspecialized templates distinct from concrete states with the
+// same fallback formats in the device-wide cache.
+static char nm4TemplateKey;
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
     __weak id<MTLDevice> _device;
@@ -52621,6 +52624,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
     }
     NSString *cacheKey = [[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
+    NSString *templateMask = objc_getAssociatedObject(descriptor, &nm4TemplateKey);
+    if (templateMask) cacheKey = [cacheKey stringByAppendingString:templateMask];
     if (nmArchive && !nmArchive->accepts(cacheKey)) {
         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"NativeMetal archive pipeline miss");
         return nil;

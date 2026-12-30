@@ -3698,6 +3698,29 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     return true;
 }
 
+@interface NM4RenderTemplate : NSObject {
+@public
+    MTLRenderPipelineDescriptor *baseline;
+    uint16_t fields[8];
+    NSCache<NSData *, id<MTLRenderPipelineState>> *variants;
+}
+@end
+@implementation NM4RenderTemplate
+@end
+
+// SDK specialization changes only fields explicitly left unspecialized.
+// The bit positions also define the per-template key order.
+#define NM4_ATTACHMENT_FIELDS(X) \
+    X(0, pixelFormat, MTLPixelFormatUnspecialized, MTLPixelFormatBGRA8Unorm) \
+    X(1, blendingState, MTL4BlendStateUnspecialized, MTL4BlendStateDisabled) \
+    X(2, sourceRGBBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorOne) \
+    X(3, destinationRGBBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorZero) \
+    X(4, sourceAlphaBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorOne) \
+    X(5, destinationAlphaBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorZero) \
+    X(6, rgbBlendOperation, MTLBlendOperationUnspecialized, MTLBlendOperationAdd) \
+    X(7, alphaBlendOperation, MTLBlendOperationUnspecialized, MTLBlendOperationAdd) \
+    X(8, writeMask, MTLColorWriteMaskUnspecialized, MTLColorWriteMaskAll)
+
 @implementation NMV2MTL4Compiler
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(nullable MTL4CompilerDescriptor *)descriptor {
     self = [super init];
@@ -3811,14 +3834,24 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
     rpd.inputPrimitiveTopology = d4.inputPrimitiveTopology;
     rpd.supportIndirectCommandBuffers = (d4.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
 
+    NM4RenderTemplate *base = nil;
     for (NSUInteger i = 0u; i < 8u; ++i) {
         MTL4RenderPipelineColorAttachmentDescriptor *src = d4.colorAttachments[i];
         if (!src || src.pixelFormat == MTLPixelFormatInvalid) continue;
         MTLRenderPipelineColorAttachmentDescriptor *dst = rpd.colorAttachments[i];
-        MTLPixelFormat pf = src.pixelFormat;
-        // Metal 4 base pipelines use MTLPixelFormatUnspecialized (263) before format specialization.
-        if ((NSUInteger)pf == 263u) pf = MTLPixelFormatBGRA8Unorm;
-        dst.pixelFormat = pf;
+        uint16_t mask = 0;
+#define NM4_CHECK(n, field, unset, fallback) if (src.field == unset) mask |= 1u << n;
+        NM4_ATTACHMENT_FIELDS(NM4_CHECK)
+#undef NM4_CHECK
+        if (mask) {
+            if (!base) base = [NM4RenderTemplate new];
+            base->fields[i] = mask;
+            src = [src copy];
+#define NM4_DEFAULT(n, field, unset, fallback) if (mask & (1u << n)) src.field = fallback;
+            NM4_ATTACHMENT_FIELDS(NM4_DEFAULT)
+#undef NM4_DEFAULT
+        }
+        dst.pixelFormat = src.pixelFormat;
         dst.blendingEnabled = (src.blendingState == MTL4BlendStateEnabled);
         dst.sourceRGBBlendFactor = src.sourceRGBBlendFactor;
         dst.destinationRGBBlendFactor = src.destinationRGBBlendFactor;
@@ -3838,7 +3871,21 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
         if (vertex.maxCallStackDepth) rpd.maxVertexCallStackDepth = vertex.maxCallStackDepth;
         if (fragment.maxCallStackDepth) rpd.maxFragmentCallStackDepth = fragment.maxCallStackDepth;
     }
+    if (base) {
+        base->baseline = [rpd copy];
+        base->variants = [NSCache new];
+        base->variants.countLimit = 32;
+        NSString *suffix = [[NSData dataWithBytes:base->fields length:sizeof(base->fields)]
+                                base64EncodedStringWithOptions:0];
+        objc_setAssociatedObject(rpd, &nm4TemplateKey, suffix, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
     auto built = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
+    if (built && base) {
+        @synchronized (built) {
+            if (!objc_getAssociatedObject(built, &nm4TemplateKey))
+                objc_setAssociatedObject(built, &nm4TemplateKey, base, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
     if (built && recording.records) [serializer record:&recording];
     return built;
 }
@@ -3846,8 +3893,47 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
                                                                                    pipeline:(id<MTLRenderPipelineState>)pipeline
                                                                                       error:(NSError **)error {
-    (void)pipeline;
-    return [self newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:error];
+    NM4RenderTemplate *base = objc_getAssociatedObject(pipeline, &nm4TemplateKey);
+    if (!base || ![pipeline isKindOfClass:[NMV2RenderPipelineState class]] ||
+        pipeline.device != _device || ![descriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Expected an unspecialized render pipeline on this device");
+        return nil;
+    }
+    auto d = (MTL4RenderPipelineDescriptor *)descriptor;
+    uint32_t values[8][9] = {};
+    for (NSUInteger i = 0; i < 8; ++i) {
+        if (!base->fields[i]) continue;
+        auto src = d.colorAttachments[i];
+#define NM4_VALUE(n, field, unset, fallback) \
+        if (base->fields[i] & (1u << n)) values[i][n] = src.field == unset ? fallback : src.field;
+        NM4_ATTACHMENT_FIELDS(NM4_VALUE)
+#undef NM4_VALUE
+    }
+    auto key = [NSData dataWithBytes:values length:sizeof(values)];
+    if (auto hit = [base->variants objectForKey:key]) return hit;
+    // Reuse the resolved functions (including constant snapshots), linked
+    // libraries and immutable vertex/sample state. The normal device cache
+    // remains authoritative for shader lowering and the final PSO.
+    MTLRenderPipelineDescriptor *rpd = [base->baseline copy];
+    for (NSUInteger i = 0; i < 8; ++i) {
+        const auto mask = base->fields[i];
+        if (!mask) continue;
+        auto dst = rpd.colorAttachments[i];
+        auto v = values[i];
+        if (mask & 1) dst.pixelFormat = (MTLPixelFormat)v[0];
+        if (mask & 2) dst.blendingEnabled = v[1] == MTL4BlendStateEnabled;
+        if (mask & 4) dst.sourceRGBBlendFactor = (MTLBlendFactor)v[2];
+        if (mask & 8) dst.destinationRGBBlendFactor = (MTLBlendFactor)v[3];
+        if (mask & 16) dst.sourceAlphaBlendFactor = (MTLBlendFactor)v[4];
+        if (mask & 32) dst.destinationAlphaBlendFactor = (MTLBlendFactor)v[5];
+        if (mask & 64) dst.rgbBlendOperation = (MTLBlendOperation)v[6];
+        if (mask & 128) dst.alphaBlendOperation = (MTLBlendOperation)v[7];
+        if (mask & 256) dst.writeMask = (MTLColorWriteMask)v[8];
+    }
+    auto state = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
+    if (state) [base->variants setObject:state forKey:key];
+    return state;
+#undef NM4_ATTACHMENT_FIELDS
 }
 
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
