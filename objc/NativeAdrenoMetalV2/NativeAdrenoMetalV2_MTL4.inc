@@ -3583,7 +3583,63 @@ struct NMV2MTL4PendingWait {
 // NMV2MTL4Compiler
 // ---------------------------------------------------------------------------
 
-static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, NSError **error) {
+static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, NSError **error,
+                                                       unsigned depth = 0) {
+    if (depth > 16) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Nested function descriptor limit exceeded");
+        return nil;
+    }
+    if ([fd isKindOfClass:MTL4StitchedFunctionDescriptor.class]) {
+        auto stitched = (MTL4StitchedFunctionDescriptor *)fd;
+        auto graph = stitched.functionGraph;
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid stitched graph, output or callee");
+        if (![graph isKindOfClass:MTLFunctionStitchingGraph.class] || !graph.outputNode ||
+            ![graph.nodes containsObject:graph.outputNode] || !stitched.functionDescriptors.count) return nil;
+        for (id attribute in graph.attributes) {
+            if (![attribute isKindOfClass:MTLFunctionStitchingAttributeAlwaysInline.class]) {
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unsupported stitch graph attribute");
+                return nil;
+            }
+        }
+        NSMutableArray<NMV2Function *> *functions = [NSMutableArray new];
+        NSMutableSet *names = [NSMutableSet new];
+        for (MTL4FunctionDescriptor *child in stitched.functionDescriptors) {
+            NSError *failure = nil;
+            auto fn = (NMV2Function *)nm_v2_mtl4_resolve_function(child, &failure, depth + 1);
+            if (![fn isKindOfClass:NMV2Function.class] || fn.functionType != MTLFunctionTypeVisible ||
+                (functions.count && functions.firstObject.device != fn.device) ||
+                [names containsObject:fn.name]) {
+                if (failure && error) *error = failure;
+                return nil;
+            }
+            [names addObject:fn.name];
+            [functions addObject:fn];
+        }
+        for (MTLFunctionStitchingFunctionNode *node in graph.nodes) {
+            if (![node isKindOfClass:MTLFunctionStitchingFunctionNode.class] ||
+                ![names containsObject:node.name] || node.controlDependencies.count) {
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unsupported stitch node, dependency or missing symbol");
+                return nil;
+            }
+            for (id arg in node.arguments) {
+                if ([arg isKindOfClass:MTLFunctionStitchingInputNode.class] &&
+                    [(MTLFunctionStitchingInputNode *)arg argumentIndex] <= UINT32_MAX) continue;
+                if ([graph.nodes containsObject:arg]) continue;
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Unsupported stitch argument node");
+                return nil;
+            }
+        }
+        // Use the same deterministic AIR DAG as newLibraryWithStitchedDescriptor:.
+        NMV2Function *result = [NMV2Function new];
+        result->_stitchData = nm_v2_flatten_stitch_graph(graph, functions, result->_bitCodeHash, error);
+        if (!result->_stitchData) return nil;
+        result->_isStitched = YES;
+        result->_device = functions.firstObject.device;
+        result->_name = [graph.functionName copy];
+        result->_functionType = MTLFunctionTypeVisible;
+        if (error) *error = nil;
+        return result;
+    }
     if (!fd) return nil;
     if ([fd isKindOfClass:[MTL4SpecializedFunctionDescriptor class]]) {
         MTL4SpecializedFunctionDescriptor *sfd = (MTL4SpecializedFunctionDescriptor *)fd;
@@ -3598,7 +3654,7 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
             }
             return [lfd.library newFunctionWithName:lfd.name];
         }
-        return nm_v2_mtl4_resolve_function(inner, error);
+        return nm_v2_mtl4_resolve_function(inner, error, depth + 1);
     }
     if ([fd isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
         MTL4LibraryFunctionDescriptor *lfd = (MTL4LibraryFunctionDescriptor *)fd;

@@ -8987,6 +8987,48 @@ static void test_metal4_compute_and_counter_fences(id<MTLDevice> dev) {
     printf("PASS: Metal 4 compute encoder and counter-heap fence synchronization\n");
 }
 
+static MTL4LibraryFunctionDescriptor *p5aFunction(id<MTLLibrary> library, NSString *symbol) {
+    auto fd = [MTL4LibraryFunctionDescriptor new];
+    fd.library = library;
+    fd.name = symbol;
+    return fd;
+}
+
+static MTL4BinaryFunctionDescriptor *p5aBinary(id<MTLDevice> dev, uint8_t seed) {
+    auto d = [MTL4BinaryFunctionDescriptor new];
+    d.name = @"binary";
+    d.functionDescriptor = p5aFunction(make_synthetic_visible_library(dev, @[@"visible"], seed), @"visible");
+    return d;
+}
+
+static id<MTL4Compiler> p5aCompiler(id<MTLDevice> dev, NSUInteger flags = 3) {
+    auto sd = [MTL4PipelineDataSetSerializerDescriptor new];
+    sd.configuration = (MTL4PipelineDataSetSerializerConfiguration)flags;
+    auto cd = [MTL4CompilerDescriptor new];
+    cd.pipelineDataSetSerializer = [dev newPipelineDataSetSerializerWithDescriptor:sd];
+    return [dev newCompilerWithDescriptor:cd error:NULL];
+}
+
+static void test_metal4_stitched_resolution(id<MTLDevice> dev) {
+    auto c = p5aCompiler(dev);
+    auto d = p5aBinary(dev, 7);
+    auto sd = [MTL4StitchedFunctionDescriptor new];
+    sd.functionDescriptors = @[d.functionDescriptor];
+    auto input = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:0];
+    auto node = [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"visible" arguments:@[input] controlDependencies:@[]];
+    auto graph = [[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"out" nodes:@[node] outputNode:node attributes:@[]];
+    sd.functionGraph = graph;
+    d.functionDescriptor = sd;
+    NSError *e = nil;
+    auto fn = [c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e];
+    assert(fn && !e && fn.functionType == MTLFunctionTypeVisible);
+    node.arguments = @[(id)[NSObject new]];
+    sd.functionGraph = graph;
+    d.functionDescriptor = sd;
+    assert(![c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e] && e);
+    printf("PASS: Metal 4 stitched AIR graph and unsupported argument\n");
+}
+
 static void test_metal4_compiler_tasks_and_counter_entry_size(id<MTLDevice> dev) {
     // 1. Device counter heap entry size query.
     assert([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == sizeof(MTL4TimestampHeapEntry));
@@ -11986,6 +12028,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
+        NMV2_RUN_TEST(test_metal4_stitched_resolution, dev);
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
         NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
         NMV2_RUN_TEST(test_metal4_deferred_drawable, dev);

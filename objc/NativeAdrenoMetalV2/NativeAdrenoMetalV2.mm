@@ -50727,7 +50727,6 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     });
 }
 
-#if NM_V2_HAS_AIR_COMPILER
 static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph *graph,
                                                        NSArray<NMV2Function *> *functions,
                                                        uint8_t outHash32[32],
@@ -50852,7 +50851,6 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
     gd->_functions = [functions copy];
     return gd;
 }
-#endif
 
 #if NM_V2_HAS_AIR_COMPILER
 - (NSData *)_nmV2BitcodeForStitchedFunction:(NMV2Function *)cf
