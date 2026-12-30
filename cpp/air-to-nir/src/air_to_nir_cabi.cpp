@@ -1,3 +1,4 @@
+#include "air_to_nir/vft_token.h"
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
@@ -2337,6 +2338,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 return fst;
             }
             const std::string sym = (lf.symbol_name && lf.symbol_name[0]) ? lf.symbol_name : target.entry_name;
+            lopts.runtime_targets.emplace_back(nm_vft_token(lf.entry_name), target);
             lopts.linked_functions[sym] = target;
             const std::string base = strip_vis_suffix(sym);
             lopts.linked_functions[base] = target;

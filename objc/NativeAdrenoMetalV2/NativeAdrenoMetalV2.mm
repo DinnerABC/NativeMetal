@@ -13185,10 +13185,12 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 }
 @end
 
+#include "../../cpp/air-to-nir/include/air_to_nir/vft_token.h"
 @interface NMV2VisibleFunctionTable : NMV2Object <MTLVisibleFunctionTable> {
 @public
     __weak id<MTLDevice> _device;
     NSUInteger _functionCount;
+    id<MTLBuffer> _storage;
     NSMutableArray *_entries;
 }
 @property(copy, nullable) NSString *label;
@@ -25595,8 +25597,9 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     [self _writeHandle:va expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index {
-    (void)visibleFunctionTable;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    uint64_t rid = [visibleFunctionTable isKindOfClass:NMV2VisibleFunctionTable.class] &&
+        visibleFunctionTable.device == _device ? visibleFunctionTable.gpuResourceID._impl : 0;
+    [self _writeHandle:rid expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])visibleFunctionTables withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
@@ -25610,8 +25613,9 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     [self setVisibleFunctionTables:visibleFunctionTables withRange:range];
 }
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atIndex:(NSUInteger)index {
-    (void)intersectionFunctionTable;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    uint64_t rid = [intersectionFunctionTable isKindOfClass:NMV2IntersectionFunctionTable.class] &&
+        intersectionFunctionTable.device == _device ? intersectionFunctionTable.gpuResourceID._impl : 0;
+    [self _writeHandle:rid expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
@@ -26203,6 +26207,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                                   MTLVisibleFunctionTableDescriptor *descriptor) {
     if (!descriptor) return nil;
     NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
+    if (!descriptor.functionCount || descriptor.functionCount > UINT32_MAX / 4u - 1u) return nil;
+    NSUInteger bytes = (descriptor.functionCount + 1) * sizeof(uint32_t);
+    vft->_storage = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!vft->_storage.contents) return nil;
+    memset(vft->_storage.contents, 0, bytes);
+    ((uint32_t *)vft->_storage.contents)[0] = (uint32_t)descriptor.functionCount;
     vft->_device = device;
     vft->_functionCount = descriptor.functionCount;
     vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
@@ -26222,11 +26232,15 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (MTLResourceOptions)unfilteredResourceOptions { return MTLResourceStorageModeShared; }
 - (NSUInteger)protectionOptions { return 0; }
 - (uint64_t)allocationID { return _globalTraceObjectID; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
-- (NSUInteger)allocatedSize { return _functionCount * 8u; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_storage.gpuAddress}; }
+- (NSUInteger)allocatedSize { return _storage.length; }
 - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
     if (index >= _functionCount || !_entries) return;
-    _entries[index] = function ? (id)function : (id)[NSNull null];
+    auto *handle = (NMV2FunctionHandle *)function;
+    if (handle && (![handle isKindOfClass:NMV2FunctionHandle.class] || handle->_device != _device ||
+                   !handle->_function || handle->_functionType != MTLFunctionTypeVisible)) handle = nil;
+    _entries[index] = handle ?: (id)NSNull.null;
+    ((uint32_t *)_storage.contents)[index+1] = handle ? nm_vft_token(handle->_function->_name.UTF8String) : 0;
 }
 - (void)setFunctions:(const id<MTLFunctionHandle> __nullable [__nonnull])functions
            withRange:(NSRange)range {
@@ -38173,6 +38187,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                   atBufferIndex:(NSUInteger)bufferIndex {
     if (bufferIndex >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)bufferIndex;
+    if (visibleFunctionTable && (![visibleFunctionTable isKindOfClass:NMV2VisibleFunctionTable.class] ||
+        visibleFunctionTable.device != _cmdBuf.device)) return;
+    [self setBuffer:visibleFunctionTable ? ((NMV2VisibleFunctionTable *)visibleFunctionTable)->_storage : nil
+                   offset:0 atIndex:bufferIndex];
     if (!visibleFunctionTable) {
         if (!_boundVFTs[bufferIndex]) return;
         _boundVFTs[bufferIndex] = nil;
@@ -40840,6 +40858,10 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
                         atBufferIndex:(NSUInteger)bufferIndex {
     if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)bufferIndex;
+    if (functionTable && (![functionTable isKindOfClass:NMV2VisibleFunctionTable.class] ||
+        functionTable.device != _cmdBuf.device)) return;
+    [self setVertexBuffer:functionTable ? ((NMV2VisibleFunctionTable *)functionTable)->_storage : nil
+                   offset:0 atIndex:bufferIndex];
     if (!functionTable) {
         _slots->vertexVFTs[bufferIndex] = nil;
         _vsVftMask &= ~bit;
@@ -41067,6 +41089,10 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
                           atBufferIndex:(NSUInteger)bufferIndex {
     if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)bufferIndex;
+    if (functionTable && (![functionTable isKindOfClass:NMV2VisibleFunctionTable.class] ||
+        functionTable.device != _cmdBuf.device)) return;
+    [self setFragmentBuffer:functionTable ? ((NMV2VisibleFunctionTable *)functionTable)->_storage : nil
+                   offset:0 atIndex:bufferIndex];
     if (!functionTable) {
         _slots->fragmentVFTs[bufferIndex] = nil;
         _fsVftMask &= ~bit;

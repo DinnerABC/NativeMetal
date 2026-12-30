@@ -9057,6 +9057,50 @@ static void test_metal4_binary_archive(id<MTLDevice> dev) {
     printf("PASS: Metal 4 binary archive independent descriptors, miss and corruption\n");
 }
 
+static void test_metal4_p6_vft(id<MTLDevice> dev) {
+    auto d = [MTLVisibleFunctionTableDescriptor new];
+    d.functionCount = 3;
+    auto create = [&](void) {
+        return ((id (*)(id, SEL, id))objc_msgSend)(dev, @selector(newVisibleFunctionTableWithDescriptor:), d);
+    };
+    id<MTLVisibleFunctionTable> a = create(), b = create();
+    auto f = [p5aCompiler(dev) newBinaryFunctionWithDescriptor:p5aBinary(dev, 1) compilerTaskOptions:nil error:NULL];
+    auto h = [dev functionHandleWithBinaryFunction:f];
+    assert(h && a.gpuResourceID._impl && b.gpuResourceID._impl != a.gpuResourceID._impl);
+    assert(![nm_v2_create_host_test_device() functionHandleWithBinaryFunction:f]);
+    [a setFunction:h atIndex:2];
+    [b setFunction:h atIndex:0];
+    auto ad = [MTLArgumentDescriptor argumentDescriptor];
+    ad.dataType = MTLDataTypeVisibleFunctionTable;
+    ad.arrayLength = 2;
+    auto enc = [dev newArgumentEncoderWithArguments:@[ad]];
+    assert(enc.encodedLength >= 16);
+    auto storage = [dev newBufferWithLength:enc.encodedLength+16 options:MTLResourceStorageModeShared];
+    [enc setArgumentBuffer:storage offset:16];
+    const id<MTLVisibleFunctionTable> pair[] = {a,b};
+    [enc setVisibleFunctionTables:pair withRange:NSMakeRange(0,2)];
+    auto words = (uint64_t *)storage.contents + 2;
+    assert(words[0] == a.gpuResourceID._impl && words[1] == b.gpuResourceID._impl);
+    [enc setVisibleFunctionTable:nil atIndex:1];
+    assert(words[0] == a.gpuResourceID._impl && !words[1]);
+    auto td = [MTL4ArgumentTableDescriptor new];
+    td.maxBufferBindCount = 3;
+    auto table = [dev newArgumentTableWithDescriptor:td error:NULL];
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    auto ce = [cb computeCommandEncoder];
+    [ce setArgumentTable:table];
+    for (int i=0; i<4; ++i) {
+        [table setResource:i==3 ? MTLResourceID{} : pair[i%2].gpuResourceID atBufferIndex:2];
+        uint32_t mask = 0;
+        assert(nm_v2_test_mtl4_flush_compute_args(ce,&mask,nullptr,nullptr));
+        assert(mask == (i==3 ? 0u : 4u));
+    }
+    [ce endEncoding];
+    [cb endCommandBuffer];
+    puts("PASS: Metal 4 Tier 2 VFT array, clear, binary handle and table switch");
+}
+
 static void test_metal4_p6_archive_batch(id<MTLDevice> dev) {
     auto c = p5aCompiler(dev);
     auto url = p5aURL();
@@ -12517,6 +12561,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_binary_script, dev);
         NMV2_RUN_TEST(test_metal4_binary_archive, dev);
+        NMV2_RUN_TEST(test_metal4_p6_vft, dev);
         NMV2_RUN_TEST(test_metal4_p6_archive_batch, dev);
         NMV2_RUN_TEST(test_metal4_archive_order, dev);
         NMV2_RUN_TEST(test_metal4_stitched_resolution, dev);

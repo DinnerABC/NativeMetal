@@ -8382,13 +8382,41 @@ private:
                 out.ptr.byte_offset = nir_imm_int(&b_, 0);
                 return true;
             }
-            if (args.size() < 2 || !args[0].is_ptr || args[0].ptr.kind != PtrKind::VisibleFuncTable || !args[1].ssa) {
+            if (args.size() < 2 || !args[0].is_ptr || (args[0].ptr.kind != PtrKind::VisibleFuncTable && args[0].ptr.kind != PtrKind::GlobalAddr) || !args[1].ssa) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid operands");
             }
             nir_def *vidx = as_u32(args[1].ssa);
             out.is_ptr = true;
             out.ptr.kind = PtrKind::VisibleFuncPtr;
             out.ptr.vft_location = args[0].ptr.vft_location;
+            const auto &table = args[0].ptr;
+            if (!opts_.visible_function_tables.count(table.vft_location) && !opts_.runtime_targets.empty()) {
+                // Direct tables are SSBOs. Tier 2 argument fields carry the same storage VA.
+                nir_def *va = table.kind == PtrKind::GlobalAddr ? effective_global_va(table) : nullptr;
+                nir_if *bound = va ? nir_push_if(&b_, nir_ine_imm(&b_, va, 0)) : nullptr;
+                auto word = [&](nir_def *offset) {
+                    if (va) {
+                        struct _nir_load_global_indices g{};
+                        g.align_mul = 4;
+                        return _nir_build_load_global(&b_, 1, 32, nir_iadd(&b_, va, nir_u2u64(&b_, offset)), g);
+                    }
+                    struct _nir_load_ssbo_indices indices{};
+                    indices.align_mul = 4;
+                    auto buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), table.desc_slot)
+                                               : nir_imm_int(&b_, table.metal_index);
+                    return _nir_build_load_ssbo(&b_, 1, 32, buf, offset, indices);
+                };
+                auto valid = nir_ult(&b_, vidx, word(nir_imm_int(&b_, 0)));
+                auto offset = nir_ishl_imm(&b_, nir_iadd_imm(&b_, vidx, 1), 2);
+                auto token = word(nir_bcsel(&b_, valid, offset, nir_imm_int(&b_, 0)));
+                vidx = nir_bcsel(&b_, valid, token, nir_imm_int(&b_, 0));
+                if (bound) {
+                    nir_push_else(&b_, bound);
+                    auto zero = nir_imm_int(&b_, 0);
+                    nir_pop_if(&b_, bound);
+                    vidx = nir_if_phi(&b_, vidx, zero);
+                }
+            }
             out.ptr.vft_index = vidx;
             out.ptr.byte_offset = vidx;
             return true;
@@ -12149,12 +12177,25 @@ private:
                     return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "indirect/unknown function call");
                 }
                 auto vit = opts_.visible_function_tables.find(fpv.ptr.vft_location);
-                if (vit == opts_.visible_function_tables.end() || vit->second.empty()) {
+                const bool runtime = vit == opts_.visible_function_tables.end();
+                std::vector<LinkedFunctionTarget> linked;
+                std::vector<uint32_t> tokens;
+                if (runtime) {
+                    std::unordered_set<uint32_t> seen;
+                    for (const auto &[token, target] : opts_.runtime_targets) {
+                        if (!token || !seen.insert(token).second)
+                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ambiguous VFT symbol");
+                        linked.push_back(target);
+                        tokens.push_back(token);
+                    }
+                }
+                const auto &table = runtime ? linked : vit->second;
+                if (table.empty()) {
                     return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
                                 "unbound visible_function_table at location_index=" +
                                     std::to_string(fpv.ptr.vft_location));
                 }
-                const auto &table = vit->second;
+
                 struct VftResolved {
                     const AirModule *mod = nullptr;
                     const AirFunction *fn = nullptr;
@@ -12200,8 +12241,8 @@ private:
                 };
                 nir_def *idx_def = fpv.ptr.vft_index ? fpv.ptr.vft_index : nir_imm_int(&b_, 0);
                 uint64_t const_idx = 0;
-                if (targets.size() == 1 || (eval_const_u64(idx_def, const_idx) && const_idx < targets.size())) {
-                    const size_t pick = (targets.size() == 1) ? 0u : static_cast<size_t>(const_idx);
+                if (!runtime && eval_const_u64(idx_def, const_idx) && const_idx < targets.size()) {
+                    const size_t pick = static_cast<size_t>(const_idx);
                     AirVal sub_ret;
                     if (!invoke_vft_target(targets[pick], sub_ret)) {
                         return false;
@@ -12257,24 +12298,17 @@ private:
                     }
                     return out_v;
                 };
-                std::vector<nir_if *> ifs;
+                if (inst.value_id && !has_ret)
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported VFT result");
+                if (has_ret) store_vft(ret_slot, make_zero_val(inst.type_id));
                 for (size_t k = 0; k < targets.size(); ++k) {
-                    const bool is_last = (k + 1 == targets.size());
-                    if (!is_last) {
-                        nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, idx_def, static_cast<int64_t>(k)));
-                        ifs.push_back(nif);
-                    }
+                    if (targets[k].is_empty) continue;
+                    uint32_t key = runtime ? tokens[k] : static_cast<uint32_t>(k);
+                    auto branch = nir_push_if(&b_, nir_ieq_imm(&b_, idx_def, (int32_t)key));
                     AirVal branch_ret;
-                    if (!invoke_vft_target(targets[k], branch_ret)) {
-                        return false;
-                    }
+                    if (!invoke_vft_target(targets[k], branch_ret)) return false;
                     if (has_ret) store_vft(ret_slot, branch_ret);
-                    if (!is_last) {
-                        nir_push_else(&b_, ifs.back());
-                    }
-                }
-                for (auto it = ifs.rbegin(); it != ifs.rend(); ++it) {
-                    nir_pop_if(&b_, *it);
+                    nir_pop_if(&b_, branch);
                 }
                 if (has_ret) {
                     vals[inst.value_id] = load_vft(ret_slot);
@@ -16819,6 +16853,11 @@ private:
                         if (same && !same->is_declaration) return fn_has_convergent_op(m, same);
                     }
                     return false;
+                }
+                for (const auto &entry : opts_.runtime_targets) {
+                    const auto &target = entry.second;
+                    if (target.module && fn_has_convergent_op(target.module.get(),
+                        target.module->find_function_by_name(target.entry_name))) return true;
                 }
                 // Indirect VFT call: conservatively scan bound visible function table targets
                 for (const auto &[loc, tbl] : opts_.visible_function_tables) {

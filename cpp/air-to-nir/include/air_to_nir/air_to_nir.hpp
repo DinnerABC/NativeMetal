@@ -64,6 +64,7 @@ struct LoweringOptions {
     std::vector<UboScalarSpec> ubo_specs;
     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
+    std::vector<std::pair<uint32_t, LinkedFunctionTarget>> runtime_targets;
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;

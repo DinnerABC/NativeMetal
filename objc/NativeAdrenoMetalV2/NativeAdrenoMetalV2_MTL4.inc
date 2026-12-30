@@ -4483,7 +4483,8 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
 }
 
 - (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
-    if (!nm_v2_metal4_enabled() || !function) return nil;
+    if (!nm_v2_metal4_enabled() || ![function isKindOfClass:NMV2MTL4BinaryFunction.class] ||
+        ((NMV2MTL4BinaryFunction *)function)->_device != (id<MTLDevice>)self) return nil;
     NMV2FunctionHandle *h = [[NMV2FunctionHandle alloc] init];
     h->_device = (id<MTLDevice>)self;
     h->_functionType = function.functionType;
