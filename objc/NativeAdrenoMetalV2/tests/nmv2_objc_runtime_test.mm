@@ -11383,6 +11383,44 @@ static void test_metal4_residency_feedback(id<MTLDevice> dev) {
     printf("PASS: Metal 4 residency feedback\n");
 }
 
+static void test_metal4_table_limits(id<MTLDevice> dev) {
+    auto d = [MTL4ArgumentTableDescriptor new];
+    NSError *err = nil;
+    auto empty = [dev newArgumentTableWithDescriptor:d error:&err];
+    assert(empty && !err);
+    auto b = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    [empty setAddress:b.gpuAddress atIndex:0];
+    assert(![[(id)empty valueForKey:@"_bufMask"] unsignedIntValue]);
+    for (unsigned n = 0; n < 4; ++n) {
+        d.maxBufferBindCount = 32 + (n == 1);
+        d.maxTextureBindCount = 128 + (n == 2);
+        d.maxSamplerStateBindCount = 16 + (n == 3);
+        err = nil;
+        auto table = [dev newArgumentTableWithDescriptor:d error:&err];
+        if (n) {
+            assert(!table && err.code == NM_V2_ERR_INVALID_ARG);
+        } else {
+            assert(table && !err);
+            [table setAddress:b.gpuAddress atIndex:31];
+            assert([[(id)table valueForKey:@"_bufMask"] unsignedIntValue] == (1u << 31));
+        }
+    }
+    d.maxBufferBindCount = d.maxTextureBindCount = d.maxSamplerStateBindCount = 1;
+    auto table = [dev newArgumentTableWithDescriptor:d error:nil];
+    d.maxBufferBindCount = 2;
+    auto generation = [&]() { return [[(id)table valueForKey:@"_gen"] unsignedLongLongValue]; };
+    auto before = generation();
+    [table setAddress:b.gpuAddress attributeStride:16 atIndex:0];
+    [table setAddress:b.gpuAddress atIndex:1];
+    [table setResource:MTLResourceID{1} atBufferIndex:1];
+    [table setTexture:MTLResourceID{1} atIndex:1];
+    [table setSamplerState:MTLResourceID{1} atIndex:1];
+    assert(generation() == before);
+    [table setAddress:b.gpuAddress atIndex:0];
+    assert(generation() == before + 1);
+    printf("PASS: Metal 4 table capacity and stride opt-in\n");
+}
+
 static void test_metal4_totk_fixes(id<MTLDevice> dev) {
     // 1. A740 uncompressed linear texture alignment must allow 128B offset/pitch views
     //    for 8B/16B formats (e.g. RGBA16Float / RGBA32Float) without falling back to private.
@@ -11502,6 +11540,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
         NMV2_RUN_TEST(test_metal4_residency_feedback, dev);
+        NMV2_RUN_TEST(test_metal4_table_limits, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);

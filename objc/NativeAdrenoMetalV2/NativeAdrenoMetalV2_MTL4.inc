@@ -299,6 +299,7 @@ struct NMV2MTL4SmpBinding {
     NMV2MTL4BufBinding _buffers[kNmV2Mtl4MaxBufs];
     NMV2MTL4TexBinding _textures[kNmV2Mtl4MaxTexs];
     NMV2MTL4SmpBinding _samplers[kNmV2Mtl4MaxSmps];
+    NSUInteger _bufCount, _texCount, _smpCount;
     BOOL _supportAttributeStrides;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTL4ArgumentTableDescriptor *)descriptor;
@@ -311,7 +312,12 @@ struct NMV2MTL4SmpBinding {
     _device = device;
     _devState = nm_v2_state(device);
     _label = [descriptor.label copy];
-    _supportAttributeStrides = descriptor ? descriptor.supportAttributeStrides : NO;
+    _bufCount = descriptor.maxBufferBindCount;
+    _texCount = descriptor.maxTextureBindCount;
+    _smpCount = descriptor.maxSamplerStateBindCount;
+    if (_bufCount > kNmV2Mtl4MaxBufs || _texCount > kNmV2Mtl4MaxTexs ||
+        _smpCount > kNmV2Mtl4MaxSmps) return nil;
+    _supportAttributeStrides = descriptor.supportAttributeStrides;
     _bufMask = 0u;
     _texMask[0] = 0ULL;
     _texMask[1] = 0ULL;
@@ -329,10 +335,13 @@ struct NMV2MTL4SmpBinding {
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return _label; }
 
-- (void)setAddress:(MTLGPUAddress)gpuAddress
+- (void)_bindAddress:(MTLGPUAddress)gpuAddress
    attributeStride:(NSUInteger)stride
            atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= kNmV2Mtl4MaxBufs) return;
+    if (bindingIndex >= _bufCount) {
+        nm_v2_oslog_err("MTL4 Buf index %lu exceeds table capacity", (unsigned long)bindingIndex);
+        return;
+    }
     NMV2MTL4BufBinding &slot = _buffers[bindingIndex];
     if (slot.gpuAddress != gpuAddress) slot.tensor = nil;
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
@@ -383,18 +392,32 @@ struct NMV2MTL4SmpBinding {
     ++_gen;
 }
 
+- (void)setAddress:(MTLGPUAddress)gpuAddress attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if (!_supportAttributeStrides) {
+        nm_v2_oslog_err("MTL4 dynamic stride requires supportAttributeStrides");
+        return;
+    }
+    [self _bindAddress:gpuAddress attributeStride:stride atIndex:index];
+}
+
 - (void)setAddress:(MTLGPUAddress)gpuAddress atIndex:(NSUInteger)bindingIndex {
-    [self setAddress:gpuAddress attributeStride:0u atIndex:bindingIndex];
+    [self _bindAddress:gpuAddress attributeStride:0u atIndex:bindingIndex];
 }
 
 - (void)setResource:(MTLResourceID)resourceID atBufferIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= kNmV2Mtl4MaxBufs) return;
-    [self setAddress:resourceID._impl attributeStride:0u atIndex:bindingIndex];
+    if (bindingIndex >= _bufCount) {
+        nm_v2_oslog_err("MTL4 Buf index %lu exceeds table capacity", (unsigned long)bindingIndex);
+        return;
+    }
+    [self _bindAddress:resourceID._impl attributeStride:0u atIndex:bindingIndex];
     _buffers[bindingIndex].tensor = nm_v2_mtl4_lookup_tensor_rid(resourceID._impl);
 }
 
 - (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= kNmV2Mtl4MaxTexs) return;
+    if (bindingIndex >= _texCount) {
+        nm_v2_oslog_err("MTL4 Tex index %lu exceeds table capacity", (unsigned long)bindingIndex);
+        return;
+    }
     NMV2MTL4TexBinding &slot = _textures[bindingIndex];
     const uint64_t rid = resourceID._impl;
     const uint64_t curEpoch = gNmV2Mtl4TexEpoch.load(std::memory_order_acquire);
@@ -420,7 +443,10 @@ struct NMV2MTL4SmpBinding {
 }
 
 - (void)setSamplerState:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= kNmV2Mtl4MaxSmps) return;
+    if (bindingIndex >= _smpCount) {
+        nm_v2_oslog_err("MTL4 Smp index %lu exceeds table capacity", (unsigned long)bindingIndex);
+        return;
+    }
     NMV2MTL4SmpBinding &slot = _samplers[bindingIndex];
     const uint64_t rid = resourceID._impl;
     const uint64_t curEpoch = gNmV2Mtl4SmpEpoch.load(std::memory_order_acquire);
@@ -3915,7 +3941,10 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
         if (error) *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:1 userInfo:nil];
         return nil;
     }
-    return [[NMV2MTL4ArgumentTable alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    auto table = [[NMV2MTL4ArgumentTable alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    if (!table && error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+        @"Argument table exceeds buffer/texture/sampler limits (32/128/16)");
+    return table;
 }
 
 - (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
