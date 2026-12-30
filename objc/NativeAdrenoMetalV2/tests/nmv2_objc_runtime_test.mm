@@ -11759,10 +11759,18 @@ extern "C" bool nm4_test_matches_private(id<MTLBuffer>, NSUInteger, NSData *);
 
 #include "../../../tools/hot/p6_tensor.h"
 static void test_metal4_p6_tensor_bindings(id<MTLDevice> dev) {
-    assert(p6TensorCases(dev, ^bool(id<MTL4CommandBuffer> cb, bool invalid) {
-        check_metal4_feedback(dev, cb, invalid ? NM_V2_ERR_INVALID_ARG : 0);
-        return true;
-    }));
+    NSString *prior = NSProcessInfo.processInfo.environment[@"NM_MTL4_ML_DISABLE_GPU_GEMM"];
+    for (int cpu=0; cpu<2; ++cpu) {
+        if (cpu) setenv("NM_MTL4_ML_DISABLE_GPU_GEMM","1",1);
+        else unsetenv("NM_MTL4_ML_DISABLE_GPU_GEMM");
+        assert(p6TensorCases(dev, ^bool(id<MTL4CommandBuffer> cb, bool invalid) {
+            if (invalid) assert(!nm_v2_test_mtl4_cb_has_gpu_commands(cb));
+            check_metal4_feedback(dev, cb, invalid ? NM_V2_ERR_INVALID_ARG : 0);
+            return true;
+        }, true));
+    }
+    if (prior) setenv("NM_MTL4_ML_DISABLE_GPU_GEMM",prior.UTF8String,1);
+    else unsetenv("NM_MTL4_ML_DISABLE_GPU_GEMM");
     puts("PASS: Metal 4 aligned and odd GEMM, shape, stride and partial alias");
 }
 

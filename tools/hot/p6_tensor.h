@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 // NativeMetal synthetic MPS package. Shared between the host fixture and tablet.
-static bool p6TensorCases(id<MTLDevice> dev, bool (^submit)(id<MTL4CommandBuffer>, bool)) {
+static bool p6TensorCases(id<MTLDevice> dev, bool (^submit)(id<MTL4CommandBuffer>, bool), bool host = false) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"nmv2-ml-pkg-%u.mtlpackage", arc4random()]];
@@ -67,6 +67,8 @@ static bool p6TensorCases(id<MTLDevice> dev, bool (^submit)(id<MTL4CommandBuffer
             id<MTLHeap> heap = nil; [enc dispatchNetworkWithIntermediatesHeap:heap];
             [enc endEncoding];
             if (!submit(cb, mode!=0)) return false;
+            // Host Mesa records GPU commands but cannot execute A740 instructions.
+            if (host && !mode && n == 128 && !getenv("NM_MTL4_ML_DISABLE_GPU_GEMM")) continue;
             for (int j=0;j<3*n*n;++j)
                 if (data[j] != (j<2*n*n ? 1 : mode ? -1 : n)) return false;
         }
