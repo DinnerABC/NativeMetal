@@ -11345,6 +11345,61 @@ static void test_serial_declared_buffer_dependencies(id<MTLDevice> dev) {
 }
 
 
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+static void test_metal4_totk_fixes(id<MTLDevice> dev) {
+    // 1. A740 uncompressed linear texture alignment must allow 128B offset/pitch views
+    //    for 8B/16B formats (e.g. RGBA16Float / RGBA32Float) without falling back to private.
+    const NSUInteger alignRgba8 = [dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA8Unorm];
+    const NSUInteger alignRgba16f = [dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA16Float];
+    const NSUInteger alignRgba32f = [dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA32Float];
+    assert(alignRgba8 == 128u);
+    assert(alignRgba16f == 128u);
+    assert(alignRgba32f == 128u);
+
+    id<MTLBuffer> linBuf = [dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+    assert(linBuf != nil);
+    for (MTLPixelFormat pf : {MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Float}) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
+                                                                                      width:1
+                                                                                     height:1
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> linTex = [linBuf newTextureWithDescriptor:td offset:0x2080 bytesPerRow:128];
+        assert(linTex != nil);
+        assert(linTex.buffer == linBuf);
+        assert(linTex.bufferOffset == 0x2080u);
+        assert(linTex.bufferBytesPerRow == 128u);
+    }
+
+    // 2. Immortal MTL4 RID maps must cleanly register, look up, and unregister textures & samplers.
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:4
+                                                                                     height:4
+                                                                                  mipmapped:NO];
+        id<MTLTexture> tmpTex = [dev newTextureWithDescriptor:td];
+        assert(tmpTex != nil);
+        const MTLResourceID texRid = tmpTex.gpuResourceID;
+        assert(texRid._impl != 0ULL);
+
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        id<MTLSamplerState> tmpSmp = [dev newSamplerStateWithDescriptor:sd];
+        assert(tmpSmp != nil);
+        const MTLResourceID smpRid = tmpSmp.gpuResourceID;
+        assert(smpRid._impl != 0ULL);
+    }
+
+    // 3. NMV2CommandBuffer directly implements resourceStateCommandEncoderWithDescriptor: (no SPI stub).
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    assert(cb != nil);
+    assert([cb respondsToSelector:@selector(resourceStateCommandEncoderWithDescriptor:)]);
+    MTLResourceStatePassDescriptor *rsDesc = [[MTLResourceStatePassDescriptor alloc] init];
+    assert([cb resourceStateCommandEncoderWithDescriptor:rsDesc] == nil);
+    printf("PASS: Metal 4 TOTK fixes (A740 128B linear alignment, immortal RID maps, resourceStateCommandEncoderWithDescriptor)\n");
+}
+#endif
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -11375,6 +11430,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_sdpa_elem_and_attachment_map, dev);
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
+        NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);

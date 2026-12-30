@@ -32011,6 +32011,10 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
     NM_V2_NOTE_UNSUPPORTED("");
     return nil;
 }
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
+    (void)descriptor;
+    return [self resourceStateCommandEncoder];
+}
 struct NMV2PassSlotLayout {
     BOOL valid = NO;
     Class arrClass = Nil;
@@ -45411,13 +45415,14 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     if (nm_v2_is_xr10_mtl_format(format)) return 64;
-    // Buffer views use explicit pitch. Do not impose the 256-byte allocator
-    // pitch on the A740 RGBA8 view path (verified with GPU blit + compute).
-    if (format == MTLPixelFormatRGBA8Unorm) {
+    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)format);
+    // Buffer views use explicit pitch (hardware requires 64B base & row pitch).
+    // Do not impose the 256/512-byte allocator pitch on A740 uncompressed linear
+    // views (e.g. RGBA8Unorm / RGBA16Float / RGBA32Float 128B-pitched buffers).
+    if (fmt != NM_FMT_NONE && nm_v2_is_bc_format(fmt) == 0u) {
         NMV2DeviceState *st = nm_v2_state((id<MTLDevice>)self);
         if (st && st->_devInfo.chip_id == NM_ADRENO740_CHIP_ID) return 128;
     }
-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)format);
     return (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, 1);
 }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {

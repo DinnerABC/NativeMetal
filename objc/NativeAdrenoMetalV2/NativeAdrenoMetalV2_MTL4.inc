@@ -38,29 +38,43 @@ static inline BOOL nm_v2_metal4_enabled(void) {
 static os_unfair_lock gNmV2Mtl4RidLock = OS_UNFAIR_LOCK_INIT;
 static std::atomic<uint64_t> gNmV2Mtl4TexEpoch{1ULL};
 static std::atomic<uint64_t> gNmV2Mtl4SmpEpoch{1ULL};
-static std::unordered_map<uint64_t, __unsafe_unretained NMV2Texture *> gNmV2Mtl4TexByRid;
-static std::unordered_map<const void *, uint64_t> gNmV2Mtl4RidByTex;
-static std::unordered_map<uint64_t, __unsafe_unretained NMV2SamplerState *> gNmV2Mtl4SmpByRid;
-static std::unordered_map<const void *, uint64_t> gNmV2Mtl4RidBySmp;
+static std::unordered_map<uint64_t, __unsafe_unretained NMV2Texture *> &nm_v2_mtl4_tex_by_rid(void) {
+    static auto *m = new std::unordered_map<uint64_t, __unsafe_unretained NMV2Texture *>();
+    return *m;
+}
+static std::unordered_map<const void *, uint64_t> &nm_v2_mtl4_rid_by_tex(void) {
+    static auto *m = new std::unordered_map<const void *, uint64_t>();
+    return *m;
+}
+static std::unordered_map<uint64_t, __unsafe_unretained NMV2SamplerState *> &nm_v2_mtl4_smp_by_rid(void) {
+    static auto *m = new std::unordered_map<uint64_t, __unsafe_unretained NMV2SamplerState *>();
+    return *m;
+}
+static std::unordered_map<const void *, uint64_t> &nm_v2_mtl4_rid_by_smp(void) {
+    static auto *m = new std::unordered_map<const void *, uint64_t>();
+    return *m;
+}
 
 static inline void nm_v2_mtl4_register_tex_rid(uint64_t rid, NMV2Texture *tex) {
     if (rid == 0ULL || !tex) return;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
+    auto &texByRid = nm_v2_mtl4_tex_by_rid();
+    auto &ridByTex = nm_v2_mtl4_rid_by_tex();
     // A repeated getter must still detect a resource ID recycled by a different owner.
-    auto current = gNmV2Mtl4TexByRid.find(rid);
-    if (current != gNmV2Mtl4TexByRid.end() && current->second == tex) {
+    auto current = texByRid.find(rid);
+    if (current != texByRid.end() && current->second == tex) {
         os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
         return;
     }
-    auto oldIt = gNmV2Mtl4RidByTex.find((__bridge const void *)tex);
-    if (oldIt != gNmV2Mtl4RidByTex.end() && oldIt->second != rid) {
-        auto rev = gNmV2Mtl4TexByRid.find(oldIt->second);
-        if (rev != gNmV2Mtl4TexByRid.end() && rev->second == tex) {
-            gNmV2Mtl4TexByRid.erase(rev);
+    auto oldIt = ridByTex.find((__bridge const void *)tex);
+    if (oldIt != ridByTex.end() && oldIt->second != rid) {
+        auto rev = texByRid.find(oldIt->second);
+        if (rev != texByRid.end() && rev->second == tex) {
+            texByRid.erase(rev);
         }
     }
-    gNmV2Mtl4TexByRid[rid] = tex;
-    gNmV2Mtl4RidByTex[(__bridge const void *)tex] = rid;
+    texByRid[rid] = tex;
+    ridByTex[(__bridge const void *)tex] = rid;
     gNmV2Mtl4TexEpoch.fetch_add(1ULL, std::memory_order_release);
     os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
 }
@@ -68,13 +82,15 @@ static inline void nm_v2_mtl4_register_tex_rid(uint64_t rid, NMV2Texture *tex) {
 static inline void nm_v2_mtl4_unregister_tex_owner(NMV2Texture *tex) {
     if (!tex) return;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto it = gNmV2Mtl4RidByTex.find((__bridge const void *)tex);
-    if (it != gNmV2Mtl4RidByTex.end()) {
-        auto rev = gNmV2Mtl4TexByRid.find(it->second);
-        if (rev != gNmV2Mtl4TexByRid.end() && rev->second == tex) {
-            gNmV2Mtl4TexByRid.erase(rev);
+    auto &texByRid = nm_v2_mtl4_tex_by_rid();
+    auto &ridByTex = nm_v2_mtl4_rid_by_tex();
+    auto it = ridByTex.find((__bridge const void *)tex);
+    if (it != ridByTex.end()) {
+        auto rev = texByRid.find(it->second);
+        if (rev != texByRid.end() && rev->second == tex) {
+            texByRid.erase(rev);
         }
-        gNmV2Mtl4RidByTex.erase(it);
+        ridByTex.erase(it);
         gNmV2Mtl4TexEpoch.fetch_add(1ULL, std::memory_order_release);
     }
     os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
@@ -84,8 +100,9 @@ static inline NMV2Texture *nm_v2_mtl4_lookup_tex_rid(uint64_t rid) {
     if (rid == 0ULL) return nil;
     NMV2Texture *result = nil;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto it = gNmV2Mtl4TexByRid.find(rid);
-    if (it != gNmV2Mtl4TexByRid.end()) {
+    auto &texByRid = nm_v2_mtl4_tex_by_rid();
+    auto it = texByRid.find(rid);
+    if (it != texByRid.end()) {
         result = it->second;
     }
     os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
@@ -95,21 +112,23 @@ static inline NMV2Texture *nm_v2_mtl4_lookup_tex_rid(uint64_t rid) {
 static inline void nm_v2_mtl4_register_smp_rid(uint64_t rid, NMV2SamplerState *smp) {
     if (rid == 0ULL || !smp) return;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
+    auto &smpByRid = nm_v2_mtl4_smp_by_rid();
+    auto &ridBySmp = nm_v2_mtl4_rid_by_smp();
     // A repeated getter must still detect a resource ID recycled by a different owner.
-    auto current = gNmV2Mtl4SmpByRid.find(rid);
-    if (current != gNmV2Mtl4SmpByRid.end() && current->second == smp) {
+    auto current = smpByRid.find(rid);
+    if (current != smpByRid.end() && current->second == smp) {
         os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
         return;
     }
-    auto oldIt = gNmV2Mtl4RidBySmp.find((__bridge const void *)smp);
-    if (oldIt != gNmV2Mtl4RidBySmp.end() && oldIt->second != rid) {
-        auto rev = gNmV2Mtl4SmpByRid.find(oldIt->second);
-        if (rev != gNmV2Mtl4SmpByRid.end() && rev->second == smp) {
-            gNmV2Mtl4SmpByRid.erase(rev);
+    auto oldIt = ridBySmp.find((__bridge const void *)smp);
+    if (oldIt != ridBySmp.end() && oldIt->second != rid) {
+        auto rev = smpByRid.find(oldIt->second);
+        if (rev != smpByRid.end() && rev->second == smp) {
+            smpByRid.erase(rev);
         }
     }
-    gNmV2Mtl4SmpByRid[rid] = smp;
-    gNmV2Mtl4RidBySmp[(__bridge const void *)smp] = rid;
+    smpByRid[rid] = smp;
+    ridBySmp[(__bridge const void *)smp] = rid;
     gNmV2Mtl4SmpEpoch.fetch_add(1ULL, std::memory_order_release);
     os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
 }
@@ -117,13 +136,15 @@ static inline void nm_v2_mtl4_register_smp_rid(uint64_t rid, NMV2SamplerState *s
 static inline void nm_v2_mtl4_unregister_smp_owner(NMV2SamplerState *smp) {
     if (!smp) return;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto it = gNmV2Mtl4RidBySmp.find((__bridge const void *)smp);
-    if (it != gNmV2Mtl4RidBySmp.end()) {
-        auto rev = gNmV2Mtl4SmpByRid.find(it->second);
-        if (rev != gNmV2Mtl4SmpByRid.end() && rev->second == smp) {
-            gNmV2Mtl4SmpByRid.erase(rev);
+    auto &smpByRid = nm_v2_mtl4_smp_by_rid();
+    auto &ridBySmp = nm_v2_mtl4_rid_by_smp();
+    auto it = ridBySmp.find((__bridge const void *)smp);
+    if (it != ridBySmp.end()) {
+        auto rev = smpByRid.find(it->second);
+        if (rev != smpByRid.end() && rev->second == smp) {
+            smpByRid.erase(rev);
         }
-        gNmV2Mtl4RidBySmp.erase(it);
+        ridBySmp.erase(it);
         gNmV2Mtl4SmpEpoch.fetch_add(1ULL, std::memory_order_release);
     }
     os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
@@ -133,8 +154,9 @@ static inline NMV2SamplerState *nm_v2_mtl4_lookup_smp_rid(uint64_t rid) {
     if (rid == 0ULL) return nil;
     NMV2SamplerState *result = nil;
     os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto it = gNmV2Mtl4SmpByRid.find(rid);
-    if (it != gNmV2Mtl4SmpByRid.end()) {
+    auto &smpByRid = nm_v2_mtl4_smp_by_rid();
+    auto it = smpByRid.find(rid);
+    if (it != smpByRid.end()) {
         result = it->second;
     }
     os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
@@ -3607,15 +3629,15 @@ static bool nm_validate_stage_link(MTL4PipelineStageDynamicLinkingDescriptor *st
 
 - (id<MTLCommandQueue>)_nmv2SharedMtl4BackingQueue {
     static os_unfair_lock sQueueLock = OS_UNFAIR_LOCK_INIT;
-    static std::unordered_map<const void *, __strong id<MTLCommandQueue>> sQueues;
+    static auto *sQueues = new std::unordered_map<const void *, __strong id<MTLCommandQueue>>();
     id<MTLCommandQueue> q = nil;
     os_unfair_lock_lock(&sQueueLock);
-    auto it = sQueues.find((__bridge const void *)self);
-    if (it != sQueues.end()) {
+    auto it = sQueues->find((__bridge const void *)self);
+    if (it != sQueues->end()) {
         q = it->second;
     } else {
         q = [(id<MTLDevice>)self newCommandQueue];
-        if (q) sQueues[(__bridge const void *)self] = q;
+        if (q) (*sQueues)[(__bridge const void *)self] = q;
     }
     os_unfair_lock_unlock(&sQueueLock);
     return q;
