@@ -11555,6 +11555,31 @@ static MTL4RenderPassDescriptor *metal4_validation_pass(id<MTLDevice> dev) {
 
 extern "C" bool nm_v2_test_mtl4_index_range(id, NSUInteger, NSUInteger, MTLIndexType, NSUInteger);
 
+static void test_metal4_equivalent_map(id<MTLDevice> dev) {
+    auto cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+    auto rp = metal4_validation_pass(dev);
+    auto re = [cb renderCommandEncoderWithDescriptor:rp];
+    rp.colorAttachments[0].texture = nil;
+    MTLRenderPassDescriptor *desc = [(id)re valueForKey:@"_origRpd"];
+    assert(desc.colorAttachments[0].texture);
+    nm_v2_test_mtl4_flush_render_args(re);
+    id first = [(id)re valueForKey:@"_rawEnc"];
+    auto map = [MTLLogicalToPhysicalColorAttachmentMap new];
+    [map setPhysicalIndex:7 forLogicalIndex:6];
+    [re setColorAttachmentMap:map];
+    [re setColorAttachmentMap:nil];
+    assert(first && first == [(id)re valueForKey:@"_rawEnc"]);
+    [re endEncoding];
+    rp.colorAttachments[7].texture = metal4_validation_pass(dev).colorAttachments[0].texture;
+    auto second = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(desc == [(id)second valueForKey:@"_origRpd"]);
+    assert(!desc.colorAttachments[0].texture && desc.colorAttachments[7].texture);
+    [second endEncoding];
+    [cb endCommandBuffer];
+    puts("PASS: Metal 4 equivalent map and sparse descriptor reuse");
+}
+
 static void test_metal4_index_ranges(id<MTLDevice> dev) {
     auto b = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
     auto va = b.gpuAddress;
@@ -11815,6 +11840,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_arena_rotation, dev);
         NMV2_RUN_TEST(test_metal4_command_options, dev);
         NMV2_RUN_TEST(test_metal4_table_limits, dev);
+        NMV2_RUN_TEST(test_metal4_equivalent_map, dev);
         NMV2_RUN_TEST(test_metal4_index_ranges, dev);
         NMV2_RUN_TEST(test_metal4_indirect_resources, dev);
         NMV2_RUN_TEST(test_metal4_barrier_visibility, dev);

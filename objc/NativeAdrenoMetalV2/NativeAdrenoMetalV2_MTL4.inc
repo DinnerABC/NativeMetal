@@ -1139,6 +1139,8 @@ static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4R
             self->_savedState.visOffset < rpd.visibilityResultBuffer.length)
             [self->_segmentQueries addIndex:self->_savedState.visOffset / 8];
     }
+    if (!self->_hasSplitSubpass && (self->_savedState.validMask & NMV2MTL4RenderSavedState::kPso))
+        [enc setRenderPipelineState:self->_savedPso];
     if (self->_pendingState && self->_pendingState.count > 0u) {
         for (void (^block)(id<MTLRenderCommandEncoder>) in self->_pendingState) {
             block(enc);
@@ -1189,7 +1191,7 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
                        origRpd:(MTLRenderPassDescriptor *)origRpd {
     _cmdBuf = cmdBuf;
     _underlyingCB = underlyingCB;
-    _origRpd = [origRpd copy];
+    _origRpd = origRpd; // Exclusive until endEncoding releases the descriptor.
     _priorQueries = origRpd.visibilityResultBuffer && origRpd.visibilityResultType == MTLVisibilityResultTypeReset
         ? [NSMutableIndexSet indexSet] : nil;
     _segmentQueries = _priorQueries ? [NSMutableIndexSet indexSet] : nil;
@@ -1307,75 +1309,38 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
         p2l[i] = 0xFFu;
         rawMap[i] = (uint8_t)i;
     }
+    uint8_t active = 0;
+    auto colors = _origRpd.colorAttachments;
+    for (NSUInteger l = 0; l < 8; ++l) {
+        auto slot = colors[l];
+        if (slot.texture || slot.resolveTexture) active |= uint8_t(1u << l);
+        if (!mapping) continue;
+        NSUInteger p = [mapping getPhysicalIndexForLogicalIndex:l];
+        if (p >= 8 && p != NSNotFound) {
+            nm_v2_mtl4_report_cb_error(errCb, NM_V2_ERR_INVALID_ARG,
+                                       @"MTL4 setColorAttachmentMap: physical index out of range");
+            return;
+        }
+        rawMap[l] = p == NSNotFound ? 0xff : uint8_t(p);
+    }
+    // Explicit remaps win over default identity entries.
+    for (bool identity : {false, true}) {
+        for (uint8_t l = 0; l < 8; ++l) {
+            uint8_t p = rawMap[l];
+            if (p >= 8 || (p == l) != identity || !(active & (1u << p)) ||
+                (usedPhys & (1u << p))) continue;
+            usedPhys |= uint8_t(1u << p);
+            l2p[l] = p;
+            p2l[p] = l;
+        }
+    }
     BOOL isIdentity = YES;
-    if (mapping) {
-        // First validate indices and collect raw logical->physical entries.
-        for (NSUInteger l = 0u; l < 8u; ++l) {
-            const NSUInteger p = [mapping getPhysicalIndexForLogicalIndex:l];
-            if (p == NSNotFound) {
-                rawMap[l] = 0xFFu;
-                if (_origRpd &&
-                    (_origRpd.colorAttachments[l].texture || _origRpd.colorAttachments[l].resolveTexture)) {
-                    isIdentity = NO;
-                }
-                continue;
-            }
-            if (p >= 8u) {
-                nm_v2_mtl4_report_cb_error(errCb, NM_V2_ERR_INVALID_ARG,
-                                           @"MTL4 setColorAttachmentMap: physical index out of range");
-                return;
-            }
-            rawMap[l] = (uint8_t)p;
-            if (p != l) isIdentity = NO;
-        }
-        // Pass 1: honor explicit non-identity remaps (p != l) first so an
-        // untouched default slot (l2 == p) does not collide with an explicit remap
-        // like [map setPhysicalIndex:2 forLogicalIndex:0].
-        for (NSUInteger l = 0u; l < 8u; ++l) {
-            const uint8_t p = rawMap[l];
-            if (p >= 8u || p == (uint8_t)l) continue;
-            const BOOL physActive = _origRpd &&
-                (_origRpd.colorAttachments[p].texture || _origRpd.colorAttachments[p].resolveTexture);
-            if (!physActive) continue;
-            if ((usedPhys & (uint8_t)(1u << p)) == 0u) {
-                usedPhys |= (uint8_t)(1u << p);
-                l2p[l] = p;
-                p2l[p] = (uint8_t)l;
-            }
-        }
-        // Pass 2: assign remaining identity slots (p == l) whose physical
-        // attachment was not already claimed by an explicit remap.
-        for (NSUInteger l = 0u; l < 8u; ++l) {
-            const uint8_t p = rawMap[l];
-            if (p != (uint8_t)l || p >= 8u) continue;
-            const BOOL physActive = _origRpd &&
-                (_origRpd.colorAttachments[p].texture || _origRpd.colorAttachments[p].resolveTexture);
-            if (!physActive) {
-                l2p[l] = p;
-                continue;
-            }
-            if ((usedPhys & (uint8_t)(1u << p)) == 0u) {
-                usedPhys |= (uint8_t)(1u << p);
-                l2p[l] = p;
-                p2l[p] = (uint8_t)l;
-            } else {
-                // Physical slot p was explicitly remapped to another logical index;
-                // leave this untouched default logical slot unmapped (0xFF).
-                l2p[l] = 0xFFu;
-                isIdentity = NO;
-            }
-        }
-    } else {
-        for (NSUInteger i = 0u; i < 8u; ++i) {
-            l2p[i] = (uint8_t)i;
-            p2l[i] = (uint8_t)i;
-        }
+    for (uint8_t l = 0; l < 8; ++l) {
+        // A hole and an unused identity slot are physically equivalent.
+        if (l2p[l] == 0xff && !(active & (1u << l))) l2p[l] = l;
+        if (l2p[l] != l) isIdentity = NO;
     }
-    BOOL changed = (isIdentity != _colorMapIdentity);
-    for (NSUInteger i = 0u; i < 8u && !changed; ++i) {
-        if (l2p[i] != _logicalToPhysical[i]) changed = YES;
-    }
-    if (!changed) return;
+    if (!memcmp(l2p, _logicalToPhysical, sizeof(l2p))) return;
     if (_enc) [self _splitRenderPass];
     for (NSUInteger i = 0u; i < 8u; ++i) {
         _logicalToPhysical[i] = l2p[i];
@@ -1386,9 +1351,7 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     _savedPso = pipelineState;
     _savedState.validMask |= NMV2MTL4RenderSavedState::kPso;
-    nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
-        [e setRenderPipelineState:pipelineState];
-    });
+    if (_enc) [_enc setRenderPipelineState:pipelineState];
 }
 - (void)setViewport:(MTLViewport)viewport {
     _savedState.viewports[0] = viewport;
@@ -2796,63 +2759,28 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
                                 uint8_t *ioUsedColorMask,
                                 BOOL *ioUsedDepth,
                                 BOOL *ioUsedStencil,
-                                BOOL *ioUsedSamplePositions) {
+                                BOOL *ioUsedSamplePositions, NSUInteger spCount) {
     // Clear previously-used slots so we can reuse a single MTLRenderPassDescriptor across passes.
     uint8_t prevColors = *ioUsedColorMask;
     uint8_t newColors = 0u;
-    if (d4) {
-        for (NSUInteger i = 0u; i < 8u; ++i) {
-            MTLRenderPassColorAttachmentDescriptor *src = d4.colorAttachments[i];
-            if (!src || (!src.texture && !src.resolveTexture)) {
-                if (prevColors & (1u << i)) {
-                    MTLRenderPassColorAttachmentDescriptor *dst = rpd.colorAttachments[i];
-                    dst.texture = nil;
-                    dst.resolveTexture = nil;
-                }
-                continue;
-            }
-            newColors |= (uint8_t)(1u << i);
-            MTLRenderPassColorAttachmentDescriptor *dst = rpd.colorAttachments[i];
-            dst.texture = src.texture;
-            dst.level = src.level;
-            dst.slice = src.slice;
-            dst.depthPlane = src.depthPlane;
-            dst.resolveTexture = src.resolveTexture;
-            dst.resolveLevel = src.resolveLevel;
-            dst.resolveSlice = src.resolveSlice;
-            dst.resolveDepthPlane = src.resolveDepthPlane;
-            dst.loadAction = src.loadAction;
-            dst.storeAction = src.storeAction;
-            dst.storeActionOptions = src.storeActionOptions;
-            dst.clearColor = src.clearColor;
-        }
-    } else if (prevColors) {
-        for (NSUInteger i = 0u; i < 8u; ++i) {
-            if (prevColors & (1u << i)) {
-                MTLRenderPassColorAttachmentDescriptor *dst = rpd.colorAttachments[i];
-                dst.texture = nil;
-                dst.resolveTexture = nil;
-            }
+    // The public API exposes no occupancy mask. Probe sparse MRT slots,
+    // but copy only populated attachments and clear only removed ones.
+    auto srcColors = d4.colorAttachments;
+    auto dstColors = rpd.colorAttachments;
+    for (NSUInteger i = 0; i < 8; ++i) {
+        __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *src = srcColors[i];
+        if (src.texture || src.resolveTexture) {
+            dstColors[i] = src; // Metal attachment arrays copy on assignment.
+            newColors |= uint8_t(1u << i);
+        } else if (prevColors & (1u << i)) {
+            dstColors[i] = nil;
         }
     }
     *ioUsedColorMask = newColors;
 
-    if (d4 && d4.depthAttachment && (d4.depthAttachment.texture || d4.depthAttachment.resolveTexture)) {
-        MTLRenderPassDepthAttachmentDescriptor *src = d4.depthAttachment;
-        MTLRenderPassDepthAttachmentDescriptor *dst = rpd.depthAttachment;
-        dst.texture = src.texture;
-        dst.level = src.level;
-        dst.slice = src.slice;
-        dst.depthPlane = src.depthPlane;
-        dst.resolveTexture = src.resolveTexture;
-        dst.resolveLevel = src.resolveLevel;
-        dst.resolveSlice = src.resolveSlice;
-        dst.resolveDepthPlane = src.resolveDepthPlane;
-        dst.loadAction = src.loadAction;
-        dst.storeAction = src.storeAction;
-        dst.storeActionOptions = src.storeActionOptions;
-        dst.clearDepth = src.clearDepth;
-        dst.depthResolveFilter = src.depthResolveFilter;
+    auto depth = d4.depthAttachment;
+    if (depth.texture || depth.resolveTexture) {
+        rpd.depthAttachment = depth;
         *ioUsedDepth = YES;
     } else if (*ioUsedDepth) {
         rpd.depthAttachment.texture = nil;
@@ -2860,22 +2788,9 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         *ioUsedDepth = NO;
     }
 
-    if (d4 && d4.stencilAttachment && (d4.stencilAttachment.texture || d4.stencilAttachment.resolveTexture)) {
-        MTLRenderPassStencilAttachmentDescriptor *src = d4.stencilAttachment;
-        MTLRenderPassStencilAttachmentDescriptor *dst = rpd.stencilAttachment;
-        dst.texture = src.texture;
-        dst.level = src.level;
-        dst.slice = src.slice;
-        dst.depthPlane = src.depthPlane;
-        dst.resolveTexture = src.resolveTexture;
-        dst.resolveLevel = src.resolveLevel;
-        dst.resolveSlice = src.resolveSlice;
-        dst.resolveDepthPlane = src.resolveDepthPlane;
-        dst.loadAction = src.loadAction;
-        dst.storeAction = src.storeAction;
-        dst.storeActionOptions = src.storeActionOptions;
-        dst.clearStencil = src.clearStencil;
-        dst.stencilResolveFilter = src.stencilResolveFilter;
+    auto stencil = d4.stencilAttachment;
+    if (stencil.texture || stencil.resolveTexture) {
+        rpd.stencilAttachment = stencil;
         *ioUsedStencil = YES;
     } else if (*ioUsedStencil) {
         rpd.stencilAttachment.texture = nil;
@@ -2895,7 +2810,6 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
         rpd.tileWidth = d4.tileWidth;
         rpd.tileHeight = d4.tileHeight;
         rpd.rasterizationRateMap = d4.rasterizationRateMap;
-        const NSUInteger spCount = [d4 getSamplePositions:nullptr count:0u];
         if (spCount > 0u) {
             MTLSamplePosition spBuf[16];
             const NSUInteger n = std::min<NSUInteger>(spCount, 16u);
@@ -2924,7 +2838,6 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     __strong id<MTLCommandQueue> _backingQueue;
     __strong id<MTLCommandBuffer> _underlyingCB;
     __strong NMV2MTL4CommandAllocator *_allocator;
-    __strong NSMutableArray<id<MTLResidencySet>> *_residencySets;
     // Last encoder stage drives presentation eligibility at commit.
     std::shared_ptr<MTLStages> _lastStage;
     __strong MTLRenderPassDescriptor *_reusedRpd;
@@ -2999,8 +2912,6 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     if (!self) return nil;
     _device = device;
     _backingQueue = backingQueue;
-    _residencySets = [[NSMutableArray alloc] init];
-    _reusedRpd = [MTLRenderPassDescriptor renderPassDescriptor];
     _reusedColorMask = 0u;
     _reusedDepth = NO;
     _reusedStencil = NO;
@@ -3022,7 +2933,6 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     _ended = NO;
     _committed = NO;
     _lastStage.reset();
-    [_residencySets removeAllObjects];
     _underlyingCB = [_backingQueue commandBuffer];
     if (!_allocator || _allocator.device != _device ||
         (options && ![options isKindOfClass:[MTL4CommandBufferOptions class]])) {
@@ -3064,15 +2974,16 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     // MTLRenderPassDescriptor's setSamplePositions:nil count:0 does not clear the stored count
     // in Metal.framework; recreate _reusedRpd when transitioning from custom positions back to none.
     const NSUInteger spCount = descriptor ? [descriptor getSamplePositions:nullptr count:0u] : 0u;
-    if (_reusedSamplePositions && spCount == 0u) {
+    // Preserve an outstanding encoder's private descriptor even on overlapping recordings.
+    if (!_reusedRpd || (_reusedRenderEnc && !_reusedRenderEnc->_ended) ||
+        (_reusedSamplePositions && spCount == 0u)) {
         _reusedRpd = [MTLRenderPassDescriptor renderPassDescriptor];
         _reusedColorMask = 0u;
         _reusedDepth = NO;
         _reusedStencil = NO;
         _reusedSamplePositions = NO;
     }
-    nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil, &_reusedSamplePositions);
-    _lastStage = _allocator->_arena.make<MTLStages>();
+    nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil, &_reusedSamplePositions, spCount);
     *_lastStage = MTLStageFragment;
     if (_reusedRenderEnc && _reusedRenderEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedRenderEnc) == 1) {
@@ -3089,7 +3000,6 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 
 - (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
-    _lastStage = _allocator->_arena.make<MTLStages>();
     *_lastStage = MTLStageDispatch;
     if (_reusedComputeEnc && _reusedComputeEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedComputeEnc) == 1) {
@@ -3105,14 +3015,12 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
-    _lastStage = _allocator->_arena.make<MTLStages>();
     *_lastStage = MTLStageMachineLearning;
     return [[NMV2MTL4MachineLearningCommandEncoder alloc] initWithDevice:_device commandBuffer:self];
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
     if (residencySet) {
-        [_residencySets addObject:residencySet];
         if ([_underlyingCB respondsToSelector:@selector(useResidencySet:)]) {
             [_underlyingCB useResidencySet:residencySet];
         }
@@ -3299,7 +3207,7 @@ struct NMV2MTL4PendingWait {
     id<MTLCommandBuffer> single = nil;
     if (commandBuffers && count > 1) ucbs.reserve(count);
     for (NSUInteger i = 0u; commandBuffers && i < count; ++i) {
-        id<MTL4CommandBuffer> cb4 = commandBuffers[i];
+        __unsafe_unretained id<MTL4CommandBuffer> cb4 = commandBuffers[i];
         if (![cb4 isKindOfClass:[NMV2MTL4CommandBuffer class]]) continue;
         NMV2MTL4CommandBuffer *ncb = (NMV2MTL4CommandBuffer *)cb4;
         if (!ncb->_underlyingCB || ncb->_committed) continue;
@@ -3312,7 +3220,7 @@ struct NMV2MTL4PendingWait {
             destination->_pendingCpuBlitCount.fetch_add(1u, std::memory_order_release);
             if (recorded->_queue) recorded->_queue->_pendingCpuBlitCount.fetch_sub(1u, std::memory_order_release);
         }
-        recorded->_queue = destination;
+        if (recorded->_queue != destination) recorded->_queue = destination;
         ncb->_committed = YES;
         if (count == 1) single = ncb->_underlyingCB;
         else ucbs.push_back(ncb->_underlyingCB);
