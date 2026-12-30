@@ -3067,7 +3067,7 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d, id<MTLHeap> heap) {
     if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
     auto cb = cb4->_underlyingCB;
-    if (d.pso.device != cb4->_device || d.tensors.size() != d.pso->_bindings.size()) {
+    if (d.pso.device != cb4->_device || !nm_v2_mtl4_valid_bindings(d)) {
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid ML pipeline or table");
         return;
     }

@@ -1075,38 +1075,37 @@ static inline uint64_t nm_v2_mtl4_ml_htp_min_macs(bool fp32) {
     return 2097152ULL;
 }
 
-static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
-    if (!d.pso || d.tensors.size() < 2u) return false;
-    NMV2MTL4MachineLearningPipelineState *pso = d.pso;
-    if (d.tensors.size() != pso->_bindings.size() || d.tensors.size() > kNmV2Mtl4MaxBufs) return false;
-    for (uint32_t i = 0; i < d.tensors.size(); ++i) {
-        const auto &spec = pso->_bindings[i];
-        NMV2Tensor *t = d.tensors[i];
-        if (!t || t->_rank != spec.rank || t->_dataType != spec.dataType) return false;
-        if (spec.rank == 2) {
-            if (t->_dims[0] != spec.dims[0] || t->_dims[1] != spec.dims[1] ||
-                t->_strides[0] != 1 || t->_strides[1] != t->_dims[0]) return false;
-        } else if (spec.rank == 4) {
-            if (t->_dims[0] != spec.dims[0] || t->_dims[1] != spec.dims[1] ||
-                t->_dims[2] != spec.dims[2] || t->_dims[3] != spec.dims[3] ||
-                t->_strides[0] != 1 ||
-                t->_strides[1] != t->_dims[0] ||
-                t->_strides[2] != t->_dims[0] * t->_dims[1] ||
-                t->_strides[3] != t->_dims[0] * t->_dims[1] * t->_dims[2]) return false;
-        } else {
-            return false;
-        }
-    }
+static bool nm_v2_mtl4_valid_bindings(const NMV2MTL4MLDispatch &d) {
+    if (!d.pso || d.tensors.size() < 2 || d.tensors.size() > kNmV2Mtl4MaxBufs ||
+        d.tensors.size() != d.pso->_bindings.size()) return false;
     for (size_t i = 0; i < d.tensors.size(); ++i) {
-        if (!pso->_bindings[i].isOutput) continue;
-        auto *out = d.tensors[i];
+        const auto &spec = d.pso->_bindings[i];
+        auto *t = d.tensors[i];
+        if (!t || !t->_backingBuffer || !t->_elemSize || t->_dataType != spec.dataType ||
+            t->_rank != spec.rank || (spec.rank != 2 && spec.rank != 4)) return false;
+        NSUInteger elements = 1, bytes;
+        for (unsigned axis = 0; axis < spec.rank; ++axis) {
+            if (!spec.dims[axis] || t->_dims[axis] != spec.dims[axis] ||
+                (NSUInteger)t->_strides[axis] != elements ||
+                __builtin_mul_overflow(elements, spec.dims[axis], &elements)) return false;
+        }
+        if (__builtin_mul_overflow(elements, t->_elemSize, &bytes) || bytes != t->_byteSize ||
+            t->_bufferOffset % t->_elemSize || t->_bufferOffset > t->_backingBuffer.length ||
+            bytes > t->_backingBuffer.length - t->_bufferOffset) return false;
         for (size_t j = 0; j < i; ++j) {
-            auto *in = d.tensors[j];
-            if (in->_backingBuffer == out->_backingBuffer &&
-                in->_bufferOffset < out->_bufferOffset + out->_byteSize &&
-                out->_bufferOffset < in->_bufferOffset + in->_byteSize) return false;
+            auto *u = d.tensors[j];
+            if ((spec.isOutput || d.pso->_bindings[j].isOutput) &&
+                u->_backingBuffer == t->_backingBuffer &&
+                u->_bufferOffset < t->_bufferOffset + bytes &&
+                t->_bufferOffset < u->_bufferOffset + u->_byteSize) return false;
         }
     }
+    return true;
+}
+
+static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
+    if (!nm_v2_mtl4_valid_bindings(d)) return false;
+    auto *pso = d.pso;
     if (pso->_opKind == NM_V2_ML_OP_CHAIN) {
         size_t cols = pso->_bindings[0].dims[0], rows = pso->_bindings[0].dims[1];
         const size_t count = cols * rows, bytes = count * sizeof(float);

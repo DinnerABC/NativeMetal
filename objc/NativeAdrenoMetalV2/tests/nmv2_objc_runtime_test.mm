@@ -11723,6 +11723,15 @@ static void test_metal4_base_specialization(id<MTLDevice> dev) {
 extern "C" bool nm4_test_matches_private(id<MTLBuffer>, NSUInteger, NSData *);
 #include "../../../tools/hot/p5c_chain.h"
 
+#include "../../../tools/hot/p6_tensor.h"
+static void test_metal4_p6_tensor_bindings(id<MTLDevice> dev) {
+    assert(p6TensorCases(dev, ^bool(id<MTL4CommandBuffer> cb, bool invalid) {
+        check_metal4_feedback(dev, cb, invalid ? NM_V2_ERR_INVALID_ARG : 0);
+        return true;
+    }));
+    puts("PASS: Metal 4 aligned and odd GEMM, shape, stride and partial alias");
+}
+
 static void test_metal4_ml_dynamic_slots(id<MTLDevice> dev) {
     for (unsigned inputs : {6u, 30u}) {
         NSError *err = nil;
@@ -12488,6 +12497,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_ml_multi_op_chain_e2e, dev);
         NMV2_RUN_TEST(test_metal4_ml_conv2d_e2e, dev);
         NMV2_RUN_TEST(test_metal4_base_specialization, dev);
+        NMV2_RUN_TEST(test_metal4_p6_tensor_bindings, dev);
         NMV2_RUN_TEST(test_metal4_ml_dynamic_slots, dev);
         NMV2_RUN_TEST(test_metal4_ml_heap_feedback, dev);
         NMV2_RUN_TEST(test_metal4_counter_batch, dev);
