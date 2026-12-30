@@ -10169,6 +10169,18 @@ static void test_metal4_ml_pipeline_and_encoder_e2e(id<MTLDevice> dev) {
 #include "../../../cpp/air-to-nir/src/large_compute.h"
 static void test_metal4_large_compute(id<MTLDevice>) {
     using namespace nm_air;
+    for (unsigned n : {256u, 512u, 1024u}) {
+        assert(retry_large_compute(n,1,64,false,0));
+        assert(retry_large_compute(n,5,64,false,0));
+        assert(!retry_large_compute(n,0,64,false,0));
+        assert(!retry_large_compute(n,6,64,false,0));
+        assert(!retry_large_compute(n,4,63,false,0));
+    }
+    assert(!retry_large_compute(255,4,64,false,0));
+    assert(!retry_large_compute(1025,4,64,false,0));
+    assert(!better_large_compute(4,5,128,100,0));
+    assert(!better_large_compute(4,8,128,0,0));
+    assert(better_large_compute(4,8,128,100,0));
     assert(retry_large_compute(512,4,507,false,0));
     assert(!retry_large_compute(512,4,507,true,0));
     assert(!retry_large_compute(128,4,507,false,0));
@@ -12569,7 +12581,7 @@ static void test_metal4_resolve_planes(id<MTLDevice> dev) {
     std::string saved = prev ? prev : "";
     setenv("NATIVE_METAL_SINGLE_SAMPLE","0",1);
     auto q = [dev newCommandQueue];
-    for (unsigned i=0; i<9; ++i) @autoreleasepool {
+    for (unsigned i=0; i<12; ++i) @autoreleasepool {
         auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                     width:128 height:128 mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
@@ -12589,6 +12601,9 @@ static void test_metal4_resolve_planes(id<MTLDevice> dev) {
         z.storeAction = s.storeAction = i%2 ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
         z.depthResolveFilter = (MTLMultisampleDepthResolveFilter)(i==6 ? 3 : i%3);
         s.stencilResolveFilter = (MTLMultisampleStencilResolveFilter)(i==7 ? 2 : i>=3);
+        if (i==9) z.storeAction = MTLStoreActionStore; // No winner for stencil.
+        if (i==10) s.resolveTexture = src; // Multisampled destination.
+        if (i==11) z.resolveTexture = src;
         auto cb = [q commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (i>=6) {
@@ -12621,6 +12636,21 @@ static void test_metal4_rate_clip(id<MTLDevice>) {
     assert(nm_rate_edge(0,128,1,39)==0);
     assert(nm_rate_edge(167,128,1,39)==39);
     assert(nm_rate_edge(NSUIntegerMax,128,1,39)==39);
+    // Check all logical edges against independent physical pixel centers,
+    // including ties, empty ranges and the last partial tile.
+    for (NSUInteger edge=0; edge<=170; ++edge) {
+        NSUInteger count=0;
+        for (NSUInteger x=0; x<103; ++x) {
+            double center=x<64 ? 2*x+1 : 128+(x-64)+.5;
+            count += center < edge;
+        }
+        assert(nm_rate_edge(edge,0,.5,64)+nm_rate_edge(edge,128,1,39)==count);
+    }
+    float tail[] = {2,35,0,32,38};
+    assert(nm_rate_run(tail,0,35)==32);
+    assert(nm_rate_run(tail,32,35)==3);
+    assert(nm_rate_edge(33,32,.5,3)==0);
+    assert(nm_rate_edge(38,32,.5,3)==3);
     puts("PASS: test_metal4_rate_clip");
 }
 
