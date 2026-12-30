@@ -10771,9 +10771,9 @@ static void test_metal4_sdpa_elem_and_attachment_map(id<MTLDevice> dev) {
                 [cb4 endCommandBuffer];
                 commitAndWait(cb4);
 
-                // Reset to identity via nil and verify non-bijective subset remap
-                // (e.g. logical 0 -> physical 1 while logical 1 stays at default 1)
-                // succeeds without failing the command buffer.
+                // Reset to identity via nil, verify non-bijective subset remap,
+                // AND verify mid-pass setColorAttachmentMap: split after native
+                // encoder creation succeeds without failing the command buffer.
                 MTLLogicalToPhysicalColorAttachmentMap *subsetMap = [MTLLogicalToPhysicalColorAttachmentMap new];
                 [subsetMap setPhysicalIndex:1 forLogicalIndex:0];
                 [cb4 beginCommandBufferWithAllocator:allocator];
@@ -10781,7 +10781,12 @@ static void test_metal4_sdpa_elem_and_attachment_map(id<MTLDevice> dev) {
                 assert(re2 != nil);
                 [re2 setColorAttachmentMap:swapMap];
                 [re2 setColorAttachmentMap:nil];
+                // Force native encoder creation before mid-pass remap
+                [re2 setColorStoreAction:MTLStoreActionStore atIndex:0];
+                [re2 setViewport:(MTLViewport){0, 0, 16, 16, 0, 1}];
                 [re2 setColorAttachmentMap:subsetMap];
+                [re2 setColorAttachmentMap:swapMap];
+                [re2 setColorAttachmentMap:nil];
                 id ucb = [(id)cb4 valueForKey:@"_underlyingCB"];
                 NSError *ucbErr = ucb ? [ucb valueForKey:@"_error"] : nil;
                 assert(ucbErr == nil);

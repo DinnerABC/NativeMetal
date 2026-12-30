@@ -567,6 +567,56 @@ struct NMV2MTL4StageCache {
     }
 };
 
+struct NMV2MTL4RenderSavedState {
+    uint32_t validMask = 0u; // bitmask of fields explicitly set on this encoder
+    MTLViewport viewports[16];
+    uint32_t viewportCount = 0u;
+    MTLScissorRect scissors[16];
+    uint32_t scissorCount = 0u;
+    MTLVertexAmplificationViewMapping ampMappings[16];
+    uint32_t ampCount = 1u;
+    bool ampHasMappings = false;
+    MTLCullMode cullMode = MTLCullModeNone;
+    MTLDepthClipMode depthClipMode = MTLDepthClipModeClip;
+    float depthBias = 0.0f;
+    float depthSlopeScale = 0.0f;
+    float depthClamp = 0.0f;
+    float depthMinBound = 0.0f;
+    float depthMaxBound = 1.0f;
+    MTLTriangleFillMode fillMode = MTLTriangleFillModeFill;
+    float blendR = 0.0f, blendG = 0.0f, blendB = 0.0f, blendA = 0.0f;
+    uint32_t stencilFront = 0u;
+    uint32_t stencilBack = 0u;
+    MTLVisibilityResultMode visMode = MTLVisibilityResultModeDisabled;
+    NSUInteger visOffset = 0u;
+    MTLWinding frontFacing = MTLWindingClockwise;
+
+    enum : uint32_t {
+        kPso         = 1u << 0,
+        kViewports   = 1u << 1,
+        kAmp         = 1u << 2,
+        kCull        = 1u << 3,
+        kDepthClip   = 1u << 4,
+        kDepthBias   = 1u << 5,
+        kDepthBounds = 1u << 6,
+        kScissors    = 1u << 7,
+        kFillMode    = 1u << 8,
+        kBlendColor  = 1u << 9,
+        kDss         = 1u << 10,
+        kStencilRef  = 1u << 11,
+        kVisResult   = 1u << 12,
+        kFrontFacing = 1u << 13,
+    };
+
+    void reset() {
+        validMask = 0u;
+        viewportCount = 0u;
+        scissorCount = 0u;
+        ampCount = 1u;
+        ampHasMappings = false;
+    }
+};
+
 @interface NMV2MTL4RenderCommandEncoder : NMV2Object <MTL4RenderCommandEncoder> {
 @public
     __strong id<MTLDevice> _device;
@@ -577,9 +627,13 @@ struct NMV2MTL4StageCache {
     __strong NSMutableArray<void (^)(id<MTLRenderCommandEncoder>)> *_pendingState;
     __strong id<MTLRenderCommandEncoder> _enc;
     __unsafe_unretained NMV2RenderCommandEncoder *_rawEnc;
+    __strong id<MTLRenderPipelineState> _savedPso;
+    __strong id<MTLDepthStencilState> _savedDss;
+    NMV2MTL4RenderSavedState _savedState;
     uint8_t _logicalToPhysical[8];
     uint8_t _physicalToLogical[8];
     BOOL _colorMapIdentity;
+    BOOL _hasSplitSubpass;
     NSString *_label;
     __strong NMV2MTL4ArgumentTable *_vt;
     __strong NMV2MTL4ArgumentTable *_ft;
@@ -887,6 +941,48 @@ static inline void nm_v2_mtl4_bind_render_table(id<MTLRenderCommandEncoder> enc,
     }
 }
 
+static inline void nm_v2_mtl4_replay_saved_state(NMV2MTL4RenderCommandEncoder *self,
+                                                 id<MTLRenderCommandEncoder> enc) {
+    const NMV2MTL4RenderSavedState &st = self->_savedState;
+    const uint32_t m = st.validMask;
+    if ((m & NMV2MTL4RenderSavedState::kPso) && self->_savedPso) {
+        [enc setRenderPipelineState:self->_savedPso];
+    }
+    if ((m & NMV2MTL4RenderSavedState::kViewports) && st.viewportCount > 0u) {
+        if (st.viewportCount == 1u) [enc setViewport:st.viewports[0]];
+        else [enc setViewports:st.viewports count:st.viewportCount];
+    }
+    if (m & NMV2MTL4RenderSavedState::kAmp) {
+        [enc setVertexAmplificationCount:st.ampCount
+                            viewMappings:st.ampHasMappings ? st.ampMappings : nullptr];
+    }
+    if (m & NMV2MTL4RenderSavedState::kCull) [enc setCullMode:st.cullMode];
+    if (m & NMV2MTL4RenderSavedState::kDepthClip) [enc setDepthClipMode:st.depthClipMode];
+    if (m & NMV2MTL4RenderSavedState::kDepthBias) {
+        [enc setDepthBias:st.depthBias slopeScale:st.depthSlopeScale clamp:st.depthClamp];
+    }
+    if ((m & NMV2MTL4RenderSavedState::kDepthBounds) &&
+        [enc respondsToSelector:@selector(setDepthTestMinBound:maxBound:)]) {
+        [enc setDepthTestMinBound:st.depthMinBound maxBound:st.depthMaxBound];
+    }
+    if ((m & NMV2MTL4RenderSavedState::kScissors) && st.scissorCount > 0u) {
+        if (st.scissorCount == 1u) [enc setScissorRect:st.scissors[0]];
+        else [enc setScissorRects:st.scissors count:st.scissorCount];
+    }
+    if (m & NMV2MTL4RenderSavedState::kFillMode) [enc setTriangleFillMode:st.fillMode];
+    if (m & NMV2MTL4RenderSavedState::kBlendColor) {
+        [enc setBlendColorRed:st.blendR green:st.blendG blue:st.blendB alpha:st.blendA];
+    }
+    if (m & NMV2MTL4RenderSavedState::kDss) [enc setDepthStencilState:self->_savedDss];
+    if (m & NMV2MTL4RenderSavedState::kStencilRef) {
+        [enc setStencilFrontReferenceValue:st.stencilFront backReferenceValue:st.stencilBack];
+    }
+    if (m & NMV2MTL4RenderSavedState::kVisResult) {
+        [enc setVisibilityResultMode:st.visMode offset:st.visOffset];
+    }
+    if (m & NMV2MTL4RenderSavedState::kFrontFacing) [enc setFrontFacingWinding:st.frontFacing];
+}
+
 static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4RenderCommandEncoder *self) {
     if (self->_enc) return self->_enc;
     if (self->_ended || !self->_underlyingCB || !self->_origRpd) return nil;
@@ -906,6 +1002,9 @@ static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4R
     self->_rawEnc = [enc isKindOfClass:[NMV2RenderCommandEncoder class]]
         ? (NMV2RenderCommandEncoder *)enc : nil;
     if (self->_label) enc.label = self->_label;
+    if (self->_hasSplitSubpass) {
+        nm_v2_mtl4_replay_saved_state(self, enc);
+    }
     if (self->_pendingState && self->_pendingState.count > 0u) {
         for (void (^block)(id<MTLRenderCommandEncoder>) in self->_pendingState) {
             block(enc);
@@ -961,11 +1060,15 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     if (_pendingState) [_pendingState removeAllObjects];
     _enc = nil;
     _rawEnc = nil;
+    _savedPso = nil;
+    _savedDss = nil;
+    _savedState.reset();
     for (NSUInteger i = 0u; i < 8u; ++i) {
         _logicalToPhysical[i] = (uint8_t)i;
         _physicalToLogical[i] = (uint8_t)i;
     }
     _colorMapIdentity = YES;
+    _hasSplitSubpass = NO;
     _label = nil;
     _vt = nil;
     _ft = nil;
@@ -1120,9 +1223,49 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     }
     if (!changed) return;
     if (_enc || _drewSinceBarrier) {
-        nm_v2_mtl4_report_cb_error(errCb, NM_V2_ERR_UNSUPPORTED,
-                                   @"MTL4 setColorAttachmentMap: cannot change after native encoder creation");
-        return;
+        // Mid-pass color attachment remap: split the underlying native render
+        // encoder while preserving all previously rendered attachment contents.
+        if (_enc) {
+            for (NSUInteger l = 0u; l < 8u; ++l) {
+                const uint8_t p = _colorMapIdentity ? (uint8_t)l : _logicalToPhysical[l];
+                if (p < 8u && _origRpd && _origRpd.colorAttachments[p].texture) {
+                    const MTLStoreAction origSa = _origRpd.colorAttachments[p].storeAction;
+                    const MTLStoreAction splitSa =
+                        (origSa == MTLStoreActionMultisampleResolve ||
+                         origSa == MTLStoreActionStoreAndMultisampleResolve)
+                            ? MTLStoreActionStoreAndMultisampleResolve
+                            : MTLStoreActionStore;
+                    [_enc setColorStoreAction:splitSa atIndex:l];
+                }
+            }
+            if (_origRpd && _origRpd.depthAttachment.texture) {
+                [_enc setDepthStoreAction:MTLStoreActionStore];
+            }
+            if (_origRpd && _origRpd.stencilAttachment.texture) {
+                [_enc setStencilStoreAction:MTLStoreActionStore];
+            }
+            [_enc endEncoding];
+            _enc = nil;
+            _rawEnc = nil;
+        }
+        if (_origRpd) {
+            for (NSUInteger p = 0u; p < 8u; ++p) {
+                if (_origRpd.colorAttachments[p].texture) {
+                    _origRpd.colorAttachments[p].loadAction = MTLLoadActionLoad;
+                }
+            }
+            if (_origRpd.depthAttachment.texture) {
+                _origRpd.depthAttachment.loadAction = MTLLoadActionLoad;
+            }
+            if (_origRpd.stencilAttachment.texture) {
+                _origRpd.stencilAttachment.loadAction = MTLLoadActionLoad;
+            }
+        }
+        if (_pendingState) [_pendingState removeAllObjects];
+        _vCache.reset();
+        _fCache.reset();
+        _drewSinceBarrier = NO;
+        _hasSplitSubpass = YES;
     }
     for (NSUInteger i = 0u; i < 8u; ++i) {
         _logicalToPhysical[i] = l2p[i];
@@ -1131,17 +1274,26 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     _colorMapIdentity = isIdentity;
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+    _savedPso = pipelineState;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kPso;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setRenderPipelineState:pipelineState];
     });
 }
 - (void)setViewport:(MTLViewport)viewport {
+    _savedState.viewports[0] = viewport;
+    _savedState.viewportCount = 1u;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kViewports;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setViewport:viewport];
     });
 }
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
     if (!viewports || count == 0u) return;
+    const uint32_t saveN = (uint32_t)(count < 16u ? count : 16u);
+    std::memcpy(_savedState.viewports, viewports, saveN * sizeof(MTLViewport));
+    _savedState.viewportCount = saveN;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kViewports;
     NSData *data = [NSData dataWithBytes:viewports length:count * sizeof(MTLViewport)];
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setViewports:(const MTLViewport *)data.bytes count:count];
@@ -1149,6 +1301,13 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count
                        viewMappings:(nullable const MTLVertexAmplificationViewMapping *)viewMappings {
+    _savedState.ampCount = (uint32_t)count;
+    _savedState.ampHasMappings = (viewMappings != nullptr && count > 0u);
+    if (_savedState.ampHasMappings) {
+        const uint32_t saveN = (uint32_t)(count < 16u ? count : 16u);
+        std::memcpy(_savedState.ampMappings, viewMappings, saveN * sizeof(MTLVertexAmplificationViewMapping));
+    }
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kAmp;
     NSData *data = (viewMappings && count > 0u)
         ? [NSData dataWithBytes:viewMappings length:count * sizeof(MTLVertexAmplificationViewMapping)]
         : nil;
@@ -1158,16 +1317,24 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     });
 }
 - (void)setCullMode:(MTLCullMode)cullMode {
+    _savedState.cullMode = cullMode;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kCull;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setCullMode:cullMode];
     });
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
+    _savedState.depthClipMode = depthClipMode;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kDepthClip;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setDepthClipMode:depthClipMode];
     });
 }
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    _savedState.depthBias = depthBias;
+    _savedState.depthSlopeScale = slopeScale;
+    _savedState.depthClamp = clamp;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kDepthBias;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setDepthBias:depthBias slopeScale:slopeScale clamp:clamp];
     });
@@ -1179,6 +1346,9 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
                                    @"MTL4 setDepthTestMinBound:maxBound: invalid range");
         return;
     }
+    _savedState.depthMinBound = minBound;
+    _savedState.depthMaxBound = maxBound;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kDepthBounds;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         if ([e respondsToSelector:@selector(setDepthTestMinBound:maxBound:)]) {
             [e setDepthTestMinBound:minBound maxBound:maxBound];
@@ -1186,44 +1356,69 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
     });
 }
 - (void)setScissorRect:(MTLScissorRect)rect {
+    _savedState.scissors[0] = rect;
+    _savedState.scissorCount = 1u;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kScissors;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setScissorRect:rect];
     });
 }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
     if (!scissorRects || count == 0u) return;
+    const uint32_t saveN = (uint32_t)(count < 16u ? count : 16u);
+    std::memcpy(_savedState.scissors, scissorRects, saveN * sizeof(MTLScissorRect));
+    _savedState.scissorCount = saveN;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kScissors;
     NSData *data = [NSData dataWithBytes:scissorRects length:count * sizeof(MTLScissorRect)];
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setScissorRects:(const MTLScissorRect *)data.bytes count:count];
     });
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode {
+    _savedState.fillMode = fillMode;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kFillMode;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setTriangleFillMode:fillMode];
     });
 }
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
+    _savedState.blendR = red;
+    _savedState.blendG = green;
+    _savedState.blendB = blue;
+    _savedState.blendA = alpha;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kBlendColor;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setBlendColorRed:red green:green blue:blue alpha:alpha];
     });
 }
 - (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)depthStencilState {
+    _savedDss = depthStencilState;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kDss;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setDepthStencilState:depthStencilState];
     });
 }
 - (void)setStencilReferenceValue:(uint32_t)referenceValue {
+    _savedState.stencilFront = referenceValue;
+    _savedState.stencilBack = referenceValue;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kStencilRef;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setStencilReferenceValue:referenceValue];
     });
 }
 - (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue
                    backReferenceValue:(uint32_t)backReferenceValue {
+    _savedState.stencilFront = frontReferenceValue;
+    _savedState.stencilBack = backReferenceValue;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kStencilRef;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setStencilFrontReferenceValue:frontReferenceValue backReferenceValue:backReferenceValue];
     });
 }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    _savedState.visMode = mode;
+    _savedState.visOffset = offset;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kVisResult;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setVisibilityResultMode:mode offset:offset];
     });
@@ -1234,16 +1429,23 @@ static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *
                                    @"MTL4 setColorStoreAction:atIndex: index out of range");
         return;
     }
+    if (_origRpd) _origRpd.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
     const NSUInteger mapped = _colorMapIdentity ? colorAttachmentIndex : _physicalToLogical[colorAttachmentIndex];
-    [nm_v2_mtl4_ensure_render_enc(self) setColorStoreAction:storeAction atIndex:mapped];
+    if (mapped < 8u) {
+        [nm_v2_mtl4_ensure_render_enc(self) setColorStoreAction:storeAction atIndex:mapped];
+    }
 }
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
+    if (_origRpd) _origRpd.depthAttachment.storeAction = storeAction;
     [nm_v2_mtl4_ensure_render_enc(self) setDepthStoreAction:storeAction];
 }
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
+    if (_origRpd) _origRpd.stencilAttachment.storeAction = storeAction;
     [nm_v2_mtl4_ensure_render_enc(self) setStencilStoreAction:storeAction];
 }
 - (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding {
+    _savedState.frontFacing = frontFacingWinding;
+    _savedState.validMask |= NMV2MTL4RenderSavedState::kFrontFacing;
     nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
         [e setFrontFacingWinding:frontFacingWinding];
     });
