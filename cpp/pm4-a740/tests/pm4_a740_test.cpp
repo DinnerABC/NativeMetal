@@ -19169,6 +19169,11 @@ int main(int argc, char **argv) {
             assert(::stat(fpath.c_str(), &st) == 0 && S_ISREG(st.st_mode));
             if (metal_sandbox) {
                 assert(fpath.find("/functions") != std::string::npos && fpath.ends_with(".data"));
+                const auto pending = fpath + ".tmp";
+                int writer = ::open(pending.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+                assert(writer >= 0);
+                assert(nm::pso_cache::store(cdir.c_str(), true, key, rev, rec) == nm::pso_cache::Status::Stored);
+                assert(::close(writer) == 0 && ::unlink(pending.c_str()) == 0);
             } else {
                 assert(fpath.ends_with(".nmpso"));
             }

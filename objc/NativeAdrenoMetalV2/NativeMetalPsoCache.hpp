@@ -691,7 +691,13 @@ inline Status store(const char *cache_dir,
     const std::string final_path = cache_entry_path(cache_dir, key, metal_sandbox_naming);
     std::string tmp_path;
     if (metal_sandbox_naming) {
-        tmp_path = final_path + ".tmp";
+        // Keep the Seatbelt digit-only pattern. A shared .tmp was mistaken for
+        // a cache hit before the winning writer had even finished its write.
+        char suffix[64];
+        std::snprintf(suffix, sizeof(suffix), "%010u%020llu.data.tmp",
+                      static_cast<unsigned>(::getpid()),
+                      static_cast<unsigned long long>(detail::tmp_seq().fetch_add(1u, std::memory_order_relaxed)));
+        tmp_path = final_path.substr(0, final_path.size() - 5u) + suffix;
     } else {
         char suffix[64];
         std::snprintf(suffix, sizeof(suffix), ".%ld.%llu.tmp",
@@ -701,15 +707,6 @@ inline Status store(const char *cache_dir,
     }
 
     int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0 && metal_sandbox_naming && errno == EEXIST) {
-        struct stat st_tmp{};
-        if (::stat(tmp_path.c_str(), &st_tmp) == 0 && (::time(nullptr) - st_tmp.st_mtime) > 30) {
-            (void)::unlink(tmp_path.c_str());
-            fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        } else {
-            return Status::Hit;
-        }
-    }
     if (fd < 0) return Status::ErrIo;
     if (!metal_sandbox_naming) {
         struct stat fstb{};
