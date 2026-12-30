@@ -22,6 +22,33 @@
 - (CFTimeInterval)presentedTime { return 0; }
 - (NSUInteger)drawableID { return 1; }
 @end
+// One outstanding request per slot. The original ProbeDrawable remains the
+// opaque baseline. A deferred presenter publishes only after both inputs arrive.
+@interface DeferredProbeDrawable : ProbeDrawable {
+@public
+    dispatch_group_t ready;
+    dispatch_semaphore_t published;
+    dispatch_queue_t presenter;
+    NSError *failure;
+    int tickets;
+}
+@end
+@implementation DeferredProbeDrawable
+- (void (^)(NSError *))nmv2BeginPresentationDependency {
+    ++tickets;
+    dispatch_group_enter(ready);
+    return ^(NSError *error) {
+        self->failure = error;
+        dispatch_group_leave(self->ready);
+    };
+}
+- (void)present {
+    dispatch_group_notify(ready, presenter, ^{
+        if (!self->failure) [super present];
+        dispatch_semaphore_signal(self->published);
+    });
+}
+@end
 #include <cstring>
 @interface NSObject (HotPlugin)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;

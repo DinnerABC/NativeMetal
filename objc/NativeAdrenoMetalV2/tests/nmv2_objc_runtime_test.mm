@@ -9154,6 +9154,81 @@ static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
     printf("PASS: Metal 4 render pass samplePositions reuse reset and zero-count draw guards\n");
 }
 
+@interface NM4TestDeferredDrawable : NMV2TestPresentDrawable {
+@public
+    dispatch_semaphore_t _retired;
+    std::atomic<unsigned> _tickets;
+}
+@end
+@implementation NM4TestDeferredDrawable
+- (void (^)(NSError *))nmv2BeginPresentationDependency {
+    ++_tickets;
+    auto retired = _retired;
+    return ^(NSError *error) {
+        assert(!error);
+        dispatch_semaphore_signal(retired);
+    };
+}
+@end
+
+static void test_metal4_deferred_drawable(id<MTLDevice> dev) {
+    auto q = [dev newMTL4CommandQueue];
+    auto producer = [dev newMTL4CommandQueue];
+    auto gate = [dev newSharedEvent];
+    auto ret = dispatch_semaphore_create(0);
+    __weak NM4TestDeferredDrawable *last;
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                 width:64 height:64 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModeShared;
+    for (int i = 0; i < 6; ++i) @autoreleasepool {
+        auto dr = [NM4TestDeferredDrawable new];
+        last = dr;
+        dr->_retired = ret;
+        auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth:@64, (id)kIOSurfaceHeight:@64,
+            (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@256,
+            (id)kIOSurfacePixelFormat:@(0x42475241u)});
+        if (surface) {
+            dr->_tex = [dev newTextureWithDescriptor:desc iosurface:surface plane:0];
+            CFRelease(surface);
+            assert(dr->_tex);
+        } else if (!i) {
+            puts("INFO: IOSurface unavailable, exercising deferred drawable with host queue marker");
+        }
+        [q waitForEvent:gate value:1];
+        [q waitForDrawable:dr];
+        if (i % 2) {
+            auto rp = [MTL4RenderPassDescriptor new];
+            rp.colorAttachments[0].texture = dr->_tex ?: [dev newTextureWithDescriptor:desc];
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            auto cb = [dev newCommandBuffer];
+            [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            [cb endCommandBuffer];
+            [q commit:&cb count:1];
+            if (!surface) {
+                // No display service in the sandbox. Supply an actual gated
+                // submission to exercise the already-committed callback path.
+                [(id)q setValue:dr forKey:@"_preparedDrawable"];
+                [(id)q setValue:[(id)cb valueForKey:@"_underlyingCB"] forKey:@"_preparedCB"];
+            }
+            assert([(id)q valueForKey:@"_preparedCB"]);
+        }
+        [q signalDrawable:dr];
+        [q signalDrawable:dr];
+        assert(dr->_tickets == 1 && dr->_presentCount == 0);
+    }
+    @autoreleasepool { assert(last && dispatch_semaphore_wait(ret, DISPATCH_TIME_NOW) != 0); }
+    [producer signalEvent:gate value:1];
+    for (int i = 0; i < 6; ++i)
+        assert(!dispatch_semaphore_wait(ret, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)));
+    for (int i = 0; i < 1000; ++i) @autoreleasepool { if (!last) break; usleep(1000); }
+    assert(!last);
+    puts("PASS: Metal 4 async drawable handoff, gated retirement and lifetime");
+}
+
 static void test_metal4_drawable_handoff(id<MTLDevice> dev) {
     auto q = [dev newMTL4CommandQueue];
     auto a = [NMV2TestPresentDrawable new];
@@ -11913,6 +11988,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_compiler_tasks_and_counter_entry_size, dev);
         NMV2_RUN_TEST(test_metal4_rpd_sample_positions_and_zero_draws, dev);
+        NMV2_RUN_TEST(test_metal4_deferred_drawable, dev);
         NMV2_RUN_TEST(test_metal4_drawable_handoff, dev);
         NMV2_RUN_TEST(test_metal4_rejected_batch_feedback, dev);
         NMV2_RUN_TEST(test_metal4_queue_prefix_wait, dev);

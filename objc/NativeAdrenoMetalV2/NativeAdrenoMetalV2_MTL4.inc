@@ -3147,6 +3147,15 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 // NMV2MTL4CommandQueue
 // ---------------------------------------------------------------------------
 
+// An external presenter must install the dependency synchronously, before
+// signalDrawable returns. Each ticket belongs to exactly one acquisition.
+// Present requests (including timed ones) remain owned by the application.
+// The ticket may be released before or after the request, never before retirement.
+typedef void (^NM4DrawableTicket)(NSError *error);
+@protocol NM4DeferredDrawable <MTLDrawable>
+- (NM4DrawableTicket)nmv2BeginPresentationDependency;
+@end
+
 struct NMV2MTL4PendingWait {
     __strong id<MTLEvent> event;
     uint64_t value = 0ULL;
@@ -3166,6 +3175,7 @@ struct NMV2MTL4PendingWait {
     __weak NMV2CommandBuffer *_preparedCB;
     uint64_t _handoffEpoch;
     BOOL _mergeHandoff;
+    std::atomic<bool> _hasAcquired;
     std::atomic<bool> _hasPendingWaits;
     std::vector<NMV2MTL4PendingWait> _pendingWaits;
 }
@@ -3183,7 +3193,7 @@ struct NMV2MTL4PendingWait {
     _device = device;
     _underlyingQueue = underlyingQueue;
     const char *merge = getenv("NM_MTL4_MERGE_HANDOFF");
-    _mergeHandoff = merge && strcmp(merge,"1") == 0;
+    _mergeHandoff = !merge || strcmp(merge,"1") == 0;
     _label = [descriptor.label copy];
     _feedbackQueue = descriptor.feedbackQueue;
     _hasCustomFeedbackQueue = (_feedbackQueue != nil);
@@ -3337,11 +3347,11 @@ struct NMV2MTL4PendingWait {
         }
     }
 
-    // Opt-in for wait -> single render -> signal. Preserve GPU completion,
+    // Merge wait -> single render -> signal. Preserve GPU completion,
     // skip the second submit only when the drawable really is the last color target.
     id<MTLDrawable> acquired = nil;
     uint64_t epoch = 0;
-    if (_mergeHandoff) {
+    if (_mergeHandoff && _hasAcquired.load(std::memory_order_acquire)) {
         os_unfair_lock_lock(&_lock);
         epoch = ++_handoffEpoch;
         _preparedCB = nil;
@@ -3353,7 +3363,9 @@ struct NMV2MTL4PendingWait {
             auto recording = (NMV2MTL4CommandBuffer *)commandBuffers[0];
             if (tex && recording->_lastStage && *recording->_lastStage == MTLStageFragment && tex == recording->_reusedRpd.colorAttachments[0].texture && [tex isKindOfClass:[NMV2Texture class]] &&
                 ((NMV2Texture *)tex)->_hasIosurfaceBacking && !((NMV2Texture *)tex)->_gpuRotMode) {
-                [(NMV2CommandBuffer *)single _enqueuePresentDrawable:acquired mode:kNMV2PrepareDrawableOnly param:0];
+                auto *render = (NMV2CommandBuffer *)single;
+                [render _enqueuePresentDrawable:acquired mode:kNMV2PrepareDrawableOnly param:0];
+                render->_mtl4AsyncPrepare = [acquired respondsToSelector:@selector(nmv2BeginPresentationDependency)];
             } else acquired = nil;
         } else acquired = nil;
     }
@@ -3381,7 +3393,7 @@ struct NMV2MTL4PendingWait {
 
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
-    if (_mergeHandoff) {
+    if (_mergeHandoff && _hasAcquired.load(std::memory_order_acquire)) {
         os_unfair_lock_lock(&_lock); ++_handoffEpoch; _preparedCB = nil; os_unfair_lock_unlock(&_lock);
     }
     id<MTLCommandBuffer> cb = [_underlyingQueue commandBuffer];
@@ -3418,6 +3430,7 @@ struct NMV2MTL4PendingWait {
     }
     ++_handoffEpoch; _preparedCB = nil;
     [_acquiredDrawables addObject:drawable];
+    _hasAcquired.store(true, std::memory_order_release);
     os_unfair_lock_unlock(&_lock);
 }
 
@@ -3428,27 +3441,40 @@ struct NMV2MTL4PendingWait {
     NMV2CommandBuffer *prepared = (_mergeHandoff && _preparedDrawable == drawable) ? _preparedCB : nil;
     ++_handoffEpoch; _preparedCB = nil;
     [_acquiredDrawables removeObject:drawable];
+    _hasAcquired.store(_acquiredDrawables.count != 0, std::memory_order_release);
     os_unfair_lock_unlock(&_lock);
     if (!acquired) return;
-    if (prepared) {
-        [prepared waitUntilCompleted];
-        if (prepared.error) nm_v2_oslog_err("MTL4 combined handoff failed: %s",prepared.error.description.UTF8String);
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true)) fprintf(stderr,"NM combined handoff active\n");
+    NM4DrawableTicket ticket = nil;
+    if ([drawable respondsToSelector:@selector(nmv2BeginPresentationDependency)])
+        ticket = [(id<NM4DeferredDrawable>)drawable nmv2BeginPresentationDependency];
+
+    NMV2CommandBuffer *cb = prepared ?: (NMV2CommandBuffer *)[_underlyingQueue commandBuffer];
+    if (!cb) {
+        NSError *failure = nm_make_error(NM_V2_ERR_BACKEND, @"Cannot allocate drawable handoff");
+        nm_v2_oslog_err("%s", failure.description.UTF8String);
+        if (ticket) ticket(failure);
         return;
     }
-
-    // Preserve rotation, IOSurface publication and the scanout transition.
-    // Metal 4 leaves the actual (possibly timed) present to the caller.
-    // Without a drawable fence import, retire this handoff before returning.
-    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[_underlyingQueue commandBuffer];
-    [self _drainPendingWaitsIntoCB:cb];
-    [cb _enqueuePresentDrawable:drawable mode:kNMV2PrepareDrawableOnly param:0.0];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (!cb || cb.error) {
-        nm_v2_oslog_err("MTL4 signalDrawable handoff failed: %s",
-                        cb ? cb.error.description.UTF8String : "no command buffer");
+    if (!prepared) {
+        [self _drainPendingWaitsIntoCB:cb];
+        [cb _enqueuePresentDrawable:drawable mode:kNMV2PrepareDrawableOnly param:0];
+        cb->_mtl4AsyncPrepare = ticket != nil;
+    }
+    if (ticket) {
+        // The native drainer supports registration after a combined CB retires.
+        // Do not capture cb in its own completion block.
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.error) nm_v2_oslog_err("MTL4 drawable failed: %s", done.error.description.UTF8String);
+            ticket(done.error);
+            (void)drawable; // Pin the external presenter through notification.
+        }];
+    }
+    if (!prepared) [cb commit];
+    if (!ticket) {
+        // Opaque presenters can immediately scan out on a different A740 ring.
+        // A callback alone cannot order a third-party present without fence import.
+        [cb waitUntilCompleted];
+        if (cb.error) nm_v2_oslog_err("MTL4 drawable failed: %s", cb.error.description.UTF8String);
     }
 }
 

@@ -14563,6 +14563,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _hasDirectCaptureWrite;
     BOOL _hasExternalIosurfaceWrite;
     BOOL _hasEventWaits;
+    BOOL _mtl4AsyncPrepare; // Keep rotation and shadow publication on the ordered submit worker.
     BOOL _mtl4InternalEventOnly; // Driver-created queue marker, never exposed to app encoders.
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
@@ -31664,7 +31665,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             (wsAsyncOk ||
              (!isWs && ((isGlQueue && sGlAsyncCommit) ||
                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
-        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync && !_mtl4AsyncPrepare;
         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
