@@ -8129,12 +8129,11 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     built.ok = YES;
     nm_air_shader_free(&compiled);
 
-    NMV2ShaderBinarySlab *dupSlab = nil;
+    __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *keepAlive __attribute__((unused)) = built.shaderSlab;
     NmV2ResourceInfo dupRes{};
     {
         std::lock_guard<std::mutex> g(_ycbcrCscPipeMu);
         if (_ycbcrCscPipelines[idx].attempted && _ycbcrCscPipelines[idx].ok) {
-            dupSlab = built.shaderSlab;
             dupRes = built.shaderRes;
             *outPipe = _ycbcrCscPipelines[idx];
         } else {
@@ -8146,7 +8145,6 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         nm_v2_resource_destroy(_dev, dupRes.token_id, dupRes.token_generation,
                                dupRes.token_kind, dupRes.token_flags);
     }
-    dupSlab = nil;
     return YES;
 }
 
