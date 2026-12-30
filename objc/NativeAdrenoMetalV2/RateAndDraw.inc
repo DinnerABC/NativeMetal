@@ -114,7 +114,7 @@ static_assert(kNMIcbOffVertexVA + kNMIcbMaxBufferSlots * 8u == kNMIcbOffFragment
 static_assert(kNMIcbOffFragmentVA + kNMIcbMaxBufferSlots * 8u == kNMIcbOffCommandKind, "FS/Kind layout");
 static_assert(kNMIcbOffIndexType + 4u <= kNMIcbRecordBytes, "record fits");
 
-@interface NMDrawRecords : NSObject
+@interface NMDrawRecords : NSObject { std::mutex _arenaLock; }
 @property(nonatomic) MTLIndirectCommandType inheritedTypes;
 @property(atomic,strong) id<MTLBuffer> indexArena;
 - (BOOL)nmv2BindIndexArena:(id<MTLBuffer>)arena;
@@ -132,7 +132,7 @@ static_assert(kNMIcbOffIndexType + 4u <= kNMIcbRecordBytes, "record fits");
     if (!(_inheritedTypes & MTLIndirectCommandTypeDrawIndexed) ||
         !nm_v2_as_buffer(arena) || arena.device != _storage.device ||
         !arena.gpuAddress || arena.length < 4 || arena.length > UINT32_MAX) return NO;
-    @synchronized (self) {
+    { std::lock_guard guard(_arenaLock);
         if (_indexArena) return _indexArena == arena;
         auto h = (uint64_t *)_storage.contents;
         h[1] = arena.gpuAddress;
@@ -179,7 +179,7 @@ struct NMCPUCommand {
     MTLPrimitiveType primitive;
     NSUInteger first, count, instances, base;
 };
-@interface NMCPUICB : NSObject
+@interface NMCPUICB : NSObject { std::mutex _arenaLock; }
 @property(atomic,strong) NMDrawRecords *gpuRecords;
 @property(atomic) BOOL cpuAuthored;
 - (NMDrawRecords *)exposeRecords;
@@ -212,7 +212,7 @@ struct NMCPUCommand {
 // establishes the separate pointer-free AIR ABI for GPU production.
 - (NMDrawRecords *)exposeRecords {
     if (_type != MTLIndirectCommandTypeDraw) return nil;
-    @synchronized (self) {
+    { std::lock_guard guard(_arenaLock);
         if (!_gpuRecords) {
             self.gpuRecords = nm_make_records(_storage.device, self.size, 0, _type);
             if (_gpuRecords) nmResidencyEpoch.fetch_add(1, std::memory_order_release);

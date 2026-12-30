@@ -553,6 +553,7 @@ kernel void nm4_scale(device const uint2 *ticks [[buffer(0)]],
 @public
     __strong id<MTLDevice> _device;
     NSString *_label;
+    std::mutex _scaleLock;
     id<MTLComputePipelineState> _scale;
     MTL4CounterHeapType _type;
     NSUInteger _count;
@@ -3375,7 +3376,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 #else
     NSError *error = nil;
     id<MTLComputePipelineState> scale;
-    @synchronized (heap) {
+    { std::lock_guard guard(heap->_scaleLock);
         if (!heap->_scale) {
             auto lib = [_device newLibraryWithSource:@(nm4CounterSource) options:nil error:&error];
             auto fn = [lib newFunctionWithName:@"nm4_scale"];
