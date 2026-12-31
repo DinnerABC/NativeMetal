@@ -94,7 +94,7 @@ struct GridVertex {
 [[mesh]] void gridMesh(const object_data Payload &payload [[payload]],
                        metal::mesh<GridVertex,void,4,2,topology::triangle> out,
                        uint3 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
-    uint row=uint(payload.dx);
+    uint row=uint(payload.dx)+g.y;
     float2 uv=float2(i&1,i>>1);
     float2 xy=float2(g.x,row)+uv;
     out.set_vertex(i,GridVertex{float4(xy.x-1,1-xy.y*.5f,0,1),uv,
@@ -121,4 +121,11 @@ fragment float4 gridColor(GridVertex v [[stage_in]]) {
     out.set_index(0,0); out.set_index(1,1); out.set_index(2,2);
     out.set_index(3,2); out.set_index(4,1); out.set_index(5,3);
     out.set_primitive_count(((g.x+g.y+g.z)&1)*2);
+}
+
+// The second object emits only one row, leaving two cells untouched.
+[[object]] void variableObject(object_data Payload &payload [[payload]], mesh_grid_properties grid,
+                              uint g [[threadgroup_position_in_grid]]) {
+    payload.dx=float(g*2);
+    grid.set_threadgroups_per_grid(uint3(2,2-g,1));
 }
