@@ -673,6 +673,24 @@ struct NMV2MTL4RenderSavedState {
     }
 };
 
+// A tile kernel with no imageblock or memoryless attachments can execute as
+// one compute workgroup per logical tile between two render segments.
+@interface NMV2TilePipeline : NMV2RenderPipelineState {
+@public
+    id<MTLComputePipelineState> _kernel;
+    MTLSize _required;
+    NSUInteger _limit;
+    BOOL _matches;
+}
+@end
+@implementation NMV2TilePipeline
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return _limit; }
+- (MTLSize)requiredThreadsPerTileThreadgroup { return _required; }
+- (BOOL)threadgroupSizeMatchesTileSize { return _matches; }
+@end
+static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder>,
+    NMV2ComputeCommandEncoder *, NMV2MTL4ArgumentTable *, NMV2MTL4StageCache *);
+
 @interface NMV2MTL4RenderCommandEncoder : NMV2Object <MTL4RenderCommandEncoder> {
 @public
     __strong id<MTLDevice> _device;
@@ -684,6 +702,7 @@ struct NMV2MTL4RenderSavedState {
     __strong NSMutableArray<void (^)(id<MTLRenderCommandEncoder>)> *_pendingState;
     __strong id<MTLRenderCommandEncoder> _enc;
     __unsafe_unretained NMV2RenderCommandEncoder *_rawEnc;
+    NMV2TilePipeline *_tilePipeline;
     __strong id<MTLRenderPipelineState> _savedPso;
     __strong id<MTLDepthStencilState> _savedDss;
     NMV2MTL4RenderSavedState _savedState;
@@ -1253,6 +1272,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     if (_pendingState) [_pendingState removeAllObjects];
     _enc = nil;
     _rawEnc = nil;
+    _tilePipeline = nil;
     _savedPso = nil;
     _savedDss = nil;
     _savedState.reset();
@@ -1283,8 +1303,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     if (_label && _enc) _enc.label = _label;
 }
 - (nullable id<MTL4CommandBuffer>)commandBuffer { return (id<MTL4CommandBuffer>)_cmdBuf; }
-- (NSUInteger)tileWidth { return [nm_v2_mtl4_ensure_render_enc(self) tileWidth]; }
-- (NSUInteger)tileHeight { return [nm_v2_mtl4_ensure_render_enc(self) tileHeight]; }
+- (NSUInteger)tileWidth { return _origRpd.tileWidth ?: 32; }
+- (NSUInteger)tileHeight { return _origRpd.tileHeight ?: 32; }
 
 - (NMV2Buffer *)_resolveDrawBuf:(uint64_t)gpuVa outOffset:(NSUInteger *)outOff {
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
@@ -1406,6 +1426,15 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     _colorMapIdentity = isIdentity;
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+    if ([pipelineState isKindOfClass:[NMV2TilePipeline class]]) {
+        if (pipelineState.device!=_device) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_INVALID_ARG,@"Foreign tile pipeline");
+            return;
+        }
+        _tilePipeline=(NMV2TilePipeline *)pipelineState;
+        return;
+    }
+    _tilePipeline=nil;
     // Classic and default MTL4 PSOs use identity even if the encoder has a map.
     BOOL inherit = [objc_getAssociatedObject(pipelineState, &nm4InheritedMapKey) boolValue];
     if (_enc && !_colorMapIdentity && inherit != _inheritMap) [self _splitRenderPass];
@@ -1809,11 +1838,55 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : _underlyingCB, NM_V2_ERR_UNSUPPORTED,
                                @"MTL4 drawMeshThreadgroupsWithIndirectBuffer: is not implemented");
 }
-- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
-    (void)threadsPerTile;
-    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : _underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 dispatchThreadsPerTile: is not implemented");
+- (void)dispatchThreadsPerTile:(MTLSize)t {
+    auto p=_tilePipeline;
+    auto r=_origRpd;
+    auto fail=[&](NSString *message) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED, message);
+    };
+    if (_ended || !p || !r || r.imageblockSampleLength || r.threadgroupMemoryLength ||
+        r.renderTargetArrayLength>1 || r.rasterizationRateMap) {
+        fail(@"Tile dispatch requires a single-layer buffer-only tile kernel");
+        return;
+    }
+    const NSUInteger tw=r.tileWidth ?: 32, th=r.tileHeight ?: 32;
+    const auto req=p->_required;
+    if (!t.width || !t.height || t.depth!=1 || t.width>p->_limit/t.height ||
+        (p->_matches && (tw!=t.width || th!=t.height)) ||
+        ((req.width || req.height || req.depth) &&
+         (req.width!=t.width || req.height!=t.height || req.depth!=t.depth))) {
+        fail(@"Invalid tile threadgroup dimensions");
+        return;
+    }
+    NSUInteger w=r.renderTargetWidth, h=r.renderTargetHeight;
+    auto accept=[&](MTLRenderPassAttachmentDescriptor *a) {
+        id<MTLTexture> tex=a.texture;
+        if (!tex) return true;
+        if (tex.sampleCount!=1 || tex.storageMode==MTLStorageModeMemoryless ||
+            a.level>=tex.mipmapLevelCount || a.level>=sizeof(NSUInteger)*8) return false;
+        const NSUInteger aw=std::max<NSUInteger>(1,tex.width>>a.level);
+        const NSUInteger ah=std::max<NSUInteger>(1,tex.height>>a.level);
+        if (!w) w=aw;
+        if (!h) h=ah;
+        return w<=aw && h<=ah;
+    };
+    bool valid=accept(r.depthAttachment) && accept(r.stencilAttachment);
+    for (NSUInteger i=0;i<8 && valid;++i) valid=accept(r.colorAttachments[i]);
+    if (!valid || !w || !h || (w-1)/tw>=65535 || (h-1)/th>=65535) {
+        fail(@"Invalid tile render extent or attachment");
+        return;
+    }
+    if (!nm_v2_mtl4_ensure_render_enc(self)) { fail(@"Cannot begin tile pass"); return; }
+    [self _splitRenderPass];
+    auto ce=[_underlyingCB computeCommandEncoder];
+    if (!ce) { fail(@"Cannot open tile compute segment"); return; }
+    [ce setComputePipelineState:p->_kernel];
+    NMV2MTL4StageCache cache{};
+    if (_tt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_tt,&cache);
+    [ce dispatchThreadgroups:MTLSizeMake(1+(w-1)/tw,1+(h-1)/th,1) threadsPerThreadgroup:t];
+    [ce endEncoding];
 }
+
 
 // Only exact same-stage vertex or dispatch dependencies can skip cache work.
 // Fragment fetch, unknown masks and cross-domain consumers require visibility.
@@ -4323,6 +4396,34 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                                                    dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
                                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                       error:(NSError **)error {
+    if ([descriptor isKindOfClass:[MTL4TileRenderPipelineDescriptor class]]) {
+        auto tile=(MTL4TileRenderPipelineDescriptor *)descriptor;
+        if (tile.rasterSampleCount>1 || dynamicLinkingDescriptor || tile.supportBinaryLinking) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported tile linking or MSAA");
+            return nil;
+        }
+        auto fn=nm_v2_mtl4_resolve_function(tile.tileFunctionDescriptor,error);
+        if (!fn) return nil;
+        if (fn.functionType!=MTLFunctionTypeKernel || fn.device!=_device) {
+            if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected a tile kernel from this device");
+            return nil;
+        }
+        auto kernel=[_device newComputePipelineStateWithFunction:fn error:error];
+        if (!kernel) return nil;
+        if ([(id<MTLComputePipelineState>)kernel imageblockMemoryLengthForDimensions:MTLSizeMake(1,1,1)]) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Tile imageblock sharing is unavailable");
+            return nil;
+        }
+        auto state=[[NMV2TilePipeline alloc] init];
+        state->_device=_device;
+        state->_kernel=kernel;
+        state->_matches=tile.threadgroupSizeMatchesTileSize;
+        state->_required=tile.requiredThreadsPerThreadgroup;
+        state->_limit=kernel.maxTotalThreadsPerThreadgroup;
+        if (tile.maxTotalThreadsPerThreadgroup)
+            state->_limit=std::min(state->_limit,tile.maxTotalThreadsPerThreadgroup);
+        return state;
+    }
     if (![descriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
         return nil;
