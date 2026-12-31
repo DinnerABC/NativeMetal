@@ -12024,6 +12024,30 @@ static void test_metal4_base_specialization(id<MTLDevice> dev) {
     assert(!specialize(first) && err);
     err = nil;
     assert(!specialize(nil) && err);
+    d.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+    err = nil;
+    auto inherited = [compiler newRenderPipelineStateWithDescriptor:d dynamicLinkingDescriptor:nil
+                                               compilerTaskOptions:nil error:&err];
+    auto variant = specialize(inherited);
+    assert(inherited && inherited != base && variant && variant != first);
+    auto cb = [dev newCommandBuffer];
+    auto allocator = [dev newCommandAllocator];
+    [cb beginCommandBufferWithAllocator:allocator];
+    auto pass = [MTL4RenderPassDescriptor new];
+    pass.supportColorAttachmentMapping = YES;
+    for (int i=0; i<4; ++i)
+        pass.colorAttachments[i].texture = [dev newTextureWithDescriptor:[MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]];
+    auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+    auto map = [MTLLogicalToPhysicalColorAttachmentMap new];
+    for (int i=0; i<4; ++i) [map setPhysicalIndex:(i+1)%4 forLogicalIndex:i];
+    [enc setColorAttachmentMap:map];
+    for (id<MTLRenderPipelineState> state in @[first,variant,first]) {
+        [enc setRenderPipelineState:state];
+        assert(enc && [[(id)enc valueForKey:@"_inheritMap"] boolValue] == (state == variant));
+    }
+    [enc endEncoding];
+    [cb endCommandBuffer];
     puts("PASS: Metal 4 base_specialization");
 }
 

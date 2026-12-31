@@ -688,7 +688,8 @@ struct NMV2MTL4RenderSavedState {
     NMV2MTL4RenderSavedState _savedState;
     uint8_t _logicalToPhysical[8];
     uint8_t _physicalToLogical[8];
-    BOOL _colorMapIdentity;
+    BOOL _colorMapIdentity; // requested encoder map, retained across PSO changes
+    BOOL _inheritMap;
     BOOL _hasSplitSubpass;
     NSString *_label;
     __strong NMV2MTL4ArgumentTable *_vt;
@@ -1137,7 +1138,7 @@ static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4R
     if (self->_enc) return self->_enc;
     if (self->_ended || !self->_underlyingCB || !self->_origRpd) return nil;
     MTLRenderPassDescriptor *rpd = self->_origRpd;
-    if (!self->_colorMapIdentity) {
+    if (self->_inheritMap && !self->_colorMapIdentity) {
         rpd = [self->_origRpd copy];
         rpd.rasterizationRateMap = self->_origRpd.rasterizationRateMap;
         for (NSUInteger l = 0u; l < 8u; ++l) {
@@ -1321,7 +1322,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     // Only attachments actually used in the previous mapping have contents
     // to reload. Leave clear actions intact for newly mapped attachments.
     for (NSUInteger l = 0; l < 8; ++l) {
-        const uint8_t p = _logicalToPhysical[l];
+        const uint8_t p = _inheritMap ? _logicalToPhysical[l] : uint8_t(l);
         if (p >= 8 || !_origRpd.colorAttachments[p].texture) continue;
         const auto action = _origRpd.colorAttachments[p].storeAction;
         const bool resolve = action == MTLStoreActionMultisampleResolve ||
@@ -1403,6 +1404,10 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     _colorMapIdentity = isIdentity;
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+    // Classic and default MTL4 PSOs use identity even if the encoder has a map.
+    BOOL inherit = [objc_getAssociatedObject(pipelineState, &nm4InheritedMapKey) boolValue];
+    if (_enc && !_colorMapIdentity && inherit != _inheritMap) [self _splitRenderPass];
+    _inheritMap = inherit;
     _savedPso = pipelineState;
     _savedState.validMask |= NMV2MTL4RenderSavedState::kPso;
     if (_enc) [_enc setRenderPipelineState:pipelineState];
@@ -1578,7 +1583,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         return;
     }
     if (_origRpd) _origRpd.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
-    const NSUInteger mapped = _colorMapIdentity ? colorAttachmentIndex : _physicalToLogical[colorAttachmentIndex];
+    const NSUInteger mapped = (!_inheritMap || _colorMapIdentity) ? colorAttachmentIndex : _physicalToLogical[colorAttachmentIndex];
     if (mapped < 8u) {
         [nm_v2_mtl4_ensure_render_enc(self) setColorStoreAction:storeAction atIndex:mapped];
     }
@@ -4026,6 +4031,7 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
 
 @interface NM4RenderTemplate : NSObject {
 @public
+    BOOL inheritMap;
     MTLRenderPipelineDescriptor *baseline;
     uint16_t fields[8];
     NSCache<NSData *, id<MTLRenderPipelineState>> *variants;
@@ -4212,6 +4218,7 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
         if (fragment.maxCallStackDepth) rpd.maxFragmentCallStackDepth = fragment.maxCallStackDepth;
     }
     if (base) {
+        base->inheritMap = d4.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
         base->baseline = [rpd copy];
         base->variants = [NSCache new];
         base->variants.countLimit = 32;
@@ -4223,6 +4230,8 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                       rpd.vertexPreloadedLibraries.count || rpd.fragmentPreloadedLibraries.count))
         nmArchive->linkage = @{@"vertex":nm_stage_script(dynamicLinkingDescriptor.vertexLinkingDescriptor),
                                @"fragment":nm_stage_script(dynamicLinkingDescriptor.fragmentLinkingDescriptor)};
+    if (d4.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited)
+        objc_setAssociatedObject(rpd, &nm4InheritedMapKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     auto built = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
     if (built && base) {
         static std::mutex templateLock;
@@ -4264,6 +4273,8 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
     // libraries and immutable vertex/sample state. The normal device cache
     // remains authoritative for shader lowering and the final PSO.
     MTLRenderPipelineDescriptor *rpd = [base->baseline copy];
+    if (base->inheritMap)
+        objc_setAssociatedObject(rpd, &nm4InheritedMapKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (NSUInteger i = 0; i < 8; ++i) {
         const auto mask = base->fields[i];
         if (!mask) continue;
