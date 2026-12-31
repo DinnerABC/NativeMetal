@@ -96,9 +96,19 @@ struct NMV2HtpRuntime {
     std::vector<uint16_t> scratchA16;
     std::vector<uint16_t> scratchBt16;
 
-    std::atomic<uint64_t> htpDispatches{0};
-    std::atomic<uint64_t> gpuGemmDispatches{0};
-    std::atomic<uint64_t> fallbackDispatches{0};
+    enum Backend { GPU, HTP, CPU };
+    // Row zero is the aggregate. Count accepted primary dispatches once.
+    std::atomic<uint64_t> counts[17][3]{};
+    void record(uint32_t kind, Backend backend) {
+        if (!kind || kind >= 17) return;
+        counts[kind][backend].fetch_add(1, std::memory_order_relaxed);
+        counts[0][backend].fetch_add(1, std::memory_order_relaxed);
+        if (getenv("NM_MTL4_ML_LOG"))
+            fprintf(stderr, "[NM-V2 MTL4-ML] op=%u backend=%s gpu_dispatches=%llu htp_dispatches=%llu fallback_dispatches=%llu\n",
+                    kind, backend == GPU ? "gpu" : backend == HTP ? "htp" : "cpu",
+                    (unsigned long long)counts[0][GPU].load(), (unsigned long long)counts[0][HTP].load(),
+                    (unsigned long long)counts[0][CPU].load());
+    }
     std::atomic<uint64_t> dmaAllocs{0};
     std::atomic<uint64_t> dmaReuses{0};
     std::atomic<uint64_t> mlBarrierSyncs{0};
@@ -1173,6 +1183,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
                 }
             }
         }
+        nm_v2_mtl4_htp_runtime().record(pso->_opKind, NMV2HtpRuntime::CPU);
         return true;
     }
     auto &htp = nm_v2_mtl4_htp_runtime();
@@ -1232,7 +1243,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             op.m = op.n = op.k = op.t = 1;
             op.ih = H; op.iw = W; op.r = kH; op.s = kW;
             if (!htp.execSingleOp(op, X, H*W*2, F, kH*kW*2, Y, Ho*Wo*2)) {
-                htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
                 return true;
             }
         }
@@ -1273,7 +1284,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
                 }
             }
         }
-        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
         return true;
     }
 
@@ -1349,7 +1360,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
                         fprintf(stderr,"HMX %ux%ux%u hit=%d rc=%d\n",M,K,N,hit,rc);
                     if(!rc) {
                         memcpy(pY,yp,ny);
-                        htp.htpDispatches.fetch_add(1ULL,std::memory_order_relaxed);
+                        htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
                         os_unfair_lock_unlock(&htp.lock);
                         return true;
                     }
@@ -1408,7 +1419,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
                                                 bt16, (size_t)N * K * sizeof(uint16_t),
                                                 pY, ny);
                 if (rc == 0) {
-                    htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                    htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
                     if (getenv("NM_MTL4_ML_LOG")) {
                         fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s) executed on Hexagon HTP v%u\n",
                                 M, K, N, isF32 ? "MM32" : "MM16", htp.caps[1]);
@@ -1421,7 +1432,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         }
 
         // Reference CPU fallback (when libcdsprpc.dylib is absent or HTP busy)
-        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
         if (isF32) {
             const float *fa = (const float *)pA;
             const float *fb = (const float *)pB;
@@ -1484,12 +1495,12 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             op.k = pso->_bindings[0].dims[0];
             const size_t nbytes = (size_t)count * sizeof(uint16_t);
             if (htp.execSingleOp(op, pX, nbytes, pW, unary ? 0u : nbytes, pY, nbytes) == 0) {
-                htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
                 return true;
             }
         }
 
-        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
         if (tX->_dataType == MTLTensorDataTypeFloat32) {
             const float *fx = (const float *)pX, *fw = (const float *)pW;
             float *fy = (float *)pY;
@@ -1538,7 +1549,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         pX += tX->_bufferOffset; pW += tW->_bufferOffset; pY += tY->_bufferOffset;
         const size_t count = cols * rows;
         const bool subtract = pso->_opKind == NM_V2_ML_OP_SUB;
-        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
         for (size_t i = 0; i < count; ++i) {
             const float a = fp16 ? nm_v2_f16_to_f32(reinterpret_cast<const uint16_t *>(pX)[i])
                                  : reinterpret_cast<const float *>(pX)[i];
@@ -1598,14 +1609,14 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
             op.m = seq_q; op.n = seq_k; op.k = d_k; op.a = (float)scale;
             const size_t bytes = seq_k*d_k*2;
             if (!htp.execSingleOp(op, pQ, seq_q*d_k*2, pK, 2*bytes, pO, seq_q*d_k*2, pV)) {
-                htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
                 return true;
             }
         }
         std::vector<double> fallback;
         if (!d.scratch) fallback.resize(seq_k);
         double *scores = d.scratch ? (double *)d.scratch->_res.cpu_ptr : fallback.data();
-        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
         for (size_t i = 0; i < seq_q; ++i) {
             double maxScore = -INFINITY;
             for (size_t j = 0; j < seq_k; ++j) {
@@ -1724,12 +1735,12 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
                     }
                 }
                 if (valid) {
-                    htp.htpDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+                    htp.record(pso->_opKind, NMV2HtpRuntime::HTP);
                     return true;
                 }
             }
         }
-        htp.fallbackDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
 
         for (size_t r = 0; r < rows; ++r) {
             const size_t base = r * cols;
@@ -2257,7 +2268,7 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
     [ce endEncoding];
 
-    nm_v2_mtl4_htp_runtime().gpuGemmDispatches.fetch_add(1ULL, std::memory_order_relaxed);
+    nm_v2_mtl4_htp_runtime().record(pso->_opKind, NMV2HtpRuntime::GPU);
     if (getenv("NM_MTL4_ML_LOG")) {
         fprintf(stderr, "[NM-V2 MTL4-ML] MATMUL %ux%ux%u (%s %s) dispatched on Adreno GPU\n",
                 M, K, N, isF16 ? "FP16" : "FP32",
@@ -2352,15 +2363,26 @@ static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL u
 @end
 
 // Diagnostics / test helper for verifying Hexagon HTP vs CPU fallback execution
+static_assert(NM_V2_ML_OP_CHAIN == 16);
+extern "C" bool nm_v2_mtl4_ml_backend_counts(uint32_t kind, uint64_t out[3]) {
+    if (!out || kind > NM_V2_ML_OP_CHAIN) return false;
+    auto &runtime = nm_v2_mtl4_htp_runtime();
+    for (int i = 0; i < 3; ++i) out[i] = runtime.counts[kind][i].load(std::memory_order_relaxed);
+    return true;
+}
+
 extern "C" void nm_v2_mtl4_ml_get_stats(uint64_t *outHtpDispatches,
                                         uint64_t *outFallbackDispatches,
                                         uint32_t *outHtpArch,
                                         uint32_t *outHtpWorkers) {
     auto &htp = nm_v2_mtl4_htp_runtime();
-    if (outHtpDispatches) *outHtpDispatches = htp.htpDispatches.load(std::memory_order_relaxed);
-    if (outFallbackDispatches) *outFallbackDispatches = htp.fallbackDispatches.load(std::memory_order_relaxed);
+    if (outHtpDispatches) *outHtpDispatches = htp.counts[0][NMV2HtpRuntime::HTP].load(std::memory_order_relaxed);
+    if (outFallbackDispatches) *outFallbackDispatches = htp.counts[0][NMV2HtpRuntime::CPU].load(std::memory_order_relaxed);
+    if (!outHtpArch && !outHtpWorkers) return;
+    os_unfair_lock_lock(&htp.lock);
     if (outHtpArch) *outHtpArch = htp.caps[1];
     if (outHtpWorkers) *outHtpWorkers = htp.caps[3];
+    os_unfair_lock_unlock(&htp.lock);
 }
 
 extern "C" void nm_v2_mtl4_ml_get_dma_stats(uint64_t *outDmaAllocs,
