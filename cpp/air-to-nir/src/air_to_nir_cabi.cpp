@@ -820,10 +820,7 @@ NmAirStatus nm_air_tile_color0(const uint8_t *bytes, size_t size, const char *na
     if (status!=NM_AIR_OK) return status;
     for (const auto &ep:mod.entries) {
         if (ep.func_name!=name) continue;
-        *implicit=0;
-        for (const auto &arg:ep.inputs)
-            if (arg.kind==nm::air::AirArgKind::Imageblock &&
-                arg.type_name.find("layout_implicit")!=std::string::npos) *implicit=1;
+        *implicit=ep.implicit_color;
         return NM_AIR_OK;
     }
     return NM_AIR_ERR_FUNCTION_NOT_FOUND;

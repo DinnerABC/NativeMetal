@@ -346,6 +346,7 @@ struct AirInlineSamplerMeta {
 };
 
 struct AirEntryPointMeta {
+    bool implicit_color = false;
     bool object_stage = false;
     NmMeshLayout mesh{};
     AirStage stage = AirStage::Unknown;

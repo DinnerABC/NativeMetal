@@ -4304,30 +4304,27 @@ private:
             // Elide a declaration only if both forms of use are absent.
             if (arg.kind == AirArgKind::Imageblock &&
                 arg.type_name.find("layout_implicit") != std::string::npos) {
-                bool referenced = false;
-                for (const auto &block : fn.blocks) {
-                    for (const auto &inst : block.insts) {
-                        if (std::find(inst.operands.begin(), inst.operands.end(), vid) != inst.operands.end())
-                            referenced = true;
-                    }
+                if (!entry_.implicit_color) {
+                    bool referenced=false;
+                    for (const auto &block:fn.blocks) for (const auto &inst:block.insts)
+                        if (std::find(inst.operands.begin(),inst.operands.end(),vid)!=inst.operands.end())
+                            referenced=true;
+                    if (!referenced) continue;
+                } else {
+                    if (entry_.stage!=AirStage::Compute || !opts_.bindless)
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"implicit tile requires bindless compute");
+                    for (const auto &other:entry_.inputs)
+                        if (other.kind==AirArgKind::Texture ||
+                            (other.kind==AirArgKind::Imageblock && other.arg_index!=arg.arg_index))
+                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"mixed tile imageblock bindings");
+                    arg.kind=AirArgKind::Texture;
+                    arg.location_index=0;
+                    arg.has_location_index=true;
+                    arg.tex_dim=2;
+                    arg.access=3;
+                    arg.address_space=1;
+                    arg.unused=false;
                 }
-                for (const auto &callee : cur_mod_->functions)
-                    if (callee.name.find("implicit_imageblock") != std::string::npos)
-                        referenced = true;
-                if (!referenced) continue;
-                if (entry_.stage!=AirStage::Compute || !opts_.bindless)
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"implicit tile requires bindless compute");
-                for (const auto &other:entry_.inputs)
-                    if (other.kind==AirArgKind::Texture ||
-                        (other.kind==AirArgKind::Imageblock && other.arg_index!=arg.arg_index))
-                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"mixed tile imageblock bindings");
-                arg.kind=AirArgKind::Texture;
-                arg.location_index=0;
-                arg.has_location_index=true;
-                arg.tex_dim=2;
-                arg.access=3;
-                arg.address_space=1;
-                arg.unused=false;
             }
             if (!arg.unused && arg.kind == AirArgKind::Buffer &&
                 arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&

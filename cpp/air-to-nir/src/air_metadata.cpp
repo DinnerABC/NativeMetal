@@ -612,6 +612,18 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 }
             }
         }
+        // Tile arguments may survive specialization even when the actual
+        // color accesses are absent. Only direct loads/stores in this entry
+        // require the internal texture binding.
+        if (named_key=="air.kernel") {
+            for (const auto &block:fn->blocks) for (const auto &inst:block.insts) {
+                if (inst.kind!=InstKind::Call) continue;
+                auto callee=mod.lookup_function(inst.callee_val_id);
+                if (callee && (callee->name.rfind("air.load.implicit_imageblock.",0)==0 ||
+                               callee->name.rfind("air.store.implicit_imageblock.",0)==0))
+                    ep.implicit_color=true;
+            }
+        }
         // Preserve the public MTLB function
         // types, but bind the inter-stage data as internal compute SSBOs.
         if (named_key=="air.mesh" || named_key=="air.object") {
