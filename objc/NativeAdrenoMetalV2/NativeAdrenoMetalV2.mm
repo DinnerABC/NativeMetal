@@ -16644,6 +16644,15 @@ static bool nm_page_live(NMV2Buffer *b, NSUInteger offset) {
 struct NmSparseBindings {
     uint64_t base, directory;
     struct { uint32_t first, logCols, logRows, alpha; } textures[128];
+    uint32_t samplers[16][4];
+    void sampler(unsigned i, NMV2SamplerState *s) {
+        if (!s || !s->_hasParams) return;
+        const auto &v = s->_params;
+        samplers[i][0] = v.mag_filter == NM_A740_FILTER_LINEAR;
+        samplers[i][1] = v.unnormalized_coords;
+        samplers[i][2] = v.addr_s;
+        samplers[i][3] = v.addr_t;
+    }
     void texture(unsigned t, NMV2Texture *tex) {
         if (!tex || !tex->_parentBuffer || !tex->_parentBuffer->_placementMap ||
             !tex->_desc.placementSparsePageSize) return;
@@ -16652,10 +16661,11 @@ struct NmSparseBindings {
         v.first = (uint32_t)tex->_parentBuffer->_res.gpu_va >> 14;
         v.logCols = __builtin_ctz((unsigned)tex->_desc.width / 256);
         v.logRows = __builtin_ctz((unsigned)(16384 * tex->_desc.width / tex->_bytesPerRow / 256));
-        v.alpha = fmt == MTLPixelFormatR8Unorm || fmt == MTLPixelFormatRG8Unorm;
+        v.alpha = ((uint32_t)tex->_desc.height << 1) |
+            (fmt == MTLPixelFormatR8Unorm || fmt == MTLPixelFormatRG8Unorm);
     }
 };
-static_assert(sizeof(NmSparseBindings)==2064);
+static_assert(sizeof(NmSparseBindings)==2320);
 
 @implementation NMV2Buffer
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBuffer"; }
@@ -18082,7 +18092,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 }
 - (NSUInteger)firstMipmapInTail { return self.isSparse ? 1 : 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }
-- (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+- (MTLTextureSparseTier)sparseTextureTier { return self.isSparse && _desc.placementSparsePageSize ? MTLTextureSparseTier1 : MTLTextureSparseTierNone; }
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
 - (NSUInteger)colorSpaceConversionMatrix { return 0; }
 - (uint32_t)swizzleKey {
@@ -40414,6 +40424,8 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                 if (!map) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"sparse directory allocation failed"); return; }
                 vaTable.sparse.base = st->_sparseBase;
                 vaTable.sparse.directory = map->_res.gpu_va;
+                for (unsigned i=0; i<16; ++i)
+                    if (activeSamp & (1u<<i)) vaTable.sparse.sampler(i, _boundSamplers[i]);
                 for (unsigned t=0;t<128;t++)
                     if (((t<64 ? activeTexLo : activeTexHi) >> (t&63)) & 1)
                         vaTable.sparse.texture(t, _boundTextures[t]);
@@ -42886,6 +42898,9 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
                     if (!map) return NO;
                     vaTable.sparse.base = st->_sparseBase;
                     vaTable.sparse.directory = map->_res.gpu_va;
+                    for (unsigned i=0; i<16; ++i)
+                        if (activeSampMask & (1u<<i))
+                            vaTable.sparse.sampler(i, (samps && samps[i]) ? samps[i] : (fallbackSamps ? fallbackSamps[i] : nil));
                     for (unsigned t=0;t<128;t++)
                         if (((t<64 ? activeTexMaskLo : activeTexMaskHi) >> (t&63)) & 1)
                             vaTable.sparse.texture(t, (texs && texs[t]) ? texs[t] : (fallbackTexs ? fallbackTexs[t] : nil));

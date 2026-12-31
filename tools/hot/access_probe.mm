@@ -53,6 +53,7 @@ int main(int argc,char **argv) {
       td.placementSparsePageSize=MTLSparsePageSize16;
       auto a=[d newTextureWithDescriptor:td], b=[d newTextureWithDescriptor:td];
       CHECK(a && b && a.isSparse && b.isSparse);
+      CHECK(a.sparseTextureTier==MTLTextureSparseTier1);
       MTL4UpdateSparseTextureMappingOperation op{};
       op.mode=MTLSparseTextureMappingModeMap;
       op.textureRegion=MTLRegionMake2D(1,0,2,2);
@@ -87,6 +88,19 @@ int main(int argc,char **argv) {
           if(words[i]!=expected) fprintf(stderr,"fmt=%lu pass=%u i=%u got=%u expected=%u\n",(unsigned long)fmt,pass,i,words[i],expected);
           CHECK(words[i]==expected);
         }
+      }
+      if(fmt==MTLPixelFormatRGBA8Unorm){
+        auto sample=pipeline(@"filterTiles");
+        CHECK(sample);
+        auto cb=[cq commandBuffer]; auto enc=[cb computeCommandEncoder];
+        [enc setComputePipelineState:sample]; [enc setTexture:b atIndex:0];
+        [enc setBuffer:out offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(3,1,1)];
+        [enc endEncoding]; CHECK(finish(cb));
+        printf("sparse_sample nearest %u %u %u, bilinear %u %u %u\n",
+               words[0],words[1],words[2],words[3],words[4],words[5]);
+        CHECK(words[0]==0 && words[1]==767 && words[2]==767);
+        CHECK(words[3]==0 && words[4]==128 && words[5]==767);
       }
       op.textureRegion.origin.x=2;
       [q updateTextureMappings:b heap:nil operations:&op count:1];

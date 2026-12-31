@@ -697,7 +697,7 @@ public:
             // The imageblock dispatch metadata follows the buffer addresses
             // and dynamic threadgroup offsets. Non-imageblock kernels keep
             // the original 384-byte constant layout.
-            vb.buffer_size = placement_enabled() ? 2464u : (imageblock_stride_ ? 400u : 384u);
+            vb.buffer_size = placement_enabled() ? 2720u : (imageblock_stride_ ? 400u : 384u);
             vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
@@ -3090,7 +3090,7 @@ private:
         auto *tbl = make_bindless_handle(stage_desc_set(), 31u);
         struct _nir_load_ubo_indices idx{};
         idx.align_mul = 16;
-        idx.range = 2464;
+        idx.range = 2720;
         return _nir_build_load_ubo(&b_, 4, 32, tbl, nir_imm_int(&b_, byte_offset), idx);
     }
     nir_def *resident_word(nir_def *map, nir_def *page) {
@@ -3129,7 +3129,7 @@ private:
         coord = nir_bcsel(&b_, dense, coord, resize_vec(remap, coord->num_components));
         auto *map = nir_pack_64_2x32(&b_, nir_channels(&b_, placement_info(400), 12));
         auto *page = nir_iand_imm(&b_, nir_iadd(&b_, nir_channel(&b_, info, 0), tile), 0x3ffff);
-        if (opaque) *opaque = nir_ine_imm(&b_, nir_channel(&b_, info, 3), 0);
+        if (opaque) *opaque = nir_ine_imm(&b_, nir_iand_imm(&b_, nir_channel(&b_, info, 3), 1), 0);
         return nir_ior(&b_, dense, resident_word(map, page));
     }
     nir_def *placement_read(const PointerRef &p, nir_def *addr) {
@@ -8103,6 +8103,16 @@ private:
                 return (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
             };
 
+            // A physical filter footprint may cross a hole or continue into
+            // another tile. Keep hardware sampling for ordinary textures.
+            nir_def *fault = nir_imm_intN_t(&b_, 0, 8);
+            nir_def *sparse_info = nullptr;
+            nir_if *dense_path = nullptr;
+            if (placement_enabled() && dim == GLSL_SAMPLER_DIM_2D && !is_array && !is_depth &&
+                !is_compare && !is_gather && dfp && stex_ptr.metal_index < 128) {
+                sparse_info = placement_info(416 + 16 * stex_ptr.metal_index);
+                dense_path = nir_push_if(&b_, nir_ieq_imm(&b_, nir_channel(&b_, sparse_info, 2), 0));
+            }
             nir_def *color_res = nullptr;
             if (dyn_is_lod) {
                 nir_if *nif = nir_push_if(&b_, dyn_is_lod);
@@ -8116,11 +8126,71 @@ private:
             } else {
                 color_res = emit_sample_tex(op, lod_val, bias_val, min_lod_val);
             }
+            if (dense_path) {
+                nir_push_else(&b_, dense_path);
+                nir_def *filter = nullptr;
+                if (smp_ptr.kind == PtrKind::InlineSampler) {
+                    for (const auto &si : meta_.inline_samplers) {
+                        if (si.desc_slot != smp_ptr.desc_slot) continue;
+                        auto wrap = [](unsigned v) { return v == 0 ? 3 : (v == 2 ? 1 : (v == 3 ? 2 : 0)); };
+                        filter = nir_vec4(&b_, nir_imm_int(&b_, si.mag_filter != 0),
+                            nir_imm_int(&b_, si.unnormalized_coords), nir_imm_int(&b_, wrap(si.address_s)),
+                            nir_imm_int(&b_, wrap(si.address_t)));
+                    }
+                }
+                if (!filter) filter = placement_info(2464 + 16 * (smp_ptr.metal_index & 15));
+                auto *linear = nir_ine_imm(&b_, nir_channel(&b_, filter, 0), 0);
+                auto *size = nir_vec2(&b_, nir_ishl(&b_, nir_imm_int(&b_, 256), nir_channel(&b_, sparse_info, 1)),
+                                     nir_ushr_imm(&b_, nir_channel(&b_, sparse_info, 3), 1));
+                auto *pixel = nir_bcsel(&b_, nir_ine_imm(&b_, nir_channel(&b_, filter, 1), 0), coord,
+                                        nir_fmul(&b_, coord, nir_u2f32(&b_, size)));
+                pixel = nir_bcsel(&b_, linear, nir_fadd_imm(&b_, pixel, -0.5f), pixel);
+                auto *origin = nir_f2i32(&b_, nir_ffloor(&b_, pixel));
+                if (offset_val) origin = nir_iadd(&b_, origin, offset_val);
+                auto *weight = nir_bcsel(&b_, linear, nir_ffract(&b_, pixel), nir_imm_zero(&b_, 2, 32));
+                auto *sum = nir_imm_zero(&b_, dnc, 32);
+                auto *miss = nir_imm_false(&b_);
+                for (unsigned tap=0; tap<4; ++tap) {
+                    auto *w = nir_imm_float(&b_, 1.0f);
+                    nir_def *xy[2];
+                    auto *border = nir_imm_false(&b_);
+                    for (unsigned axis=0; axis<2; ++axis) {
+                        bool high = (tap >> axis) & 1;
+                        auto *f = nir_channel(&b_, weight, axis);
+                        w = nir_fmul(&b_, w, high ? f : nir_fsub(&b_, nir_imm_float(&b_,1), f));
+                        auto *n = nir_channel(&b_, size, axis);
+                        auto *x = nir_iadd_imm(&b_, nir_channel(&b_, origin, axis), high);
+                        auto *mode = nir_channel(&b_, filter, axis+2);
+                        auto *edge = nir_imin(&b_, nir_imax(&b_, x, nir_imm_int(&b_,0)), nir_iadd_imm(&b_, n,-1));
+                        auto *period = nir_ishl_imm(&b_, n,1);
+                        auto *r = nir_imod(&b_, x,period);
+                        auto *repeat = nir_bcsel(&b_, nir_ilt(&b_,r,n), r, nir_isub(&b_,r,n));
+                        auto *mirror = nir_imin(&b_, r, nir_isub(&b_,nir_iadd_imm(&b_,period,-1), r));
+                        xy[axis] = nir_bcsel(&b_, nir_ieq_imm(&b_,mode,1),repeat,
+                                   nir_bcsel(&b_,nir_ieq_imm(&b_,mode,2),mirror,edge));
+                        border = nir_ior(&b_,border,nir_iand(&b_,nir_ieq_imm(&b_,mode,3),nir_ine(&b_,x,edge)));
+                    }
+                    AirVal uv{}, result{};
+                    uv.ssa = nir_vec2(&b_,xy[0],xy[1]);
+                    if (!lower_texture_call("air.read_texture_2d.v4f32",inst,{args[0],uv},result)) return false;
+                    auto *value = returns_sparse_struct ? result.agg[0].ssa : result.ssa;
+                    if (dbs == 16) value = nir_f2f32(&b_,value);
+                    auto *active = nir_iand(&b_,nir_inot(&b_,border),nir_flt(&b_,nir_imm_float(&b_,0),w));
+                    if (returns_sparse_struct)
+                        miss = nir_ior(&b_,miss,nir_iand(&b_,active,nir_ine_imm(&b_,result.agg[1].ssa,0)));
+                    sum = nir_fadd(&b_,sum,nir_bcsel(&b_,active,nir_fmul(&b_,value,w),nir_imm_zero(&b_,dnc,32)));
+                }
+                if (dbs == 16) sum = nir_f2f16(&b_,sum);
+                auto *sparse_fault = nir_b2i8(&b_,miss);
+                nir_pop_if(&b_,dense_path);
+                color_res = nir_if_phi(&b_,color_res,sum);
+                fault = nir_if_phi(&b_,fault,sparse_fault);
+            }
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
                 AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
+                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = fault;
                 out.agg = {cval, rval};
             } else {
                 out.ssa = color_res;

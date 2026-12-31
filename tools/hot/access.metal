@@ -4,6 +4,7 @@ using namespace metal;
 kernel void putTiles(texture2d<float,access::write> image [[texture(0)]],
                      constant uint &height [[buffer(0)]],uint i [[thread_position_in_grid]]) {
     uint2 p=uint2((i%4)*256+7,(i/4)*height+1);
+    image.write(float4(1.0f),p-uint2(7,0));
     image.write(float4(float(25+i)/255.0f,0.25f,0.5f,1.0f),p);
 }
 kernel void getTiles(texture2d<float,access::read> image [[texture(0)]],
@@ -32,4 +33,15 @@ fragment float4 fsAccess(Pixel p [[stage_in]], device uint *data [[buffer(0)]]) 
     data[4096+i]=121;
     data[32+i]=r+uint(p.val);
     return float4(p.val/255.0f,float(r),0.0f,1.0f);
+}
+
+kernel void filterTiles(texture2d<float,access::sample> image [[texture(0)]],
+                        device uint *out [[buffer(0)]],uint i [[thread_position_in_grid]]) {
+    constexpr sampler nearest(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler bilinear(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = float2(511.5f+0.5f*i,1.5f)/float2(1024,32);
+    auto a=image.sparse_sample(nearest,uv,level(0.0f));
+    auto b=image.sparse_sample(bilinear,uv,level(0.0f));
+    out[i]=uint(a.value().r*255.0f+0.5f)+512u*uint(a.resident());
+    out[i+3]=uint(b.value().r*255.0f+0.5f)+512u*uint(b.resident());
 }
