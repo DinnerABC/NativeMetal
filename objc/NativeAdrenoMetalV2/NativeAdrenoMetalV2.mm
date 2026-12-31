@@ -5087,6 +5087,7 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     NmV2Device *_dev;
     NmV2DeviceInfo _devInfo;
     id<MTLBuffer> _sparseDirectory;
+    std::mutex _sparseDirectoryLock;
     uint64_t _sparseBase;
     uint64_t _registryID;
     dispatch_queue_t _completionQueue;
@@ -16620,7 +16621,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 // The first 256 bytes remain zero and serve guarded loads.
 static NMV2Buffer *nm_sparse_directory(NMV2DeviceState *st) {
     if (!st || !st->_dev) return nil;
-    @synchronized(st) {
+    std::lock_guard<std::mutex> lock(st->_sparseDirectoryLock); {
         if (!st->_sparseDirectory) {
             st->_sparseBase = nm_v2_placement_window(st->_dev);
             if (!st->_sparseBase) return nil;
