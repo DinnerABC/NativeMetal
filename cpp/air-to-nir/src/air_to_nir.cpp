@@ -8002,8 +8002,10 @@ private:
                               AirVal &out) {
         out.type_id = inst.type_id;
 
-        const bool attribute=starts_with(name,"air.set_vertex_data_mesh.");
-        if (attribute || name=="air.set_position_mesh" || name=="air.set_index_mesh" ||
+        const bool primitive=starts_with(name,"air.set_primitive_data_mesh.");
+        const bool pointSize=name=="air.set_point_size_mesh";
+        const bool attribute=primitive || starts_with(name,"air.set_vertex_data_mesh.");
+        if (pointSize || attribute || name=="air.set_position_mesh" || name=="air.set_index_mesh" ||
             name=="air.set_primitive_count_mesh" || name=="air.set_threadgroups_per_grid_mesh_properties") {
             const bool grid=name=="air.set_threadgroups_per_grid_mesh_properties";
             const bool count=name=="air.set_primitive_count_mesh";
@@ -8029,17 +8031,22 @@ private:
             } else {
                 auto id=args[attribute?2:1].ssa;
                 if (!id) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"missing mesh index");
-                uint32_t base=index?4:layout.position_offset;
+                if (pointSize && !layout.point_size_offset)
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"missing point size");
+                uint32_t base=index?4:pointSize?layout.point_size_offset:layout.position_offset;
                 if (attribute) {
                     if (!args[1].ssa || !nir_src_is_const(nir_src_for_ssa(args[1].ssa)))
                         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"dynamic attribute slot");
                     auto slot=nir_src_as_uint(nir_src_for_ssa(args[1].ssa));
-                    if (slot>=layout.attributes || layout.fields[slot].lanes!=v.ssa->num_components ||
+                    if (slot>=(primitive?layout.attributes-layout.vertex_fields:layout.vertex_fields))
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid mesh attribute slot");
+                    if (primitive) slot+=layout.vertex_fields;
+                    if (layout.fields[slot].lanes!=v.ssa->num_components ||
                         layout.fields[slot].bits!=v.ssa->bit_size)
                         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"mesh attribute mismatch");
-                    base+=16*layout.vertices*(slot+1);
+                    base=layout.fields[slot].offset;
                 }
-                auto limit=index?3*layout.primitives:layout.vertices;
+                auto limit=index?layout.arity*layout.primitives:primitive?layout.primitives:layout.vertices;
                 auto idx=nir_umin(&b_,nir_u2u32(&b_,id),nir_imm_int(&b_,limit-1));
                 auto offset=nir_iadd_imm(&b_,nir_imul_imm(&b_,idx,index?4:16),base);
                 ptr.byte_offset=nir_iadd(&b_,ptr.byte_offset,offset);

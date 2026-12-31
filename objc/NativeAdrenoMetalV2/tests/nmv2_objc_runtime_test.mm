@@ -11532,7 +11532,7 @@ static void test_metal4_p6_shaders(id<MTLDevice> dev) {
     NSError *e = nil;
     auto lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(getenv("NM_P6_LIB"))] error:&e];
     assert(lib);
-    for (NSString *name in @[@"count64", @"mat16", @"mat32", @"inverseRate", @"emitObject", @"emitMesh", @"gridObject", @"gridMesh"]) {
+    for (NSString *name in @[@"count64", @"mat16", @"mat32", @"inverseRate", @"emitObject", @"emitMesh", @"gridObject", @"gridMesh", @"dots", @"edges", @"faces"]) {
         auto ps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
         if (!ps) NSLog(@"P6 %@ %@",name,e);
         assert(ps);

@@ -472,54 +472,79 @@ bool parse_mesh_layout(const AirModule &mod, const AirMetadata &arg, NmMeshLayou
         !md_is_string(mod,info->operands[0],key) || key!="air.mesh_type_info" ||
         !md_is_uint(mod,info->operands[3],vertices) || !vertices || vertices>256 ||
         !md_is_uint(mod,info->operands[4],primitives) || !primitives || primitives>256 ||
-        !md_is_string(mod,info->operands[5],key) || key!="air.triangle") return false;
+        !md_is_string(mod,info->operands[5],key)) return false;
+    layout.arity=key=="air.point"?1:key=="air.line"?2:key=="air.triangle"?3:0;
+    if (!layout.arity) return false;
     auto fields=get_md(mod,info->operands[1]);
     auto perPrimitive=get_md(mod,info->operands[2]);
-    if (!fields || !perPrimitive || !perPrimitive->operands.empty()) return false;
+    if (!fields || !perPrimitive || fields->kind!=MdKind::Node || perPrimitive->kind!=MdKind::Node) return false;
     bool position=false;
     auto identifier=[](const std::string &s) {
         return !s.empty() && s.size()<96 && !(s[0]>='0' && s[0]<='9') &&
             s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")==std::string::npos;
     };
-    for (auto id:fields->operands) {
-        auto field=get_md(mod,id);
-        if (!field || field->operands.empty()) return false;
-        auto &ops=field->operands;
-        if (!md_is_string(mod,ops[0],key)) return false;
-        std::string type,name,semantic;
-        if (key=="air.position") {
-            if (position || ops.size()<3 || !md_is_string(mod,ops[2],type) || type!="float4") return false;
-            position=true;
-            continue;
+    auto parseFields=[&](const AirMetadata *list, bool primitive) {
+        const auto first=layout.attributes;
+        for (auto id:list->operands) {
+            auto field=get_md(mod,id);
+            if (!field || field->operands.empty()) return false;
+            auto &ops=field->operands;
+            if (!md_is_string(mod,ops[0],key)) return false;
+            std::string type,name,semantic;
+            if (!primitive && key=="air.point_size") {
+                if (layout.arity!=1 || layout.point_size_offset || ops.size()<3 ||
+                    !md_is_string(mod,ops[2],type) || type!="float") return false;
+                layout.point_size_offset=1;
+                continue;
+            }
+            if (!primitive && key=="air.position") {
+                if (position || ops.size()<3 || !md_is_string(mod,ops[2],type) || type!="float4") return false;
+                position=true;
+                continue;
+            }
+            uint64_t slot;
+            if (key!=(primitive?"air.mesh_primitive_data":"air.mesh_vertex_data") || ops.size()!=7 ||
+                !md_is_uint(mod,ops[1],slot) || slot!=layout.attributes-first || layout.attributes>=NM_MESH_ATTRIBUTES ||
+                !md_is_string(mod,ops[2],semantic) || !md_is_string(mod,ops[4],type) ||
+                !md_is_string(mod,ops[6],name) || !identifier(name) || type.empty()) return false;
+            auto &a=layout.fields[layout.attributes++];
+            a.lanes=1;
+            auto base=type;
+            if (base.back()>='2' && base.back()<='4') {
+                a.lanes=base.back()-'0';
+                base.pop_back();
+            }
+            if (base=="char" || base=="uchar") a.bits=8;
+            else if (base=="half" || base=="short" || base=="ushort") a.bits=16;
+            else if (base=="float" || base=="int" || base=="uint") a.bits=32;
+            else return false;
+            if (semantic.rfind("generated(",0)!=0) {
+                if (semantic.rfind("user(",0)!=0 || semantic.back()!=')') return false;
+                auto user=semantic.substr(5,semantic.size()-6);
+                if (!identifier(user)) return false;
+                std::memcpy(a.user,user.c_str(),user.size()+1);
+            }
+            std::memcpy(a.type,type.c_str(),type.size()+1);
+            std::memcpy(a.name,name.c_str(),name.size()+1);
         }
-        uint64_t slot;
-        if (key!="air.mesh_vertex_data" || ops.size()!=7 ||
-            !md_is_uint(mod,ops[1],slot) || slot!=layout.attributes || slot>=NM_MESH_ATTRIBUTES ||
-            !md_is_string(mod,ops[2],semantic) || !md_is_string(mod,ops[4],type) ||
-            !md_is_string(mod,ops[6],name) || !identifier(name) || type.empty()) return false;
-        auto &a=layout.fields[layout.attributes++];
-        a.lanes=1;
-        auto base=type;
-        if (base.back()>='2' && base.back()<='4') {
-            a.lanes=base.back()-'0';
-            base.pop_back();
-        }
-        if (base=="half" || base=="short" || base=="ushort") a.bits=16;
-        else if (base=="float" || base=="int" || base=="uint") a.bits=32;
-        else return false;
-        if (semantic.rfind("generated(",0)!=0) {
-            if (semantic.rfind("user(",0)!=0 || semantic.back()!=')') return false;
-            auto user=semantic.substr(5,semantic.size()-6);
-            if (!identifier(user)) return false;
-            std::memcpy(a.user,user.c_str(),user.size()+1);
-        }
-        std::memcpy(a.type,type.c_str(),type.size()+1);
-        std::memcpy(a.name,name.c_str(),name.size()+1);
-    }
+        return true;
+    };
+    if (!parseFields(fields,false)) return false;
+    layout.vertex_fields=layout.attributes;
+    if (!parseFields(perPrimitive,true)) return false;
     layout.vertices=vertices;
     layout.primitives=primitives;
-    layout.position_offset=(4+12*primitives+15)&~15u;
-    layout.stride=(layout.position_offset+16*vertices*(1+layout.attributes)+255)&~255u;
+    layout.position_offset=(4+4*layout.arity*primitives+15)&~15u;
+    uint32_t offset=layout.position_offset+16*vertices;
+    if (layout.point_size_offset) {
+        layout.point_size_offset=offset;
+        offset+=16*vertices;
+    }
+    for (unsigned i=0;i<layout.attributes;i++) {
+        layout.fields[i].offset=offset;
+        offset+=16*(i<layout.vertex_fields?vertices:primitives);
+    }
+    layout.stride=(offset+255)&~255u;
     return position;
 }
 

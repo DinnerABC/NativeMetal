@@ -185,7 +185,18 @@ int main(int argc,char **argv) {
     auto variable=[compiler newRenderPipelineStateWithDescriptor:md dynamicLinkingDescriptor:nil
                                               compilerTaskOptions:nil error:&error];
     CHECK(variable);
-    for (int variant : {-1,1,2,3,4,5,6}) {
+    md.objectFunctionDescriptor=nil;
+    md.payloadMemoryLength=0;
+    md.fragmentFunctionDescriptor=function(@"edgeColor");
+    id<MTLRenderPipelineState> shapes[3]={};
+    for (unsigned i=0;i<3;i++) {
+        md.meshFunctionDescriptor=function(@[@"faces",@"edges",@"dots"][i]);
+        shapes[i]=[compiler newRenderPipelineStateWithDescriptor:md dynamicLinkingDescriptor:nil
+                                             compilerTaskOptions:nil error:&error];
+        if (!shapes[i]) NSLog(@"shape %u %@",i,error);
+        CHECK(shapes[i]);
+    }
+    for (int variant : {-1,1,2,3,4,5,6,7,8,9}) {
         bool direct=variant>1;
         bool culled=variant==3;
         int direction=direct?0:variant;
@@ -207,10 +218,12 @@ int main(int argc,char **argv) {
         auto arena=[d newCommandAllocator];
         [command beginCommandBufferWithAllocator:arena];
         auto render=[command renderCommandEncoderWithDescriptor:pass];
-        [render setRenderPipelineState:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
+        [render setRenderPipelineState:variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
         [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
-        if (variant==6) {
+        if (variant>=7) {
+            [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
+        } else if (variant==6) {
             [render drawMeshThreadgroups:MTLSizeMake(2,1,1) threadsPerObjectThreadgroup:one
                 threadsPerMeshThreadgroup:MTLSizeMake(4,1,1)];
         } else if (variant==5) {
@@ -256,9 +269,14 @@ int main(int argc,char **argv) {
             if (variant==4) ref=0xff000000u|(((x/32)^(y/16)^(y/32))&1)*255;
             if (variant>=5) ref=0xff000000u|((x/32)^((x/16)&1))*255|((y/16)&1)*0xff00|(y/32)*0xff0000;
             if (variant==6 && y>=48) ref=0xff000000u;
+            if (variant==7) ref=x+y<63?0xff0000ffu:0xff00ff00u;
+            if (variant==8) ref=x>=8 && x<56 && (y==16 || y==48)?
+                (y==16?0xff0000ffu:0xff00ff00u):0xff000000u;
+            if (variant==9) ref=y==16 && (x==16 || x==48)?
+                (x==16?0xff0000ffu:0xff00ff00u):0xff000000u;
             if (pixel!=ref && errors++<3) printf("variant=%d (%d,%d) got=%08x ref=%08x\n",variant,x,y,pixel,ref);
         }
-        printf("variant=%d object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",variant,!direct || variant>=5,shift,culled,red,errors);
+        printf("variant=%d object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",variant,!direct || variant==5 || variant==6,shift,culled,red,errors);
         CHECK(errors==0);
     }
     return 0;

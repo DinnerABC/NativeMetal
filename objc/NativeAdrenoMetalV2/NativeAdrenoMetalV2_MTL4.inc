@@ -680,6 +680,7 @@ struct NMV2MTL4RenderSavedState {
     id<MTLRenderPipelineState> _raster;
     MTLSize _objectSize, _meshSize;
     NSUInteger _objectLimit, _meshLimit, _stride, _indices, _children;
+    MTLPrimitiveType _topology;
 }
 @end
 @implementation NMV2MeshPipeline
@@ -1936,7 +1937,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     nm_v2_mtl4_flush_render_tables(self);
     [_enc setRenderPipelineState:p->_raster];
     [_enc setVertexBuffer:record offset:0 atIndex:0];
-    [_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:records*p->_indices];
+    [_enc drawPrimitives:p->_topology vertexStart:0 vertexCount:records*p->_indices];
     _vCache->reset();
 }
 - (void)drawMeshThreads:(MTLSize)threads
@@ -4578,13 +4579,15 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
         if (m.maxTotalThreadsPerMeshThreadgroup)
             p->_meshLimit=std::min(p->_meshLimit,m.maxTotalThreadsPerMeshThreadgroup);
         p->_stride=layout.stride;
-        p->_indices=layout.primitives*3;
+        p->_indices=layout.primitives*layout.arity;
+        p->_topology=layout.arity==1?MTLPrimitiveTypePoint:layout.arity==2?MTLPrimitiveTypeLine:MTLPrimitiveTypeTriangle;
         p->_children=obj?NM_MESH_CHILDREN:1;
         // Preserve generated varying names and explicit user semantics.
         // Only identifiers and numeric types validated by the AIR reader
         // can enter this source. Each slot holds four zero-extended words.
         auto source=[NSMutableString stringWithString:
             @"#include <metal_stdlib>\nusing namespace metal;\nstruct NMOut {float4 nm_position [[position]];"];
+        if (layout.arity==1) [source appendString:@"float nm_size [[point_size]];"];
         for (unsigned i=0;i<layout.attributes;i++) {
             const auto &a=layout.fields[i];
             [source appendFormat:@"%s %s",a.type,a.name];
@@ -4593,18 +4596,22 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
         }
         [source appendFormat:@"}; vertex NMOut nm_mesh_pull(uint i [[vertex_id]],device const uint *r [[buffer(0)]]) {"
             "uint base=i/%uu*%uu, k=i%%%uu, idx=r[base+1+k];"
-            "bool live=k/3<r[base] && idx<%uu;"
-            "uint v=base+%uu+min(idx,%uu)*4; NMOut o;"
-            "o.nm_position=live?as_type<float4>(uint4(r[v],r[v+1],r[v+2],r[v+3])):float4(0,0,0,1);",
-            layout.primitives*3,layout.stride/4,layout.primitives*3,layout.vertices,
-            layout.position_offset/4,layout.vertices-1];
+            "uint prim=k/%uu; bool live=prim<r[base] && idx<%uu;"
+            "uint vertexSlot=min(idx,%uu)*4, v=base+%uu+vertexSlot; NMOut o;"
+            "o.nm_position=live?as_type<float4>(uint4(r[v],r[v+1],r[v+2],r[v+3])):float4(4,4,2,1);",
+            (unsigned)p->_indices,layout.stride/4,(unsigned)p->_indices,layout.arity,layout.vertices,
+            layout.vertices-1,layout.position_offset/4];
+        if (layout.point_size_offset)
+            [source appendFormat:@"o.nm_size=as_type<float>(r[base+%u+vertexSlot]);",layout.point_size_offset/4];
+        else if (layout.arity==1) [source appendString:@"o.nm_size=1.0;"];
         for (unsigned i=0;i<layout.attributes;i++) {
             const auto &a=layout.fields[i];
-            [source appendFormat:@"o.%s=as_type<%s>(%s",a.name,a.type,a.bits==16?"ushort":"uint"];
+            [source appendFormat:@"o.%s=as_type<%s>(%s",a.name,a.type,a.bits==8?"uchar":a.bits==16?"ushort":"uint"];
             if (a.lanes>1) [source appendFormat:@"%u",a.lanes];
             [source appendString:@"("];
             for (unsigned c=0;c<a.lanes;c++)
-                [source appendFormat:@"%sr[v+%u]",c?",":"",4*layout.vertices*(i+1)+c];
+                [source appendFormat:@"%sr[base+%u+%s]",c?",":"",a.offset/4+c,
+                    i<layout.vertex_fields?"vertexSlot":"prim*4"];
             [source appendString:@"));"];
         }
         [source appendString:@"return o;}"];

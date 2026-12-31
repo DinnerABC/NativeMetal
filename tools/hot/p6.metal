@@ -129,3 +129,47 @@ fragment float4 gridColor(GridVertex v [[stage_in]]) {
     payload.dx=float(g*2);
     grid.set_threadgroups_per_grid(uint3(2,2-g,1));
 }
+
+struct EdgeData { uint tag [[flat]]; float4 color [[flat]]; };
+struct EdgeVertex { float4 p [[position]]; short2 bias [[flat]]; uchar2 lanes [[flat]]; };
+struct DotVertex { float4 p [[position]]; float size [[point_size]]; short2 bias [[flat]]; uchar2 lanes [[flat]]; };
+struct EdgeInput {
+    short2 bias [[flat]];
+    uchar2 lanes [[flat]];
+    uint tag [[flat]];
+    float4 color [[flat]];
+};
+fragment float4 edgeColor(EdgeInput v [[stage_in]]) {
+    if (v.bias.x!=-7 || v.bias.y!=260 || v.lanes.x!=201 || v.lanes.y!=3) return float4(0,0,1,1);
+    return float4(v.color.x,float(v.tag),0,1);
+}
+[[mesh]] void edges(metal::mesh<EdgeVertex,EdgeData,4,2,topology::line> m) {
+    for (uint i=0;i<4;i++) {
+        float2 pos=float2((i&1)?.75f:-.75f, .484375f-float(i>>1));
+        m.set_vertex(i,EdgeVertex{float4(pos,0,1),short2(-7,260),uchar2(201,3)});
+        m.set_index(i,uchar(i));
+    }
+    m.set_primitive(0,EdgeData{0,float4(1)});
+    m.set_primitive(1,EdgeData{1,float4(0)});
+    m.set_primitive_count(2);
+}
+[[mesh]] void dots(metal::mesh<DotVertex,EdgeData,2,3,topology::point> m) {
+    for (uint i=0;i<2;i++) {
+        m.set_vertex(i,DotVertex{float4(float(i)-.484375f,.484375f,0,1),1,short2(-7,260),uchar2(201,3)});
+        m.set_index(i,uchar(i));
+    }
+    m.set_primitive(0,EdgeData{0,float4(1)});
+    m.set_primitive(1,EdgeData{1,float4(0)});
+    m.set_primitive_count(2);
+}
+[[mesh]] void faces(metal::mesh<EdgeVertex,EdgeData,4,2,topology::triangle> m) {
+    for (uint i=0;i<4;i++) {
+        float2 pos=float2(float(i&1)*2-1,1-float(i>>1)*2);
+        m.set_vertex(i,EdgeVertex{float4(pos,0,1),short2(-7,260),uchar2(201,3)});
+    }
+    m.set_index(0,0); m.set_index(1,1); m.set_index(2,2);
+    m.set_index(3,2); m.set_index(4,1); m.set_index(5,3);
+    m.set_primitive(0,EdgeData{0,float4(1)});
+    m.set_primitive(1,EdgeData{1,float4(0)});
+    m.set_primitive_count(2);
+}
