@@ -12703,6 +12703,29 @@ static void test_metal4_large_compute(id<MTLDevice>) {
     printf("PASS: test_metal4_large_compute\n");
 }
 
+static void test_metal4_sparse_regions(id<MTLDevice> dev) {
+    assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize16]==16384);
+    assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64]==65536);
+    assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize256]==262144);
+    MTLRegion p[]={MTLRegionMake3D(3,8,1,34,32,7),MTLRegionMake3D(1,1,1,0,1,1),
+                   MTLRegionMake3D(NSUIntegerMax,0,0,1,1,1)};
+    MTLRegion t[3]{};
+    auto size=MTLSizeMake(16,8,2);
+    [dev convertSparsePixelRegions:p toTileRegions:t withTileSize:size
+                     alignmentMode:MTLSparseTextureRegionAlignmentModeOutward numRegions:3];
+    assert(t[0].origin.x==0 && t[0].size.width==3 && t[0].origin.y==1 && t[0].size.height==4);
+    assert(t[0].origin.z==0 && t[0].size.depth==4 && !t[1].size.width && !t[2].size.width);
+    [dev convertSparsePixelRegions:p toTileRegions:t withTileSize:size
+                     alignmentMode:MTLSparseTextureRegionAlignmentModeInward numRegions:3];
+    assert(t[0].origin.x==1 && t[0].size.width==1 && t[0].size.depth==3 && !t[1].size.height);
+    [dev convertSparseTileRegions:t toPixelRegions:t withTileSize:size numRegions:3];
+    assert(t[0].origin.x==16 && t[0].size.width==16 && t[0].origin.z==2 && t[0].size.depth==6);
+    t[0]=MTLRegionMake3D(NSUIntegerMax/16,0,0,1,1,1);
+    [dev convertSparseTileRegions:t toPixelRegions:t withTileSize:size numRegions:1];
+    assert(!t[0].size.width);
+    printf("PASS: Metal 4 sparse page sizes, inward/outward 3D regions and overflow\n");
+}
+
 static void test_metal4_rate_map_invariants(id<MTLDevice> dev) {
     const char *prevEnc = getenv("NM_V2_TEST_ENCODERS");
     std::string savedEnc = prevEnc ? prevEnc : "";
@@ -15691,6 +15714,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_tensor_lifecycle_slices_and_copies, dev);
         NMV2_RUN_TEST(test_metal4_ml_pipeline_and_encoder_e2e, dev);
         NMV2_RUN_TEST(test_metal4_large_compute, dev);
+        NMV2_RUN_TEST(test_metal4_sparse_regions, dev);
         NMV2_RUN_TEST(test_metal4_rate_map_invariants, dev);
         NMV2_RUN_TEST(test_metal4_ml_fp16_prewarm_and_fallback, dev);
         NMV2_RUN_TEST(test_metal4_soft_rt_bvh_instancing_motion_and_curves, dev);
