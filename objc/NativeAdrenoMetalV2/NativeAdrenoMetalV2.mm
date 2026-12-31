@@ -46397,9 +46397,16 @@ static inline Class nm_v2_device_superclass(void) {
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount
                           sparsePageSize:(MTLSparsePageSize)sparsePageSize {
-    // One tile spans the linear row. Do not expose tiled or mip-tail layouts.
-    if (nm_placement_enabled() && textureType == MTLTextureType2D && pixelFormat == MTLPixelFormatRGBA8Unorm &&
-        sampleCount == 1 && sparsePageSize == MTLSparsePageSize16) return MTLSizeMake(256,16,1);
+    if (nm_placement_enabled() && textureType == MTLTextureType2D &&
+        sampleCount == 1 && sparsePageSize == MTLSparsePageSize16) {
+        switch (pixelFormat) {
+            case MTLPixelFormatRGBA8Unorm:
+            case MTLPixelFormatBGRA8Unorm: return MTLSizeMake(256,16,1);
+            case MTLPixelFormatRG8Unorm: return MTLSizeMake(256,32,1);
+            case MTLPixelFormatR8Unorm: return MTLSizeMake(256,64,1);
+            default: break;
+        }
+    }
     return MTLSizeMake(0, 0, 0);
 }
 - (BOOL)supportPriorityBand { return NO; }
@@ -47612,11 +47619,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     if (nm_placement_enabled() && desc.placementSparsePageSize) {
         MTLSize tile = [self sparseTileSizeWithTextureType:desc.textureType pixelFormat:desc.pixelFormat
             sampleCount:desc.sampleCount sparsePageSize:desc.placementSparsePageSize];
-        if (!tile.width || desc.width != tile.width || desc.height % tile.height || desc.height > 16384 ||
+        if (!tile.width || desc.width > 16384 || desc.width < tile.width || (desc.width & (desc.width-1)) ||
+            desc.height % tile.height || desc.height > 16384 ||
             desc.mipmapLevelCount != 1 || desc.depth != 1 || desc.arrayLength != 1 ||
             desc.storageMode != MTLStorageModePrivate ||
             (desc.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) return nil;
-        NSUInteger pitch = desc.width * 4;
+        NSUInteger pitch = desc.width * (16384 / tile.width / tile.height);
         id<MTLBuffer> storage = [self newBufferWithLength:pitch * desc.height options:desc.resourceOptions
                                   placementSparsePageSize:desc.placementSparsePageSize];
         return [storage newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];

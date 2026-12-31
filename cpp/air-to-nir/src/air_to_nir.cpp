@@ -3104,6 +3104,28 @@ private:
         auto *page = nir_ushr_imm(&b_, nir_channel(&b_, words, 0), 14);
         return nir_ior(&b_, dense, resident_word(map, page));
     }
+    // The texture descriptor retains the logical dimensions. Rearrange
+    // 256-pixel segments so all rows of one tile share one physical page.
+    nir_def *placement_texel(unsigned slot, nir_def *&coord, nir_def **opaque) {
+        if (!placement_enabled() || slot >= 128) return nullptr;
+        auto *info = placement_info(416 + slot*16);
+        auto *cols = nir_channel(&b_, info, 1);
+        auto *rows = nir_channel(&b_, info, 2);
+        auto *dense = nir_ieq_imm(&b_, rows, 0);
+        auto *x = nir_channel(&b_, coord, 0);
+        auto *y = nir_channel(&b_, coord, 1);
+        auto *tile = nir_iadd(&b_, nir_ishl(&b_, nir_ushr(&b_, y, rows), cols), nir_ushr_imm(&b_, x, 8));
+        auto *segment = nir_ior(&b_, nir_ishl(&b_, tile, rows),
+            nir_iand(&b_, y, nir_iadd_imm(&b_, nir_ishl(&b_, nir_imm_int(&b_, 1), rows), -1)));
+        auto *px = nir_ior(&b_, nir_iand_imm(&b_, x, 255),
+            nir_ishl_imm(&b_, nir_iand(&b_, segment, nir_iadd_imm(&b_, nir_ishl(&b_, nir_imm_int(&b_, 1), cols), -1)), 8));
+        auto *remap = nir_vec2(&b_, px, nir_ushr(&b_, segment, cols));
+        coord = nir_bcsel(&b_, dense, coord, resize_vec(remap, coord->num_components));
+        auto *map = nir_pack_64_2x32(&b_, nir_channels(&b_, placement_info(400), 12));
+        auto *page = nir_iand_imm(&b_, nir_iadd(&b_, nir_channel(&b_, info, 0), tile), 0x3ffff);
+        if (opaque) *opaque = nir_ine_imm(&b_, nir_channel(&b_, info, 3), 0);
+        return nir_ior(&b_, dense, resident_word(map, page));
+    }
     nir_def *placement_read(const PointerRef &p, nir_def *addr) {
         nir_def *zero = nullptr;
         auto *ok = placement_valid(p, addr, &zero);
@@ -7298,12 +7320,16 @@ private:
             if (opts_.bindless) {
                 nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod);
                 if (!h) return false;
+                auto *live = (dim == GLSL_SAMPLER_DIM_2D && !is_array && !is_depth)
+                    ? placement_texel(tex_ptr.metal_index, coord, nullptr) : nullptr;
+                auto *guard = live ? nir_push_if(&b_, live) : nullptr;
                 struct _nir_bindless_image_store_indices idx{};
                 idx.image_dim = store_dim;
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
                 _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, nir_imm_int(&b_, 0), idx);
+                if (guard) nir_pop_if(&b_, guard);
             } else {
                 struct _nir_image_store_indices idx{};
                 idx.image_dim = store_dim;
@@ -7553,6 +7579,10 @@ private:
             }
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
 
+            nir_def *opaque = nullptr;
+            auto *live = (dim == GLSL_SAMPLER_DIM_2D && !is_array && !is_depth && coord->num_components == 2)
+                ? placement_texel(tex_ptr.metal_index, coord, &opaque) : nullptr;
+            auto *guard = live ? nir_push_if(&b_, live) : nullptr;
             std::vector<nir_tex_src> srcs;
             if (opts_.bindless) {
                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
@@ -7581,11 +7611,22 @@ private:
             nir_builder_instr_insert(&b_, &tex->instr);
 
             nir_def *color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+            if (guard) {
+                nir_push_else(&b_, guard);
+                auto *fallback = nir_imm_zero(&b_, dnc, dbs);
+                if (dnc == 4 && dfp) {
+                    auto *z = nir_imm_zero(&b_, 1, dbs);
+                    auto *alpha = nir_bcsel(&b_, opaque, nir_imm_floatN_t(&b_, 1.0, dbs), z);
+                    fallback = nir_vec4(&b_, z, z, z, alpha);
+                }
+                nir_pop_if(&b_, guard);
+                color_res = nir_if_phi(&b_, color_res, fallback);
+            }
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
                 AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
+                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = live ? nir_b2i8(&b_, live) : nir_imm_intN_t(&b_, 1, 8);
                 out.agg = {cval, rval};
             } else {
                 out.ssa = color_res;

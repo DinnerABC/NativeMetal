@@ -4158,6 +4158,14 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
     for (NSUInteger i = 0u; i < count; ++i) [self removeResidencySet:residencySets[i]];
 }
 
+static bool nm_sparse_region(id<MTLTexture> tex, MTLRegion r) {
+    NSUInteger cols = tex.width / 256;
+    NSUInteger rows = tex.buffer.length / 16384 / cols;
+    return !r.origin.z && r.size.depth == 1 && r.size.width && r.size.height &&
+           r.origin.x < cols && r.size.width <= cols-r.origin.x &&
+           r.origin.y < rows && r.size.height <= rows-r.origin.y;
+}
+
 - (void)updateTextureMappings:(id<MTLTexture>)texture
                          heap:(nullable id<MTLHeap>)heap
                    operations:(const MTL4UpdateSparseTextureMappingOperation *)operations
@@ -4168,11 +4176,15 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
     for (NSUInteger i = 0; i < count; ++i) {
         const auto &op = operations[i];
         auto r = op.textureRegion;
-        if (op.textureLevel || op.textureSlice || r.origin.x || r.origin.z ||
-            r.size.width != 1 || r.size.depth != 1) return;
-        batch.push_back({op.mode, {r.origin.y,r.size.height}, op.heapOffset});
+        if (op.textureLevel || op.textureSlice || !nm_sparse_region(texture,r)) return;
+        for (NSUInteger y=0; y<r.size.height; ++y) {
+            NSUInteger first = (r.origin.y+y)*(texture.width/256)+r.origin.x;
+            NSUInteger offset = op.mode == MTLSparseTextureMappingModeMap ? op.heapOffset : 0;
+            if (offset > NSUIntegerMax-y*r.size.width) return;
+            batch.push_back({op.mode,{first,r.size.width},offset+y*r.size.width});
+        }
     }
-    [self updateBufferMappings:texture.buffer heap:heap operations:batch.data() count:count];
+    [self updateBufferMappings:texture.buffer heap:heap operations:batch.data() count:batch.size()];
 }
 
 - (void)copyTextureMappingsFromTexture:(id<MTLTexture>)sourceTexture
@@ -4187,13 +4199,18 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
     for (NSUInteger i = 0; i < count; ++i) {
         const auto &op = operations[i];
         auto r = op.sourceRegion;
+        MTLRegion to = {op.destinationOrigin,r.size};
         if (op.sourceLevel || op.sourceSlice || op.destinationLevel || op.destinationSlice ||
-            r.origin.x || r.origin.z || r.size.width != 1 || r.size.depth != 1 ||
-            op.destinationOrigin.x || op.destinationOrigin.z) return;
-        batch.push_back({{r.origin.y,r.size.height}, op.destinationOrigin.y});
+            sourceTexture.pixelFormat != destinationTexture.pixelFormat ||
+            !nm_sparse_region(sourceTexture,r) || !nm_sparse_region(destinationTexture,to)) return;
+        for (NSUInteger y=0; y<r.size.height; ++y) {
+            NSUInteger src = (r.origin.y+y)*(sourceTexture.width/256)+r.origin.x;
+            NSUInteger dst = (to.origin.y+y)*(destinationTexture.width/256)+to.origin.x;
+            batch.push_back({{src,r.size.width},dst});
+        }
     }
     [self copyBufferMappingsFromBuffer:sourceTexture.buffer toBuffer:destinationTexture.buffer
-                            operations:batch.data() count:count];
+                            operations:batch.data() count:batch.size()];
 }
 
 // Synchronous experimental path. Serialize the barrier with submissions;
