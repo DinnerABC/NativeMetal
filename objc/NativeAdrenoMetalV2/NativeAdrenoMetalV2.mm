@@ -39541,6 +39541,16 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
         return;
     }
     NMV2ComputePipelineState *origPipe = _unspecializedPipeline ? _unspecializedPipeline : _pipeline;
+    // Slot 31 is reserved for the VA table. Its specialization bit
+    // selects the extended layout for direct placement arguments.
+    uint32_t sparseMask = 0;
+    if (nm_placement_enabled()) {
+        for (unsigned slot = 0; slot < 31 && slot < kNMV2MaxComputeBufferSlots; ++slot) {
+            if (!(_csBufMask & (1u << slot))) continue;
+            auto *b = _boundBuffers[slot];
+            if (b && b->_placementMap) sparseMask |= 1u << slot;
+        }
+    }
     uint32_t largeBufMask = 0u;
     if (origPipe->_hasAirCompiled && origPipe->_function) {
         const uint32_t openClShiftSpec = origPipe->_isOpenCL ? 3u : 0u;
@@ -39566,6 +39576,13 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                 }
             }
         }
+    }
+    if (sparseMask) {
+        if ((largeBufMask & ~sparseMask) || origPipe->_isOpenCL || origPipe->_usesArgbufSlots) {
+            NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported sparse binding combination"); }
+            return;
+        }
+        largeBufMask = sparseMask | 0x80000000u;
     }
     static const BOOL sEnableSmallTpgSpecDisp = []() -> BOOL {
         const char *e = getenv("NM_V2_SMALL_TPG_SPEC");
@@ -39756,6 +39773,10 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                 }
             }
         }
+    }
+    if (sparseMask && (activePipe->_globalAddrBufMask != largeBufMask || !activePipe->_usesBufferVaTable)) {
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"missing sparse compute specialization"); }
+        return;
     }
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
@@ -40298,9 +40319,20 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                 uint64_t slotVAs[32];
                 uint32_t dynTgBases[32];
                 uint32_t imageblock[4];
+                uint64_t placement[32][2];
             } vaTable = {};
             static_assert(offsetof(decltype(vaTable),imageblock)==384);
-            const uint32_t tableBytes = _pipeline->_imageblockSampleBytes ? sizeof(vaTable) : 384u;
+            static_assert(offsetof(decltype(vaTable),placement)==400);
+            const uint32_t tableBytes = sparseMask ? sizeof(vaTable) : (_pipeline->_imageblockSampleBytes ? 400u : 384u);
+            for (uint32_t m = sparseMask; m; m &= m-1) {
+                unsigned slot = __builtin_ctz(m);
+                auto *b = _boundBuffers[slot];
+                auto *map = b->_placementMap;
+                vaTable.placement[slot][0] = b->_res.gpu_va;
+                vaTable.placement[slot][1] = map->_res.gpu_va;
+                pushRef(map->_res, 0u);
+                nm_v2_cb_retain_fast(_cmdBuf, map);
+            }
             if (_pipeline->_imageblockSampleBytes) {
                 vaTable.imageblock[0]=_blockWidth;
                 vaTable.imageblock[1]=_blockHeight;

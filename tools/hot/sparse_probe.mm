@@ -39,7 +39,7 @@ int main(int argc,char **argv) {
       [q updateBufferMappings:a heap:heap operations:map count:2];
       CHECK(a.allocatedSize==2*page && heap.usedSize==2*page);
       auto exchange=[&](id<MTLBuffer> buf, unsigned start, unsigned old, unsigned value)->int {
-        CHECK(buf.allocatedSize==2*page);
+        CHECK(buf.allocatedSize==2*page || !buf.allocatedSize);
         uint32_t input[]={uint32_t((start+1)*page/4-16),value};
         auto params=[d newBufferWithBytes:input length:sizeof(input) options:MTLResourceStorageModeShared];
         auto out=[d newBufferWithLength:128 options:MTLResourceStorageModeShared];
@@ -80,6 +80,14 @@ int main(int argc,char **argv) {
         return 0;
       };
       CHECK(!exchange(a,1,0,100));
+      // Fail the second operation after replacing both mappings. Old data
+      // and the heap allocation count must both survive the rollback.
+      MTL4UpdateSparseBufferMappingOperation bad[]={
+          {MTLSparseTextureMappingModeMap,{1,2},0},{MTLSparseTextureMappingModeMap,{5,1},0}};
+      [q updateBufferMappings:a heap:heap operations:bad count:2];
+      CHECK(a.allocatedSize==2*page && heap.usedSize==2*page);
+      CHECK(!exchange(a,1,100,100));
+      puts("rollback PASS");
       MTL4CopySparseBufferMappingOperation copy={{1,2},2};
       [q copyBufferMappingsFromBuffer:a toBuffer:b operations:&copy count:1];
       CHECK(!exchange(b,2,100,200));
@@ -87,6 +95,10 @@ int main(int argc,char **argv) {
       MTL4UpdateSparseBufferMappingOperation unmap={MTLSparseTextureMappingModeUnmap,{1,2},0};
       [q updateBufferMappings:a heap:nil operations:&unmap count:1];
       CHECK(!a.allocatedSize && !exchange(b,2,300,400));
+      CHECK(!exchange(a,1,0,700));
+      CHECK(!exchange(a,1,0,800));
+      CHECK(!a.allocatedSize && !exchange(b,2,400,400));
+      puts("hole read zero, discarded writes, live alias unchanged PASS");
       unmap.bufferRange.location=2;
       [q updateBufferMappings:b heap:nil operations:&unmap count:1];
       CHECK(!b.allocatedSize);

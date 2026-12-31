@@ -3067,6 +3067,35 @@ private:
         return false;
     }
 
+    // Placement specializations carry the original (unoffset) VA and
+    // residency map in the extended slot-31 UBO. Never issue a load to a
+    // hole, even when the optimizer speculates loads across control flow.
+    bool placement_arg(uint32_t slot) const {
+        return slot < 31 && (opts_.global_addr_buffer_mask & 0x80000000u) &&
+               (opts_.global_addr_buffer_mask & (1u << slot));
+    }
+    nir_def *placement_valid(const PointerRef &p, nir_def *addr, nir_def **zero = nullptr) {
+        if (!placement_arg(p.metal_index)) return nullptr;
+        auto *tbl = make_bindless_handle(stage_desc_set(), 31u);
+        struct _nir_load_ubo_indices idx{};
+        idx.align_mul = 16;
+        idx.range = 912;
+        auto *info = _nir_build_load_ubo(&b_, 4, 32, tbl, nir_imm_int(&b_, 400 + 16*p.metal_index), idx);
+        auto *base = nir_pack_64_2x32(&b_, nir_channels(&b_, info, 3));
+        auto *map = nir_pack_64_2x32(&b_, nir_channels(&b_, info, 12));
+        if (zero) *zero = map;
+        auto *off = nir_ishl_imm(&b_, nir_ushr_imm(&b_, nir_isub(&b_, addr, base), 14), 2);
+        auto *word = nir_iadd(&b_, nir_iadd_imm(&b_, map, 256), off);
+        struct _nir_load_global_indices g{};
+        g.align_mul = 4;
+        return nir_ine_imm(&b_, _nir_build_load_global(&b_, 1, 32, word, g), 0);
+    }
+    nir_def *placement_read(const PointerRef &p, nir_def *addr) {
+        nir_def *zero = nullptr;
+        auto *ok = placement_valid(p, addr, &zero);
+        return ok ? nir_bcsel(&b_, ok, addr, zero) : addr;
+    }
+
     nir_def *effective_global_va(const PointerRef &p) {
         nir_def *base = p.global_va ? p.global_va : nir_imm_int64(&b_, 0);
         if (base->bit_size != 64) base = nir_u2u64(&b_, base);
@@ -3551,7 +3580,7 @@ private:
                     }
                     meta_.uses_shared_mem = true;
                     record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
-                } else if (((arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
+                } else if (!placement_arg(arg.location_index) && ((arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
                              arg.buffer_size > 0u && arg.buffer_size <= 65536u) ||
                             (arg.arg_name == "spvDynamicOffsets" && !(arg.access & NM_AIR_ACCESS_WRITE) &&
                              arg.buffer_size <= 65536u && can_use_direct_st6_ubo()))) {
@@ -5378,7 +5407,7 @@ private:
             // Tier 2 Argument Buffer / device pointer / descriptor-table load -> 64-bit GlobalAddr
             nir_def *va64 = nullptr;
             if (ptr.kind == PtrKind::GlobalAddr) {
-                nir_def *addr = effective_global_va(ptr);
+                nir_def *addr = placement_read(ptr, effective_global_va(ptr));
                 struct _nir_load_global_indices gidx{};
                 if (ptr.is_constant_space) {
                     gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
@@ -5605,7 +5634,7 @@ private:
             return true;
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
-            nir_def *addr = effective_global_va(ptr);
+            nir_def *addr = placement_read(ptr, effective_global_va(ptr));
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
             const bool is_ro_direct_ga =
                 !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
@@ -6108,11 +6137,14 @@ private:
             nir_def *pair = nir_unpack_64_2x32(&b_, effective_global_va(val.ptr));
             if (ptr.kind == PtrKind::GlobalAddr) {
                 nir_def *addr = effective_global_va(ptr);
+                auto *resident = placement_valid(ptr, addr);
+                auto *guard = resident ? nir_push_if(&b_, resident) : nullptr;
                 struct _nir_store_global_indices gidx{};
                 gidx.write_mask = 0x3u;
                 gidx.align_mul = std::max(4u, align);
                 gidx.align_offset = 0;
                 _nir_build_store_global(&b_, pair, addr, gidx);
+                if (guard) nir_pop_if(&b_, guard);
                 return true;
             }
             if (ptr.kind == PtrKind::DeviceBuffer) {
@@ -6226,6 +6258,8 @@ private:
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
+            auto *resident = placement_valid(ptr, addr);
+            auto *guard = resident ? nir_push_if(&b_, resident) : nullptr;
             const uint32_t elem_bytes = std::max(1u, bs / 8u);
             if (nc <= 4u) {
                 struct _nir_store_global_indices gidx{};
@@ -6248,6 +6282,7 @@ private:
                     ci += chunk;
                 }
             }
+            if (guard) nir_pop_if(&b_, guard);
             return true;
         }
         if (ptr.kind == PtrKind::DeviceBuffer) {
@@ -6774,9 +6809,17 @@ private:
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
+            auto *resident = placement_valid(ptr, addr);
+            auto *guard = resident ? nir_push_if(&b_, resident) : nullptr;
             struct _nir_global_atomic_indices gidx{};
             gidx.atomic_op = aop;
             out_def = _nir_build_global_atomic(&b_, val->bit_size, addr, val, gidx);
+            if (guard) {
+                nir_push_else(&b_, guard);
+                auto *zero = nir_imm_intN_t(&b_, 0, out_def->bit_size);
+                nir_pop_if(&b_, guard);
+                out_def = nir_if_phi(&b_, out_def, zero);
+            }
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
@@ -6887,9 +6930,17 @@ private:
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
+            auto *resident = placement_valid(ptr, addr);
+            auto *guard = resident ? nir_push_if(&b_, resident) : nullptr;
             struct _nir_global_atomic_swap_indices gidx{};
             gidx.atomic_op = nir_atomic_op_cmpxchg;
             out_def = _nir_build_global_atomic_swap(&b_, cmp->bit_size, addr, cmp, nw, gidx);
+            if (guard) {
+                nir_push_else(&b_, guard);
+                auto *zero = nir_imm_intN_t(&b_, 0, out_def->bit_size);
+                nir_pop_if(&b_, guard);
+                out_def = nir_if_phi(&b_, out_def, zero);
+            }
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
