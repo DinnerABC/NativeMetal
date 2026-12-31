@@ -12874,6 +12874,7 @@ static bool nm_placement_enabled() {
 @interface NMV2Buffer : NMV2Object <MTLBuffer> {
 @public
     NSUInteger _placementBytes;
+    NMV2Buffer *_placementMap;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
@@ -47156,6 +47157,17 @@ static NSUInteger nm_q2_texture_count(bool owners);
         (options & MTLResourceStorageModeMask) != MTLResourceStorageModePrivate) return nil;
     NMV2Buffer *buf = [[NMV2Buffer alloc] init];
     if (!buf || nm_v2_placement_alloc(st->_dev, 0, length, page, &buf->_res)) return nil;
+    // A zero-filled 256-byte read target followed by one residency word per 16 KiB.
+    NSUInteger bytes = 256 + length / 4096;
+    NMV2Buffer *map = (NMV2Buffer *)[self newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!map || !map.contents) {
+        nm_v2_resource_destroy(st->_dev, buf->_res.token_id, buf->_res.token_generation,
+                               buf->_res.token_kind, buf->_res.token_flags);
+        buf->_res = {};
+        return nil;
+    }
+    memset(map.contents, 0, bytes);
+    buf->_placementMap = map;
     buf->_placementBytes = page;
     buf->_device = (id<MTLDevice>)self;
     buf->_backendBox = st->_backendBox;

@@ -4185,6 +4185,18 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
     return cb.status == MTLCommandBufferStatusCompleted;
 }
 
+- (void)_applyPlacement:(NMV2Buffer *)b source:(const NmV2ResourceInfo *)source
+                  batch:(const std::vector<std::array<uint64_t,4>> &)batch {
+    auto *dev = b->_backendBox->_dev;
+    auto *map = b->_placementMap;
+    auto *flags = (uint32_t *)map.contents + 64;
+    int rc = nm_v2_placement_update(dev, &b->_res, source,
+        reinterpret_cast<const uint64_t (*)[4]>(batch.data()), batch.size(), flags, b->_length / 16384);
+    auto &r = map->_res;
+    nm_v2_resource_mark_cpu_written(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags);
+    if (rc) nm_v2_oslog_err("placement transaction failed rc=%d", rc);
+}
+
 - (void)updateBufferMappings:(id<MTLBuffer>)buffer
                         heap:(nullable id<MTLHeap>)heap
                   operations:(const MTL4UpdateSparseBufferMappingOperation *)operations
@@ -4198,15 +4210,14 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
     }
     std::unique_lock submit(_submitLock);
     if (![self _placementBarrier]) { nm_v2_oslog_err("placement barrier failed"); return; }
+    std::vector<std::array<uint64_t,4>> batch;
     for (NSUInteger i = 0; i < count; ++i) {
         const auto &op = operations[i];
         bool map = op.mode == MTLSparseTextureMappingModeMap;
-        if ((map && !h) || (!map && op.mode != MTLSparseTextureMappingModeUnmap) ||
-            nm_v2_placement_update(b->_backendBox->_dev, &b->_res, op.bufferRange.location,
-                                   op.bufferRange.length, map ? &h->_res : nullptr, map ? op.heapOffset : 0)) {
-            nm_v2_oslog_err("placement update failed at %lu", (unsigned long)i); return;
-        }
+        if ((map && !h) || (!map && op.mode != MTLSparseTextureMappingModeUnmap)) return;
+        batch.push_back({op.bufferRange.location, op.bufferRange.length, map ? op.heapOffset : 0, map ? 1u : 0u});
     }
+    [self _applyPlacement:b source:(h ? &h->_res : nullptr) batch:batch];
 }
 
 - (void)copyBufferMappingsFromBuffer:(id<MTLBuffer>)sourceBuffer
@@ -4221,13 +4232,12 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
     }
     std::unique_lock submit(_submitLock);
     if (![self _placementBarrier]) { nm_v2_oslog_err("placement barrier failed"); return; }
+    std::vector<std::array<uint64_t,4>> batch;
     for (NSUInteger i = 0; i < count; ++i) {
         const auto &op = operations[i];
-        if (nm_v2_placement_update(b->_backendBox->_dev, &b->_res, op.destinationOffset,
-                                   op.sourceRange.length, &a->_res, op.sourceRange.location)) {
-            nm_v2_oslog_err("placement copy failed at %lu", (unsigned long)i); return;
-        }
+        batch.push_back({op.destinationOffset, op.sourceRange.length, op.sourceRange.location, 1});
     }
+    [self _applyPlacement:b source:&a->_res batch:batch];
 }
 @end
 

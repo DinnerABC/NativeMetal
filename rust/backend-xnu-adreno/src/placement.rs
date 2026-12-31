@@ -40,6 +40,7 @@ pub(super) struct Range {
     heap: bool,
     tiles: BTreeMap<u64, Arc<Tile>>,
     live: BTreeMap<u64, Binding>,
+    retry: Option<BTreeMap<u64, Arc<Tile>>>,
 }
 // If kernel teardown failed, leaked pinned memory is safer than allocator reuse.
 impl Drop for Range {
@@ -116,6 +117,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 heap,
                 tiles: BTreeMap::new(),
                 live: BTreeMap::new(),
+                retry: None,
             },
         );
         Ok(descriptor)
@@ -203,9 +205,83 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .valid = true;
         Ok(())
     }
+
+    // Leave the journal in place until every old binding is restored. A
+    // continuing transport error must not turn a retry into a new transaction.
+    fn recover(&mut self, id: u64) -> Result<(), Error> {
+        let Some(old) = self.placements[&id].retry.clone() else {
+            return Ok(());
+        };
+        let stale: Vec<_> = self.placements[&id]
+            .live
+            .iter()
+            .filter_map(|(&i, b)| {
+                (!b.valid || old.get(&i).is_none_or(|v| !Arc::ptr_eq(v, &b.tile))).then_some(i)
+            })
+            .collect();
+        for i in stale {
+            self.detach(id, i)?;
+        }
+        for (i, v) in old {
+            if !self.placements[&id].live.contains_key(&i) {
+                self.bind_tile(id, i, v)?;
+            }
+        }
+        self.placements.get_mut(&id).unwrap().retry = None;
+        Ok(())
+    }
+
+    pub fn placement_batch(
+        &mut self,
+        dst: NmResourceToken,
+        src: Option<NmResourceToken>,
+        ops: &[[u64; 4]],
+        flags: &mut [u32],
+    ) -> Result<(), Error> {
+        let d = self.placement(dst)?;
+        if d.heap || d.bytes / TILE != flags.len() as u64 {
+            return Err(INVALID);
+        }
+        let mut heap = None;
+        if let Some(t) = src {
+            let r = self.placement(t)?;
+            if r.heap {
+                heap = Some((t.id, r.tiles.clone()))
+            } else if t != dst && r.retry.is_some() {
+                return Err(INVALID);
+            }
+        }
+        self.recover(dst.id)?;
+        let r = self.placements.get_mut(&dst.id).unwrap();
+        r.retry = Some(r.live.iter().map(|(&i, b)| (i, b.tile.clone())).collect());
+        let result = ops.iter().try_for_each(|&[start, count, offset, map]| {
+            let from = match map {
+                0 => None,
+                1 => Some(src.ok_or(INVALID)?),
+                _ => return Err(INVALID),
+            };
+            self.placement_update(dst, start, count, from, offset)
+        });
+        if result.is_err() {
+            if let Some((id, tiles)) = heap {
+                self.placements.get_mut(&id).unwrap().tiles = tiles;
+            }
+            if let Err(e) = self.recover(dst.id) {
+                flags.fill(0);
+                return Err(e);
+            }
+        } else {
+            self.placements.get_mut(&dst.id).unwrap().retry = None;
+        }
+        flags.fill(0);
+        for (&i, b) in &self.placements[&dst.id].live {
+            flags[i as usize] = u32::from(b.valid);
+        }
+        result
+    }
     // Offsets and counts are in destination Metal pages. A heap can back
     // smaller page sizes too, so track ownership at the kernel page granule.
-    pub fn placement_update(
+    fn placement_update(
         &mut self,
         dst: NmResourceToken,
         start: u64,
@@ -257,6 +333,35 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollback_and_retry() {
+        let mut b =
+            XnuAdrenoBackend::new(crate::transport::MockXnuTransport::default(), 1).unwrap();
+        let h = b.placement_alloc(true, 4 * TILE, TILE).unwrap().token;
+        let d = b.placement_alloc(false, 4 * TILE, TILE).unwrap().token;
+        let mut flags = [0; 4];
+        b.placement_batch(d, Some(h), &[[1, 1, 0, 1]], &mut flags)
+            .unwrap();
+        let old = b.placements[&d.id].live[&1].tile.clone();
+        assert!(
+            b.placement_batch(d, Some(h), &[[1, 2, 1, 1], [4, 1, 0, 1]], &mut flags)
+                .is_err()
+        );
+        assert_eq!(flags, [0, 1, 0, 0]);
+        assert_eq!(b.placement_bytes(h.id), TILE);
+        assert!(Arc::ptr_eq(&old, &b.placements[&d.id].live[&1].tile));
+        b.transport_mut().fail_method = Some(method::BO_MAP);
+        assert!(
+            b.placement_batch(d, Some(h), &[[1, 1, 1, 1]], &mut flags)
+                .is_err()
+        );
+        assert_eq!(flags, [0; 4]);
+        b.transport_mut().fail_method = None;
+        b.placement_batch(d, None, &[[3, 1, 0, 0]], &mut flags)
+            .unwrap();
+        assert_eq!(flags, [0, 1, 0, 0]);
+        assert!(Arc::ptr_eq(&old, &b.placements[&d.id].live[&1].tile));
+    }
     #[test]
     fn placement_alias_lifetime() {
         let mut b =

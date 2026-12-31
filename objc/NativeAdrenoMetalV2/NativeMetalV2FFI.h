@@ -113,8 +113,8 @@ int32_t nm_v2_device_supports_ubwc_companion_state(NmV2Device *dev);
 
 uint64_t nm_v2_placement_bytes(NmV2Device *, uint64_t id);
 int32_t nm_v2_placement_alloc(NmV2Device *, uint32_t heap, uint64_t bytes, uint64_t page, NmV2ResourceInfo *);
-int32_t nm_v2_placement_update(NmV2Device *, const NmV2ResourceInfo *dst, uint64_t start,
-                               uint64_t count, const NmV2ResourceInfo *src, uint64_t offset);
+int32_t nm_v2_placement_update(NmV2Device *, const NmV2ResourceInfo *dst, const NmV2ResourceInfo *src,
+                               const uint64_t (*ops)[4], size_t count, uint32_t *flags, size_t n);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,

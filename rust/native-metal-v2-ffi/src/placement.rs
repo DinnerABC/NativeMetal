@@ -43,10 +43,12 @@ pub extern "C" fn nm_v2_placement_alloc(
 pub extern "C" fn nm_v2_placement_update(
     dev: *mut NmV2Device,
     dst: *const NmV2ResourceInfo,
-    start: u64,
-    count: u64,
+
     src: *const NmV2ResourceInfo,
-    offset: u64,
+    ops: *const [u64; 4],
+    count: usize,
+    flags: *mut u32,
+    n: usize,
 ) -> i32 {
     guard_ffi(|| {
         let (Some(d), Some(dst)) = (unsafe { dev.as_ref() }, unsafe { dst.as_ref() }) else {
@@ -65,13 +67,19 @@ pub extern "C" fn nm_v2_placement_update(
         if g.last_completed_fence < g.last_submitted_fence {
             return NM_V2_ERR_TIMEOUT;
         }
-        match g.backend.placement_update(
-            token(dst),
-            start,
-            count,
-            unsafe { src.as_ref() }.map(token),
-            offset,
-        ) {
+        if ops.is_null()
+            || flags.is_null()
+            || count > isize::MAX as usize / 32
+            || n > isize::MAX as usize / 4
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let ops = unsafe { std::slice::from_raw_parts(ops, count) };
+        let flags = unsafe { std::slice::from_raw_parts_mut(flags, n) };
+        match g
+            .backend
+            .placement_batch(token(dst), unsafe { src.as_ref() }.map(token), ops, flags)
+        {
             Ok(()) => NM_V2_OK,
             Err(e) => {
                 eprintln!("placement update failed: {e:?}");
