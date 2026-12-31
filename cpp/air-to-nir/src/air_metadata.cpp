@@ -623,6 +623,14 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                                callee->name.rfind("air.store.implicit_imageblock.",0)==0))
                     ep.implicit_color=true;
             }
+            // Ordinary compute variants may specialize the imageblock
+            // away. Never claim their user texture slot as color zero.
+            unsigned blocks=0;
+            for (const auto &arg:ep.inputs) {
+                if (arg.kind==AirArgKind::Texture) ep.implicit_color=false;
+                if (arg.kind==AirArgKind::Imageblock) ++blocks;
+            }
+            if (blocks!=1) ep.implicit_color=false;
         }
         // Preserve the public MTLB function
         // types, but bind the inter-stage data as internal compute SSBOs.
