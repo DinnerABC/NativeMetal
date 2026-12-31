@@ -10,6 +10,7 @@
 
 pub mod abi;
 pub mod sparse;
+mod placement;
 pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -549,6 +550,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     iova_alloc: IovaAllocator,
     last_faults: u64,
     last_suspends: u64,
+    placements: BTreeMap<u64, placement::Range>,
     bos: metal_plan::FxHashMap<u64, XnuBo>,
     /// Compact set of currently live imported BO token IDs (IOSurface / HostImport), allowing
     /// commit-time `scoped_imports` collection to skip 99%+ of GPU-owned BOs in O(1).
@@ -741,6 +743,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             iova_alloc,
             last_faults: st.faults,
             last_suspends: st.suspends,
+            placements: BTreeMap::new(),
             bos: metal_plan::FxHashMap::default(),
             imported_ids: metal_plan::FxHashSet::default(),
             imported_inline: [0u64; 8],
@@ -2844,6 +2847,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     fn free_bo_impl(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
+        if self.placements.contains_key(&token.id) {
+            return self.release_placement(token);
+        }
         // Also support retrying a quarantined mid-alloc rollback BO via its minted token!
         if let Some(q) = self
             .quarantined_raw_bos
@@ -3239,6 +3245,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// `BO_FREE` confirms success in `finish_free_bo`.
     pub fn prepare_free_bo(&mut self, token: NmResourceToken) -> Result<PreparedBoFree, XnuAdrenoError> {
         self.ensure_open()?;
+        if self.placements.contains_key(&token.id) {
+            self.release_placement(token)?;
+            // No root kernel handle. Page handles were retired under the device lock.
+            return Ok(PreparedBoFree {
+                owner: Arc::clone(&self.owner),
+                token,
+                handle: 0,
+                cpu_token: None,
+                cpu_ptr: None,
+                iova_range: None,
+            });
+        }
         if let Some(q) = self
             .quarantined_raw_bos
             .get(&token.id)
@@ -5390,6 +5408,10 @@ impl PreparedBoFreeOutcome {
 pub unsafe fn execute_prepared_free_bo_tunnel_raw(mut prep: PreparedBoFree) -> PreparedBoFreeOutcome {
     use crate::transport::iokit::{call_tunnel_raw, unmap_cpu_view_raw};
 
+    // Placement page handles were already released under the backend lock.
+    if prep.handle == 0 && prep.iova_range.is_none() {
+        return PreparedBoFreeOutcome { prep, result: Ok(()) };
+    }
     let result = (|| {
         let (connect, selector) = prep.owner.tunnel.ok_or(XnuAdrenoError::ConnectionClosed)?;
         if let Some(token) = prep.cpu_token.filter(|&t| t != 0) {
