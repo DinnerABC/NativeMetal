@@ -38550,12 +38550,33 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self useHeap:(heaps ? heaps[i] : nil)];
     }
 }
+static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInteger cap, bool indirect) {
+    if (!local.width || !local.height || !local.depth ||
+        local.width > cap / local.height / local.depth) return false;
+    if (indirect) return true; // GPU supplies group counts, the CPU sentinel is zero.
+    if (!groups.width || !groups.height || !groups.depth ||
+        groups.width > UINT64_MAX / groups.height / groups.depth) return false;
+    auto axis = [](NSUInteger g, NSUInteger n, NSUInteger l) {
+        return n <= UINT32_MAX && g <= UINT32_MAX / l;
+    };
+    return axis(groups.width, threads.width, local.width) &&
+           axis(groups.height, threads.height, local.height) &&
+           axis(groups.depth, threads.depth, local.depth);
+}
+
 - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
                 nonUniformThreads:(MTLSize)nonUniformThreads
                    indirectBuffer:(NMV2Buffer *)indirectBuf
                    indirectOffset:(NSUInteger)indirectOffset
             threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (!_cmdBuf || !_cmdBuf->_batch) return;
+    if (!nm_valid_grid(threadgroupsPerGrid, nonUniformThreads, threadsPerThreadgroup,
+                       _pipeline ? _pipeline.maxTotalThreadsPerThreadgroup : 1024, indirectBuf != nil)) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid compute dimensions");
+        }
+        return;
+    }
     if (!_pipeline || _pipeline->_shaderRes.token_id == 0) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -39855,9 +39876,9 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
         return;
     }
     const MTLSize groups = MTLSizeMake(
-        (threadsPerGrid.width + threadsPerThreadgroup.width - 1u) / threadsPerThreadgroup.width,
-        (threadsPerGrid.height + threadsPerThreadgroup.height - 1u) / threadsPerThreadgroup.height,
-        (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1u) / threadsPerThreadgroup.depth);
+        1u + (threadsPerGrid.width - 1u) / threadsPerThreadgroup.width,
+        1u + (threadsPerGrid.height - 1u) / threadsPerThreadgroup.height,
+        1u + (threadsPerGrid.depth - 1u) / threadsPerThreadgroup.depth);
     [self _dispatchInternalWithGrid:groups
                   nonUniformThreads:threadsPerGrid
                      indirectBuffer:nil

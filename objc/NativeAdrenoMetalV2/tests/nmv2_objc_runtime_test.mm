@@ -8845,6 +8845,24 @@ static void test_metal4_q1_rid(id<MTLDevice> dev) {
     printf("PASS: metal4_q1_rid\n");
 }
 
+
+static void test_metal4_q1_grid(id<MTLDevice> dev) {
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    for (int i = 0; i < 5; ++i) @autoreleasepool {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        MTLSize one = MTLSizeMake(1,1,1);
+        if (i == 0) [enc dispatchThreads:MTLSizeMake(NSUIntegerMax,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
+        if (i == 1) [enc dispatchThreadgroups:one threadsPerThreadgroup:MTLSizeMake(1,NSUIntegerMax,2)];
+        if (i == 2) [enc dispatchThreadgroups:MTLSizeMake(UINT32_MAX,UINT32_MAX,2) threadsPerThreadgroup:one];
+        if (i == 3) [enc dispatchThreadgroups:MTLSizeMake(1,1,1ULL<<32) threadsPerThreadgroup:one];
+        if (i == 4) [enc dispatchThreadgroups:MTLSizeMake(UINT32_MAX,1,1) threadsPerThreadgroup:MTLSizeMake(2,1,1)];
+        [enc endEncoding];
+        assert(cb.error && cb.error.code == NM_V2_ERR_INVALID_ARG);
+    }
+    printf("PASS: metal4_q1_grid\n");
+}
+
 static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) {
     NSError *err = nil;
     id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
@@ -13019,6 +13037,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_q1_timeout, dev);
         NMV2_RUN_TEST(test_metal4_q1_rid, dev);
+        NMV2_RUN_TEST(test_metal4_q1_grid, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_binary_script, dev);
