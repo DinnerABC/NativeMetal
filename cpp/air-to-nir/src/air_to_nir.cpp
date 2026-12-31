@@ -7990,7 +7990,9 @@ private:
         out.type_id = inst.type_id;
 
         if (name=="air.map_screen_to_physical_coordinates.v2f32.p2i8.i32")
-            return lower_rate_map(args,out);
+            return lower_rate_map(args,out,false);
+        if (name=="air.map_physical_to_screen_coordinates.v2f32.p2i8.i32")
+            return lower_rate_map(args,out,true);
         if (name=="air.set_vertex_buffer_render_command.p2i8" ||
             name=="air.set_vertex_buffer_render_command.p1i8")
             return lower_render_command(args,RenderCmdOp::SetVertexBuffer);

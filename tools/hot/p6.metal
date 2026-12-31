@@ -39,3 +39,11 @@ kernel void indexed(constant Resources &r [[buffer(0)]], device uint *out [[buff
     uint x = r.tex[i&1].read(uint2(0)).x + r.buf[(i>>1)&1][0] + i;
     out[i] = f[(i>>2)&1](x);
 }
+
+kernel void inverseRate(constant rasterization_rate_map_data &data [[buffer(0)]],
+                        device const float2 *src [[buffer(1)]],
+                        device float2 *dst [[buffer(2)]],
+                        uint i [[thread_position_in_grid]]) {
+    rasterization_rate_map_decoder decoder(data);
+    dst[i] = decoder.map_physical_to_screen_coordinates(src[i], 0);
+}
