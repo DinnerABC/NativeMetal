@@ -13,3 +13,14 @@ kernel void tileExchange(device uint *out [[buffer(0)]], uint2 g [[threadgroup_p
     threadgroup_barrier(mem_flags::mem_threadgroup);
     out[base+t]=shared[15-t];
 }
+
+struct TileSample { uint2 pair; };
+kernel void tileImage(imageblock<TileSample,imageblock_layout_explicit> ib,
+                      device uint *out [[buffer(0)]], uint2 g [[threadgroup_position_in_grid]],
+                      uint t [[thread_index_in_threadgroup]]) {
+    uint base=(g.y*4+g.x)*16;
+    ib.data(ushort2(t,15))->pair=uint2(base+16-t,0x5a);
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    uint2 data=ib.data(ushort2(15-t,15))->pair;
+    out[base+t]=data.y==0x5a ? data.x : 0;
+}

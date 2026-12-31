@@ -37,9 +37,10 @@ int main(int argc,char **argv) {
     auto q=[d newMTL4CommandQueue];
     auto done=dispatch_semaphore_create(0);
     __block NSError *failure=nil;
-    for (bool exchange : {false,true}) {
+    for (int mode : {0,1,2}) {
+        bool exchange=mode==1;
         auto fd=[MTL4LibraryFunctionDescriptor new];
-        fd.library=lib; fd.name=exchange?@"tileExchange":@"tileCounts";
+        fd.library=lib; fd.name=mode==2?@"tileImage":exchange?@"tileExchange":@"tileCounts";
         auto desc=[MTL4TileRenderPipelineDescriptor new];
         desc.tileFunctionDescriptor=fd;
         desc.requiredThreadsPerThreadgroup=MTLSizeMake(4,4,1);
@@ -59,6 +60,11 @@ int main(int argc,char **argv) {
         [table setAddress:out.gpuAddress atIndex:0];
         auto rp=[MTL4RenderPassDescriptor new];
         if (exchange) rp.threadgroupMemoryLength=64;
+        if (mode==2) {
+            CHECK(p.imageblockSampleLength==8);
+            CHECK([p imageblockMemoryLengthForDimensions:MTLSizeMake(16,16,1)]==2048);
+            rp.imageblockSampleLength=p.imageblockSampleLength;
+        }
         rp.tileWidth=16; rp.tileHeight=16;
         rp.colorAttachments[0].texture=tex;
         rp.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -89,7 +95,7 @@ int main(int argc,char **argv) {
             auto got=((unsigned *)out.contents)[i];
             if(got!=(i<192?i+1:0)) { printf("tile mismatch i=%u got=%u\n",i,got); return 1; }
         }
-        printf("tile exchange=%d 4x3 groups x 16 threads + 64 guard words PASS\n",exchange);
+        printf("tile mode=%d 4x3 groups x 16 threads + 64 guard words PASS\n",mode);
     }
     auto meshLib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"mesh.metallib"] error:&error];
     CHECK(meshLib);

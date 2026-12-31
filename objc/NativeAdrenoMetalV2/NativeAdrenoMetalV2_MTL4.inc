@@ -673,8 +673,6 @@ struct NMV2MTL4RenderSavedState {
     }
 };
 
-// A tile kernel with no imageblock or memoryless attachments can execute as
-// one compute workgroup per logical tile between two render segments.
 // Restricted compute-backed mesh path. Positions and indices stay on GPU.
 @interface NMV2MeshPipeline : NMV2RenderPipelineState {
 @public
@@ -690,6 +688,8 @@ struct NMV2MTL4RenderSavedState {
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return _meshSize; }
 @end
 
+// Explicit imageblock storage is local to a compute workgroup. It
+// cannot alias a render attachment or survive a render pass split.
 @interface NMV2TilePipeline : NMV2RenderPipelineState {
 @public
     id<MTLComputePipelineState> _kernel;
@@ -699,6 +699,12 @@ struct NMV2MTL4RenderSavedState {
 }
 @end
 @implementation NMV2TilePipeline
+- (NSUInteger)imageblockSampleLength {
+    return ((NMV2ComputePipelineState *)_kernel)->_imageblockSampleBytes;
+}
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size {
+    return [_kernel imageblockMemoryLengthForDimensions:size];
+}
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _limit; }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return _required; }
 - (BOOL)threadgroupSizeMatchesTileSize { return _matches; }
@@ -1957,13 +1963,22 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
     auto fail=[&](NSString *message) {
         nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED, message);
     };
-    if (_ended || !p || !r || r.imageblockSampleLength ||
+    if (_ended || !p || !r || r.imageblockSampleLength!=p.imageblockSampleLength ||
+        (r.imageblockSampleLength && _tileDispatched) ||
         (r.threadgroupMemoryLength && (_tileDispatched || !_tileMemory || r.threadgroupMemoryLength>32768)) ||
         r.renderTargetArrayLength>1 || r.rasterizationRateMap) {
-        fail(@"Tile dispatch requires a single-layer buffer-only tile kernel");
+        fail(@"Invalid tile allocation or unsupported persistent tile state");
         return;
     }
     const NSUInteger tw=r.tileWidth ?: 32, th=r.tileHeight ?: 32;
+    if (r.imageblockSampleLength) {
+        auto bytes=[p imageblockMemoryLengthForDimensions:MTLSizeMake(tw,th,1)];
+        if (!bytes || bytes>32768 || _tileMemory>32768-bytes ||
+            p->_kernel.staticThreadgroupMemoryLength>32768-bytes-_tileMemory) {
+            fail(@"Tile imageblock exceeds shared memory budget");
+            return;
+        }
+    }
     const auto req=p->_required;
     if (!t.width || !t.height || t.depth!=1 || t.width>tw || t.height>th || t.width>p->_limit/t.height ||
         (p->_matches && (tw!=t.width || th!=t.height)) ||
@@ -1996,6 +2011,7 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
     if (!ce) { fail(@"Cannot open tile compute segment"); return; }
     [ce setComputePipelineState:p->_kernel];
     _tileDispatched=YES;
+    if (r.imageblockSampleLength) [ce setImageblockWidth:tw height:th];
     if (_tileMemory) [ce setThreadgroupMemoryLength:_tileMemory atIndex:0];
     NMV2MTL4StageCache cache{};
     if (_tt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_tt,&cache);
@@ -4621,10 +4637,6 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
         }
         auto kernel=[_device newComputePipelineStateWithFunction:fn error:error];
         if (!kernel) return nil;
-        if ([(id<MTLComputePipelineState>)kernel imageblockMemoryLengthForDimensions:MTLSizeMake(1,1,1)]) {
-            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Tile imageblock sharing is unavailable");
-            return nil;
-        }
         auto state=[[NMV2TilePipeline alloc] init];
         state->_device=_device;
         state->_kernel=kernel;
