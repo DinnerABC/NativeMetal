@@ -77,14 +77,19 @@ fragment float4 meshSolid() { return float4(1,0,0,1); }
 
 struct GridVertex {
     float4 pos [[position]];
-    float2 uv;
+    float2 uv [[user(texcoord0)]];
     half3 tint;
     uint mask [[flat]];
 };
 [[object]] void gridObject(object_data Payload &payload [[payload]], mesh_grid_properties grid,
-                           uint3 g [[threadgroup_position_in_grid]]) {
-    payload.dx=float(g.x+2*g.y);
-    grid.set_threadgroups_per_grid(uint3(2,1,1));
+                           uint3 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                           threadgroup uint *shared [[threadgroup(0)]]) {
+    shared[i]=g.x+2*g.y+i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!i) {
+        payload.dx=float(shared[1]-1);
+        grid.set_threadgroups_per_grid(uint3(2,1,1));
+    }
 }
 [[mesh]] void gridMesh(const object_data Payload &payload [[payload]],
                        metal::mesh<GridVertex,void,4,2,topology::triangle> out,

@@ -31,61 +31,65 @@ int main(int argc,char **argv) {
     NSError *error=nil;
     auto lib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"stage.metallib"] error:&error];
     CHECK(lib);
-    auto fd=[MTL4LibraryFunctionDescriptor new];
-    fd.library=lib; fd.name=@"tileCounts";
-    auto desc=[MTL4TileRenderPipelineDescriptor new];
-    desc.tileFunctionDescriptor=fd;
-    desc.requiredThreadsPerThreadgroup=MTLSizeMake(4,4,1);
-    desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
     auto compiler=[d newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
-    auto p=[compiler newRenderPipelineStateWithDescriptor:desc dynamicLinkingDescriptor:nil
-                                      compilerTaskOptions:nil error:&error];
-    if (!p) NSLog(@"%@",error);
-    CHECK(p && p.requiredThreadsPerTileThreadgroup.width==4);
-    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                            width:61 height:39 mipmapped:NO];
-    td.usage=MTLTextureUsageRenderTarget;
-    td.storageMode=MTLStorageModePrivate;
-    auto tex=[d newTextureWithDescriptor:td];
-    auto out=[d newBufferWithLength:1024 options:MTLResourceStorageModeShared];
     auto ad=[MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount=1;
-    auto table=[d newArgumentTableWithDescriptor:ad error:&error];
-    CHECK(tex && out && table);
-    [table setAddress:out.gpuAddress atIndex:0];
-    auto rp=[MTL4RenderPassDescriptor new];
-    rp.tileWidth=16; rp.tileHeight=16;
-    rp.colorAttachments[0].texture=tex;
-    rp.colorAttachments[0].loadAction=MTLLoadActionClear;
-    rp.colorAttachments[0].storeAction=MTLStoreActionStore;
     auto q=[d newMTL4CommandQueue];
-    auto cb=[d newCommandBuffer];
-    auto alloc=[d newCommandAllocator];
-    auto rs=[d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
-    CHECK(rs && q && cb && alloc);
-    [rs addAllocation:tex]; [rs addAllocation:out]; [rs commit]; [q addResidencySet:rs];
-    [cb beginCommandBufferWithAllocator:alloc];
-    auto enc=[cb renderCommandEncoderWithDescriptor:rp];
-    CHECK(enc && enc.tileWidth==16 && enc.tileHeight==16);
-    [enc setRenderPipelineState:p];
-    [enc setArgumentTable:table atStages:MTLRenderStageTile];
-    [enc dispatchThreadsPerTile:MTLSizeMake(4,4,1)];
-    [enc endEncoding]; [cb endCommandBuffer];
     auto done=dispatch_semaphore_create(0);
     __block NSError *failure=nil;
-    auto opts=[MTL4CommitOptions new];
-    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-        failure=f.error; dispatch_semaphore_signal(done);
-    }];
-    [q commit:&cb count:1 options:opts];
-    CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
-    if (failure) NSLog(@"%@",failure);
-    CHECK(!failure);
-    [q removeResidencySet:rs];
-    for (unsigned i=0;i<256;i++) {
-        auto got=((unsigned *)out.contents)[i];
-        if(got!=(i<192?i+1:0)) { printf("tile mismatch i=%u got=%u\n",i,got); return 1; }
+    for (bool exchange : {false,true}) {
+        auto fd=[MTL4LibraryFunctionDescriptor new];
+        fd.library=lib; fd.name=exchange?@"tileExchange":@"tileCounts";
+        auto desc=[MTL4TileRenderPipelineDescriptor new];
+        desc.tileFunctionDescriptor=fd;
+        desc.requiredThreadsPerThreadgroup=MTLSizeMake(4,4,1);
+        desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+        auto p=[compiler newRenderPipelineStateWithDescriptor:desc dynamicLinkingDescriptor:nil
+                                          compilerTaskOptions:nil error:&error];
+        if (!p) NSLog(@"%@",error);
+        CHECK(p && p.requiredThreadsPerTileThreadgroup.width==4);
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                width:61 height:39 mipmapped:NO];
+        td.usage=MTLTextureUsageRenderTarget;
+        td.storageMode=MTLStorageModePrivate;
+        auto tex=[d newTextureWithDescriptor:td];
+        auto out=[d newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+        auto table=[d newArgumentTableWithDescriptor:ad error:&error];
+        CHECK(tex && out && table);
+        [table setAddress:out.gpuAddress atIndex:0];
+        auto rp=[MTL4RenderPassDescriptor new];
+        if (exchange) rp.threadgroupMemoryLength=64;
+        rp.tileWidth=16; rp.tileHeight=16;
+        rp.colorAttachments[0].texture=tex;
+        rp.colorAttachments[0].loadAction=MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+        auto cb=[d newCommandBuffer];
+        auto alloc=[d newCommandAllocator];
+        auto rs=[d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+        CHECK(rs && q && cb && alloc);
+        [rs addAllocation:tex]; [rs addAllocation:out]; [rs commit]; [q addResidencySet:rs];
+        [cb beginCommandBufferWithAllocator:alloc];
+        auto enc=[cb renderCommandEncoderWithDescriptor:rp];
+        CHECK(enc && enc.tileWidth==16 && enc.tileHeight==16);
+        [enc setRenderPipelineState:p];
+        [enc setArgumentTable:table atStages:MTLRenderStageTile];
+        if (exchange) [enc setThreadgroupMemoryLength:64 offset:0 atIndex:0];
+        [enc dispatchThreadsPerTile:MTLSizeMake(4,4,1)];
+        [enc endEncoding]; [cb endCommandBuffer];
+        auto opts=[MTL4CommitOptions new];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            failure=f.error; dispatch_semaphore_signal(done);
+        }];
+        [q commit:&cb count:1 options:opts];
+        CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
+        if (failure) NSLog(@"%@",failure);
+        CHECK(!failure);
+        [q removeResidencySet:rs];
+        for (unsigned i=0;i<256;i++) {
+            auto got=((unsigned *)out.contents)[i];
+            if(got!=(i<192?i+1:0)) { printf("tile mismatch i=%u got=%u\n",i,got); return 1; }
+        }
+        printf("tile exchange=%d 4x3 groups x 16 threads + 64 guard words PASS\n",exchange);
     }
-    puts("tile 4x3 groups x 16 threads + 64 guard words PASS");
     auto meshLib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"mesh.metallib"] error:&error];
     CHECK(meshLib);
     auto function=[&](NSString *name) {
@@ -162,9 +166,11 @@ int main(int argc,char **argv) {
         [render setRenderPipelineState:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
         [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
-        if (variant==5)
-            [render drawMeshThreads:MTLSizeMake(2,2,1) threadsPerObjectThreadgroup:one
+        if (variant==5) {
+            [render setObjectThreadgroupMemoryLength:16 atIndex:0];
+            [render drawMeshThreads:MTLSizeMake(4,2,1) threadsPerObjectThreadgroup:MTLSizeMake(2,1,1)
                 threadsPerMeshThreadgroup:MTLSizeMake(4,1,1)];
+        }
         else if (variant==4)
             [render drawMeshThreadgroups:MTLSizeMake(2,2,2) threadsPerObjectThreadgroup:one
                 threadsPerMeshThreadgroup:one];

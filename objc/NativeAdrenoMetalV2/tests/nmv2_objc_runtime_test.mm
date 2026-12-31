@@ -13476,10 +13476,10 @@ static void test_metal4_ml_sync_and_unsupported_diagnostics(id<MTLDevice> dev) {
             [c endCommandBuffer];
             assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_INVALID_ARG);
         }
-        // Non-zero object threadgroup memory must set NM_V2_ERR_UNSUPPORTED.
+        // Oversized object threadgroup memory must set NM_V2_ERR_UNSUPPORTED.
         {
             auto [c, re] = makeRP();
-            [re setObjectThreadgroupMemoryLength:64u atIndex:0u];
+            [re setObjectThreadgroupMemoryLength:32784u atIndex:0u];
             [re endEncoding];
             [c endCommandBuffer];
             assert(nm_v2_test_mtl4_cb_error_code(c) == NM_V2_ERR_UNSUPPORTED);

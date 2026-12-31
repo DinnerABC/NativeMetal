@@ -732,6 +732,8 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder>,
     __strong NMV2MTL4ArgumentTable *_vt;
     __strong NMV2MTL4ArgumentTable *_ft;
     __strong NMV2MTL4ArgumentTable *_tt;
+    NSUInteger _tileMemory, _objectMemory[kNMV2MaxComputeBufferSlots];
+    BOOL _tileDispatched;
     std::shared_ptr<NMV2MTL4StageCache> _vCache;
     std::shared_ptr<NMV2MTL4StageCache> _fCache;
     uint64_t _lastIdxEpoch;
@@ -1304,6 +1306,9 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     _vt = nil;
     _ft = nil;
     _tt = nil;
+    _tileMemory=0;
+    _tileDispatched=NO;
+    memset(_objectMemory,0,sizeof(_objectMemory));
     // A recycled wrapper targets fresh slots. Even a different table can
     // share addresses with the last pass and hit the per-slot delta checks.
     _fCache.reset();
@@ -1670,16 +1675,20 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     });
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
-        [e setThreadgroupMemoryLength:length offset:offset atIndex:index];
-    });
+    // A single compute dispatch can consume the pass allocation at
+    // offset zero. It cannot keep it live across separate dispatches.
+    if (index || offset || (length&15) || length>32768 || length>_origRpd.threadgroupMemoryLength) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Unsupported tile memory range");
+        return;
+    }
+    _tileMemory=length;
 }
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
-    (void)index;
-    if (length != 0u) {
-        nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : _underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                                   @"MTL4 setObjectThreadgroupMemoryLength:atIndex: is not implemented");
+    if (index>=kNMV2MaxComputeBufferSlots || length>32768 || (length&15)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Unsupported object memory range");
+        return;
     }
+    _objectMemory[index]=length;
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -1893,6 +1902,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     }
     if (p->_objectKernel) {
         [ce setComputePipelineState:p->_objectKernel];
+        for (NSUInteger i=0;i<kNMV2MaxComputeBufferSlots;i++)
+            if (_objectMemory[i]) [ce setThreadgroupMemoryLength:_objectMemory[i] atIndex:i];
         NMV2MTL4StageCache cache{};
         if (_ot) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_ot,&cache);
         [ce setBuffer:payload offset:0 atIndex:14];
@@ -1900,6 +1911,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         [ce dispatchThreadgroups:grid threadsPerThreadgroup:objectSize];
         [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
+    for (NSUInteger i=0;i<kNMV2MaxComputeBufferSlots;i++)
+        if (_objectMemory[i]) [ce setThreadgroupMemoryLength:0 atIndex:i];
     [ce setComputePipelineState:p->_meshKernel];
     NMV2MTL4StageCache cache{};
     if (_mt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_mt,&cache);
@@ -1944,14 +1957,15 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
     auto fail=[&](NSString *message) {
         nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED, message);
     };
-    if (_ended || !p || !r || r.imageblockSampleLength || r.threadgroupMemoryLength ||
+    if (_ended || !p || !r || r.imageblockSampleLength ||
+        (r.threadgroupMemoryLength && (_tileDispatched || !_tileMemory || r.threadgroupMemoryLength>32768)) ||
         r.renderTargetArrayLength>1 || r.rasterizationRateMap) {
         fail(@"Tile dispatch requires a single-layer buffer-only tile kernel");
         return;
     }
     const NSUInteger tw=r.tileWidth ?: 32, th=r.tileHeight ?: 32;
     const auto req=p->_required;
-    if (!t.width || !t.height || t.depth!=1 || t.width>p->_limit/t.height ||
+    if (!t.width || !t.height || t.depth!=1 || t.width>tw || t.height>th || t.width>p->_limit/t.height ||
         (p->_matches && (tw!=t.width || th!=t.height)) ||
         ((req.width || req.height || req.depth) &&
          (req.width!=t.width || req.height!=t.height || req.depth!=t.depth))) {
@@ -1981,6 +1995,8 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
     auto ce=[_underlyingCB computeCommandEncoder];
     if (!ce) { fail(@"Cannot open tile compute segment"); return; }
     [ce setComputePipelineState:p->_kernel];
+    _tileDispatched=YES;
+    if (_tileMemory) [ce setThreadgroupMemoryLength:_tileMemory atIndex:0];
     NMV2MTL4StageCache cache{};
     if (_tt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_tt,&cache);
     [ce dispatchThreadgroups:MTLSizeMake(1+(w-1)/tw,1+(h-1)/th,1) threadsPerThreadgroup:t];
