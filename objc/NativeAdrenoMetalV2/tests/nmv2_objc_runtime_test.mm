@@ -8805,6 +8805,12 @@ static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     printf("PASS: Metal 4 minimal frontend (queue/allocator/argtable/render/compute+blit/counterheap/compiler)\n");
 }
 
+extern "C" BOOL nm_q1_mock_timeout(id<MTLDevice>);
+static void test_metal4_q1_timeout(id<MTLDevice> dev) {
+    assert(nm_q1_mock_timeout(dev));
+    printf("PASS: metal4_q1_timeout\n");
+}
+
 static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) {
     NSError *err = nil;
     id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
@@ -12977,6 +12983,7 @@ int main() {
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
+        NMV2_RUN_TEST(test_metal4_q1_timeout, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_binary_script, dev);

@@ -4625,6 +4625,8 @@ struct NMV2YCbCrCscPipeline {
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
     NSMutableArray *_timedOutRetained;
+    NSMutableDictionary<NSNumber *, NSMutableArray *> *_timeoutBuckets;
+    std::atomic<bool> _hasTimeoutBuckets;
     NSMutableArray<NMV2TransientBO *> *_transientBoPool;
     uint64_t _transientBoPoolBytes;
     uint64_t _transientBoPoolEpoch;
@@ -11684,6 +11686,7 @@ nmv2_ios_root_unlocked:
     // back-pointer-FREE `IOSurfaceRef` / host deallocator to `_backendBox`, avoiding any retain cycle
     // while guaranteeing unwire before release when `_backendBox` closes the kernel connection!
     droppedTimedOut = _timedOutRetained;
+    _timeoutBuckets = nil;
     _timedOutRetained = nil;
     remainingLive = nil;
     remainingShadow = nil;
@@ -14475,6 +14478,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _renderSlotTableInUse;
     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
     uint64_t _fenceValue;
+    uint64_t _failedSegmentFence;
     MTLCommandBufferStatus _status;
     NSError *_error;
     NSMutableDictionary *_userDictionary;
@@ -28108,6 +28112,58 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     return lease;
 }
 
+// Deferred grid / ICB encoders own their queue and device state. Preserve
+// their GPU leases recursively, never the recording or its completion blocks.
+static void nm_collect_timeout(NSArray *objects, NSMutableArray *leases) {
+    for (id obj in objects) {
+        if (![obj isKindOfClass:NMV2CommandBuffer.class]) {
+            [leases addObject:obj];
+            continue;
+        }
+        NMV2CommandBuffer *child = obj;
+        nm_collect_timeout(child->_retainedObjects, leases);
+        id linear = [child _detachLinearAnchorUseLease];
+        if (linear) [leases addObject:linear];
+        if (child->_videoLease) [leases addObject:child->_videoLease];
+        if (child->_oqScratchBo) [leases addObject:child->_oqScratchBo];
+    }
+}
+
+static void nm_quarantine(NMV2DeviceState *st, NSArray *objects, uint64_t fence) {
+    NSMutableArray *leases = [NSMutableArray new];
+    nm_collect_timeout(objects, leases);
+    NMV2_LOCK(st) {
+        if (!fence) {
+            [st->_timedOutRetained addObjectsFromArray:leases];
+        } else {
+            if (!st->_timeoutBuckets) st->_timeoutBuckets = [NSMutableDictionary new];
+            NSMutableArray *bucket = st->_timeoutBuckets[@(fence)];
+            if (bucket) [bucket addObjectsFromArray:leases];
+            else st->_timeoutBuckets[@(fence)] = leases;
+            st->_hasTimeoutBuckets.store(true, std::memory_order_release);
+        }
+    }
+}
+
+static void nm_reap_through(NMV2DeviceState *st, uint64_t retired) {
+    __attribute__((objc_precise_lifetime)) NSMutableArray *drop = [NSMutableArray new];
+    NMV2_LOCK(st) {
+        for (NSNumber *key in st->_timeoutBuckets.allKeys) {
+            if (key.unsignedLongLongValue > retired) continue;
+            [drop addObject:st->_timeoutBuckets[key]];
+            [st->_timeoutBuckets removeObjectForKey:key];
+        }
+        st->_hasTimeoutBuckets.store(st->_timeoutBuckets.count != 0, std::memory_order_release);
+    }
+}
+
+static void nm_poll_timeout(NMV2DeviceState *st) {
+    if (!st || !st->_hasTimeoutBuckets.load(std::memory_order_acquire)) return;
+    uint64_t retired = 0;
+    if (nm_v2_device_fence_state(st->_dev, nullptr, &retired) == NM_V2_OK && retired)
+        nm_reap_through(st, retired);
+}
+
 @implementation NMV2CommandBuffer
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
@@ -30005,10 +30061,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     oqToReturn = nil;
     if (toQuarantine.count > 0 && recycleSt) {
-        NMV2_LOCK(recycleSt) {
-            [recycleSt->_timedOutRetained addObjectsFromArray:toQuarantine];
-        }
+        nm_quarantine(recycleSt, toQuarantine, std::max(_failedSegmentFence, _fenceValue));
     }
+    nm_poll_timeout(recycleSt);
     // `objc_precise_lifetime` guarantees ARC releases these snapshots strictly AFTER `@synchronized(self)`.
     toQuarantine = nil;
     droppedRetained = nil;
@@ -30270,6 +30325,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             if (segWaitRc != NM_V2_OK) {
                                 segRetired = NO;
                                 allSubmittedFencesRetired = NO;
+                                _failedSegmentFence = segFence;
                             }
                         } else if (segFence > lastAsyncSegFence) {
                             lastAsyncSegFence = segFence;
@@ -30730,6 +30786,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Non-shadowed CBs (100% of WindowServer frames!) stay on the fast async `_completionQueue` path!
     if (submittedFence == 0 && lastAsyncSegFence != 0) {
         submittedFence = lastAsyncSegFence;
+        _fenceValue = submittedFence;
     }
     const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
     const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
@@ -55582,11 +55639,34 @@ extern "C" uint64_t nm_v2_test_device_cache_epoch(id devObj) {
     [st->_ioSurfaceRootCond unlock];
     return e;
 }
+extern "C" BOOL nm_q1_mock_timeout(id<MTLDevice> dev) {
+    NMV2DeviceState *st = nm_v2_state(dev);
+    __weak id weakChild, weakResource;
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        NMV2CommandBuffer *parent = (NMV2CommandBuffer *)[queue commandBuffer];
+        NMV2CommandBuffer *child = (NMV2CommandBuffer *)[queue commandBuffer];
+        id resource = [dev newBufferWithLength:256 options:0];
+        weakChild = child;
+        weakResource = resource;
+        [child->_retainedObjects addObject:resource];
+        [parent->_retainedObjects addObject:child];
+        parent->_failedSegmentFence = UINT64_MAX;
+        [parent _completeWithWaitCode:NM_V2_ERR_TIMEOUT fenceRetired:NO deviceState:st
+                     tailShadowSyncs:nil tailReservationsHeld:NO tailCommitOk:NO tailDirectLeaseId:0];
+    }
+    @autoreleasepool {
+        nm_reap_through(st, UINT64_MAX - 1);
+        if (weakChild || !weakResource) return NO;
+    }
+    @autoreleasepool { nm_reap_through(st, UINT64_MAX); }
+    return weakResource == nil;
+}
 extern "C" BOOL nm_v2_test_has_timed_out_retained(id devObj) {
     NMV2DeviceState *st = nm_v2_state((id<MTLDevice>)devObj);
     if (!st) return NO;
     BOOL has = NO;
-    NMV2_LOCK(st) { has = (st->_timedOutRetained.count > 0); }
+    NMV2_LOCK(st) { has = (st->_timedOutRetained.count || st->_timeoutBuckets.count); }
     return has;
 }
 extern "C" uint32_t nm_v2_test_lookup_ubwc_hint_companion(id devObj, IOSurfaceID surfId,
