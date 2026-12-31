@@ -104,7 +104,7 @@ static bool resolve(id<MTLDevice> d,id<MTLLibrary> lib,unsigned filter,bool stor
     return !dz && !ds8;
 }
 
-static bool mapped(id<MTLDevice> d,id<MTLLibrary> lib) {
+static bool mapped(id<MTLDevice> d,id<MTLLibrary> lib,bool inherited) {
     float rates[]={.5f,1,.5f};
     auto layer=[[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(3,3,1)
         horizontal:rates vertical:rates];
@@ -137,7 +137,27 @@ static bool mapped(id<MTLDevice> d,id<MTLLibrary> lib) {
     uint16_t idx[]={0,1,2,2,1,3};
     auto ib=[d newBufferWithBytes:idx length:sizeof(idx) options:MTLResourceStorageModeShared];
     NSError *err=nil;
-    auto ps=[d newRenderPipelineStateWithDescriptor:pd error:&err];
+    // A legacy PSO uses identity mapping even when the pass allows remapping.
+    // Only the inherited Metal 4 PSO routes the second draw to attachment 1.
+    id<MTLRenderPipelineState> ps=nil;
+    if (inherited) {
+        auto desc=[MTL4RenderPipelineDescriptor new];
+        auto vs=[MTL4LibraryFunctionDescriptor new];
+        auto fs=[MTL4LibraryFunctionDescriptor new];
+        vs.library=fs.library=lib;
+        vs.name=@"halves";
+        fs.name=@"shade";
+        desc.vertexFunctionDescriptor=vs;
+        desc.fragmentFunctionDescriptor=fs;
+        desc.colorAttachmentMappingState=MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+        for (int i=0;i<2;i++) desc.colorAttachments[i].pixelFormat=pd.colorAttachments[i].pixelFormat;
+        auto compiler=[d newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+        CHECK(compiler);
+        ps=[compiler newRenderPipelineStateWithDescriptor:desc dynamicLinkingDescriptor:nil
+                                     compilerTaskOptions:nil error:&err];
+    } else {
+        ps=[d newRenderPipelineStateWithDescriptor:pd error:&err];
+    }
     if (!ps) NSLog(@"%@",err);
     auto q=[d newMTL4CommandQueue];
     auto rs=[d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
@@ -188,11 +208,11 @@ static bool mapped(id<MTLDevice> d,id<MTLLibrary> lib) {
         for (unsigned y=0;y<sz.height;y++) for (unsigned x=0;x<sz.width;x++) {
             auto p=[map mapPhysicalToScreenCoordinates:MTLCoordinate2D{x+.5f,y+.5f} forLayer:0];
             bool inside=p.x>=16 && p.x<240 && p.y>=12 && p.y<116;
-            uint32_t ref=inside ? (p.x<128 ? 0xff0000ffu : 0xff00ff00u) : 0xff000000u;
+            uint32_t ref=(inside && (!i || inherited)) ? (p.x<128 ? 0xff0000ffu : 0xff00ff00u) : 0xff000000u;
             bad+=((uint32_t*)b.contents)[y*((sz.width+63)&~63ul)+x]!=ref;
         }
     }
-    printf("rate=%lux%lu indexed=1 instances=2 split=1 errors=%u\n",sz.width,sz.height,bad);
+    printf("rate=%lux%lu indexed=1 instances=2 mapping=%s errors=%u\n",sz.width,sz.height,inherited?"inherited":"identity",bad);
     return !bad;
 }
 
@@ -364,7 +384,8 @@ int main(int argc,char **argv) {
     for (bool combined:{false,true}) for (bool store:{false,true}) for (unsigned i=0;i<3;i++) @autoreleasepool {
         errors+=!resolve(d,lib,i,store,combined);
     }
-    errors+=!mapped(d,lib);
+    errors+=!mapped(d,lib,false);
+    errors+=!mapped(d,lib,true);
     printf("p8 total_errors=%u\n",errors);
     return errors!=0;
  }
