@@ -16658,6 +16658,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.token_id; }
 }
 - (NSUInteger)allocatedSize {
+    if (_placementBytes) return nm_v2_placement_bytes(_backendBox->_dev, _res.token_id);
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0u : (NSUInteger)_res.size_bytes; }
 }
 - (MTLCPUCacheMode)cpuCacheMode {
@@ -20840,14 +20841,15 @@ static void nm_v2_heap_reserve_locked(NMV2Heap *heap, uint64_t start, uint64_t e
                                       (unsigned long long)[self usedSize]];
 }
 - (NSUInteger)size { return (NSUInteger)_res.size_bytes; }
-- (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
+- (NSUInteger)allocatedSize { return _placementBytes ? self.usedSize : (NSUInteger)_res.size_bytes; }
 - (uint64_t)allocationID { return _res.token_id; }
 - (NSUInteger)usedSize {
+    if (_placementBytes) return nm_v2_placement_bytes(_backendBox->_dev, _res.token_id);
     NMV2_LOCK(self) {
         return (NSUInteger)_usedBytes;
     }
 }
-- (NSUInteger)currentAllocatedSize { return (NSUInteger)_res.size_bytes; }
+- (NSUInteger)currentAllocatedSize { return _placementBytes ? self.usedSize : (NSUInteger)_res.size_bytes; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
     const uint64_t effAlign = (alignment > 64 && (alignment & (alignment - 1)) == 0) ? (uint64_t)alignment : 64ULL;
     NMV2_LOCK(self) {

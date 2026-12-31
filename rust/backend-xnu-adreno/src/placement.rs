@@ -280,3 +280,17 @@ mod tests {
         assert_eq!(free, b.free_iova_bytes());
     }
 }
+
+impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+    pub fn placement_bytes(&self, id: u64) -> u64 {
+        let Some(r) = self.placements.get(&id) else {
+            return 0;
+        };
+        let n = if r.heap {
+            r.tiles.len()
+        } else {
+            r.live.values().filter(|b| b.valid).count()
+        };
+        n as u64 * TILE
+    }
+}

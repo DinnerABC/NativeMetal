@@ -80,3 +80,14 @@ pub extern "C" fn nm_v2_placement_update(
         }
     })
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_placement_bytes(dev: *mut NmV2Device, id: u64) -> u64 {
+    let Some(d) = (unsafe { dev.as_ref() }) else {
+        return 0;
+    };
+    d.inner
+        .lock()
+        .map(|g| g.backend.placement_bytes(id))
+        .unwrap_or(0)
+}
