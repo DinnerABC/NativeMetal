@@ -115,9 +115,20 @@ int main(int argc,char **argv) {
     auto buf=[d newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
     auto q2=[d newCommandQueue];
     CHECK(rt && buf && q2);
-    for (int direction : {-1,1}) {
+    md.objectFunctionDescriptor=nil;
+    md.payloadMemoryLength=0;
+    md.meshFunctionDescriptor=function(@"standaloneMesh");
+    auto standalone=[compiler newRenderPipelineStateWithDescriptor:md dynamicLinkingDescriptor:nil
+                                              compilerTaskOptions:nil error:&error];
+    if (!standalone) NSLog(@"standalone mesh pipeline %@",error);
+    CHECK(standalone);
+    for (int variant : {-1,1,2,3}) {
+        bool direct=variant>1;
+        bool culled=variant==3;
+        int direction=direct?0:variant;
         float shift=direction*.5f;
-        auto offsets=[d newBufferWithBytes:&shift length:sizeof(shift) options:MTLResourceStorageModeShared];
+        float control[]={shift,culled?0.f:1.f};
+        auto offsets=[d newBufferWithBytes:control length:sizeof(control) options:MTLResourceStorageModeShared];
         auto args=[d newArgumentTableWithDescriptor:ad error:&error];
         CHECK(offsets && args);
         [args setAddress:offsets.gpuAddress atIndex:0];
@@ -133,10 +144,13 @@ int main(int argc,char **argv) {
         auto arena=[d newCommandAllocator];
         [command beginCommandBufferWithAllocator:arena];
         auto render=[command renderCommandEncoderWithDescriptor:pass];
-        [render setRenderPipelineState:meshPS];
-        [render setArgumentTable:args atStages:MTLRenderStageObject];
+        [render setRenderPipelineState:direct?standalone:meshPS];
+        [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
-        if (direction<0)
+        if (direct)
+            [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:MTLSizeMake(0,0,0)
+                threadsPerMeshThreadgroup:MTLSizeMake(3,1,1)];
+        else if (direction<0)
             [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
         else
             [render drawMeshThreads:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
@@ -161,12 +175,12 @@ int main(int argc,char **argv) {
         unsigned errors=0,red=0;
         for (int y=0;y<64;y++) for (int x=0;x<64;x++) {
             float dx=fabsf((x+.5f)/32.f-1.f-shift);
-            bool covered=dx<(y+.5f)/64.f;
+            bool covered=!culled && dx<(y+.5f)/64.f;
             auto pixel=((uint32_t *)buf.contents)[64*y+x];
             red+=pixel==0xff0000ffu;
             errors+=pixel!=(covered?0xff0000ffu:0xff000000u);
         }
-        printf("object shift=%.1f mesh red=%u pixel_errors=%u/4096\n",shift,red,errors);
+        printf("object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",!direct,shift,culled,red,errors);
         CHECK(errors==0);
     }
     return 0;

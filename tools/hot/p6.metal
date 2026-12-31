@@ -61,3 +61,16 @@ struct Payload {float dx;};
   out.set_primitive_count(1);
 }
 fragment float4 meshSolid() { return float4(1,0,0,1); }
+
+// Independent mesh stage. Three lanes emit an indexed triangle, and the
+// caller can cull it by setting the primitive count to zero.
+[[mesh]] void standaloneMesh(constant float *control [[buffer(0)]],
+                            uint i [[thread_index_in_threadgroup]],
+                            metal::mesh<V,void,3,1,topology::triangle> out) {
+    if (i<3) {
+        float x=i==0 ? -1.f : (i==1 ? 1.f : 0.f);
+        out.set_vertex(i,V{float4(control[0]+x,i==2?1.f:-1.f,0.f,1.f)});
+        out.set_index(i,uchar(i));
+        if (i==0) out.set_primitive_count(control[1]>0.f ? 1u : 0u);
+    }
+}
