@@ -697,7 +697,7 @@ public:
             // The imageblock dispatch metadata follows the buffer addresses
             // and dynamic threadgroup offsets. Non-imageblock kernels keep
             // the original 384-byte constant layout.
-            vb.buffer_size = imageblock_stride_ ? 400u : 384u;
+            vb.buffer_size = placement_enabled() ? 2464u : (imageblock_stride_ ? 400u : 384u);
             vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
@@ -3067,28 +3067,42 @@ private:
         return false;
     }
 
-    // Placement specializations carry the original (unoffset) VA and
-    // residency map in the extended slot-31 UBO. Never issue a load to a
-    // hole, even when the optimizer speculates loads across control flow.
-    bool placement_arg(uint32_t slot) const {
-        return slot < 31 && (opts_.global_addr_buffer_mask & 0x80000000u) &&
-               (opts_.global_addr_buffer_mask & (1u << slot));
+    bool placement_enabled() const {
+        static const bool enabled = [] {
+            const char *v = std::getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        return enabled && opts_.bindless;
     }
-    nir_def *placement_valid(const PointerRef &p, nir_def *addr, nir_def **zero = nullptr) {
-        if (!placement_arg(p.metal_index)) return nullptr;
+    bool placement_arg(uint32_t slot) const {
+        return placement_enabled() && slot < 31 && (entry_.stage != AirStage::Compute ||
+               ((opts_.global_addr_buffer_mask & 0x80000000u) && (opts_.global_addr_buffer_mask & (1u << slot))));
+    }
+    nir_def *placement_info(unsigned byte_offset) {
+        uses_buffer_va_table_ = true;
+        meta_.uses_bindless = true;
         auto *tbl = make_bindless_handle(stage_desc_set(), 31u);
         struct _nir_load_ubo_indices idx{};
         idx.align_mul = 16;
-        idx.range = 912;
-        auto *info = _nir_build_load_ubo(&b_, 4, 32, tbl, nir_imm_int(&b_, 400 + 16*p.metal_index), idx);
-        auto *base = nir_pack_64_2x32(&b_, nir_channels(&b_, info, 3));
-        auto *map = nir_pack_64_2x32(&b_, nir_channels(&b_, info, 12));
-        if (zero) *zero = map;
-        auto *off = nir_ishl_imm(&b_, nir_ushr_imm(&b_, nir_isub(&b_, addr, base), 14), 2);
+        idx.range = 2464;
+        return _nir_build_load_ubo(&b_, 4, 32, tbl, nir_imm_int(&b_, byte_offset), idx);
+    }
+    nir_def *resident_word(nir_def *map, nir_def *page) {
+        auto *off = nir_u2u64(&b_, nir_ishl_imm(&b_, page, 2));
         auto *word = nir_iadd(&b_, nir_iadd_imm(&b_, map, 256), off);
         struct _nir_load_global_indices g{};
         g.align_mul = 4;
         return nir_ine_imm(&b_, _nir_build_load_global(&b_, 1, 32, word, g), 0);
+    }
+    nir_def *placement_valid(const PointerRef &, nir_def *addr, nir_def **zero = nullptr) {
+        if (!placement_enabled()) return nullptr;
+        auto *info = placement_info(400);
+        auto *map = nir_pack_64_2x32(&b_, nir_channels(&b_, info, 12));
+        if (zero) *zero = map;
+        auto *words = nir_unpack_64_2x32(&b_, addr);
+        auto *dense = nir_ine(&b_, nir_channel(&b_, words, 1), nir_channel(&b_, info, 1));
+        auto *page = nir_ushr_imm(&b_, nir_channel(&b_, words, 0), 14);
+        return nir_ior(&b_, dense, resident_word(map, page));
     }
     nir_def *placement_read(const PointerRef &p, nir_def *addr) {
         nir_def *zero = nullptr;
@@ -3602,9 +3616,9 @@ private:
                     }
                 } else {
                     av.ptr.argbuf_name = arg.arg_name;
-                    if (entry_.stage == AirStage::Compute && opts_.bindless &&
-                        arg.location_index < 31u &&
-                        ((opts_.global_addr_buffer_mask & (1u << arg.location_index)) != 0u)) {
+                    if (placement_arg(arg.location_index) ||
+                        (entry_.stage == AirStage::Compute && opts_.bindless && arg.location_index < 31u &&
+                         ((opts_.global_addr_buffer_mask & (1u << arg.location_index)) != 0u))) {
                         PointerRef tmp{};
                         tmp.kind = PtrKind::DeviceBuffer;
                         tmp.metal_index = arg.location_index;
@@ -5648,7 +5662,7 @@ private:
                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
                        : static_cast<enum gl_access_qualifier>(0));
             nir_def *v = nullptr;
-            if (placement_arg(ptr.metal_index) && nc > 1 && eff_align < nc * elem_bytes) {
+            if (placement_enabled() && nc > 1 && eff_align < nc * elem_bytes) {
                 // Packed vectors can straddle a residency boundary.
                 nir_def *lanes[16];
                 for (unsigned k = 0; k < nc; ++k) {
@@ -6269,7 +6283,7 @@ private:
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
-            if (placement_arg(ptr.metal_index) && nc > 1 && eff_align < nc * std::max(1u, bs / 8u)) {
+            if (placement_enabled() && nc > 1 && eff_align < nc * std::max(1u, bs / 8u)) {
                 const uint32_t bytes = std::max(1u, bs / 8u);
                 for (unsigned k = 0; k < nc; ++k) {
                     if (!(wrmask & (1u << k))) continue;

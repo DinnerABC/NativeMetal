@@ -5086,6 +5086,8 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     __weak id _deviceWrapper;
     NmV2Device *_dev;
     NmV2DeviceInfo _devInfo;
+    id<MTLBuffer> _sparseDirectory;
+    uint64_t _sparseBase;
     uint64_t _registryID;
     dispatch_queue_t _completionQueue;
     // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
@@ -16613,6 +16615,45 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     free(tmp);
     return YES;
 }
+
+// Directory entries are addressed by the low 32 bits of a placement VA.
+// The first 256 bytes remain zero and serve guarded loads.
+static NMV2Buffer *nm_sparse_directory(NMV2DeviceState *st) {
+    if (!st || !st->_dev) return nil;
+    @synchronized(st) {
+        if (!st->_sparseDirectory) {
+            st->_sparseBase = nm_v2_placement_window(st->_dev);
+            if (!st->_sparseBase) return nil;
+            id<MTLBuffer> map = [(id<MTLDevice>)(st->_deviceWrapper ?: st->_device) newBufferWithLength:256 + (1u<<20)
+                                                      options:MTLResourceStorageModeShared];
+            if (!map.contents) return nil;
+            memset(map.contents, 0, map.length);
+            st->_sparseDirectory = map;
+        }
+        return (NMV2Buffer *)st->_sparseDirectory;
+    }
+}
+static uint32_t *nm_sparse_flags(NMV2Buffer *b) {
+    return (uint32_t *)b->_placementMap.contents + 64 + ((uint32_t)b->_res.gpu_va >> 14);
+}
+static bool nm_page_live(NMV2Buffer *b, NSUInteger offset) {
+    return !b->_placementMap || nm_sparse_flags(b)[offset >> 14] != 0;
+}
+struct NmSparseBindings {
+    uint64_t base, directory;
+    struct { uint32_t first, logCols, logRows, alpha; } textures[128];
+    void texture(unsigned t, NMV2Texture *tex) {
+        if (!tex || !tex->_parentBuffer || !tex->_parentBuffer->_placementMap ||
+            !tex->_desc.placementSparsePageSize) return;
+        auto fmt = tex->_desc.pixelFormat;
+        auto &v = textures[t];
+        v.first = (uint32_t)tex->_parentBuffer->_res.gpu_va >> 14;
+        v.logCols = __builtin_ctz((unsigned)tex->_desc.width / 256);
+        v.logRows = __builtin_ctz((unsigned)(16384 * tex->_desc.width / tex->_bytesPerRow / 256));
+        v.alpha = fmt == MTLPixelFormatR8Unorm || fmt == MTLPixelFormatRG8Unorm;
+    }
+};
+static_assert(sizeof(NmSparseBindings)==2064);
 
 @implementation NMV2Buffer
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBuffer"; }
@@ -35748,6 +35789,18 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
         range.length > b->_length - range.location) {
         return;
     }
+    if (b->_placementMap) {
+        NSUInteger first = 16384 - (range.location & 16383);
+        if (range.length > first) {
+            for (NSUInteger pos = range.location; pos < NSMaxRange(range); ) {
+                NSUInteger n = MIN(NSMaxRange(range)-pos, 16384-(pos&16383));
+                if (nm_page_live(b,pos)) [self fillBuffer:b range:NSMakeRange(pos,n) pattern4:pattern4];
+                pos += n;
+            }
+            return;
+        }
+        if (!nm_page_live(b,range.location)) return;
+    }
     if (((range.location & 3u) != 0) || ((range.length & 3u) != 0)) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: requires 4-byte aligned range");
@@ -35907,6 +35960,18 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         range.length > b->_length - range.location) {
         return;
     }
+    if (b->_placementMap) {
+        NSUInteger first = 16384 - (range.location & 16383);
+        if (range.length > first) {
+            for (NSUInteger pos = range.location; pos < NSMaxRange(range); ) {
+                NSUInteger n = MIN(NSMaxRange(range)-pos, 16384-(pos&16383));
+                if (nm_page_live(b,pos)) [self fillBuffer:b range:NSMakeRange(pos,n) value:value];
+                pos += n;
+            }
+            return;
+        }
+        if (!nm_page_live(b,range.location)) return;
+    }
     [_cmdBuf->_retainedObjects addObject:b];
 
     // v228: Pure GPU fillBuffer for ALL byte alignments (4B-aligned uses CP_MEM_WRITE / A2D 32b;
@@ -35973,6 +36038,23 @@ static void nm4_copy_validated_buffers(__unsafe_unretained NMV2CommandBuffer *cb
     if (sourceOffset > s->_length || size > s->_length - sourceOffset ||
         destinationOffset > d->_length || size > d->_length - destinationOffset) {
         return;
+    }
+    if (s->_placementMap || d->_placementMap) {
+        // No physical access or tracking record may straddle an unmapped page.
+        NSUInteger done = 0;
+        while (done < size) {
+            NSUInteger src = sourceOffset + done, dst = destinationOffset + done;
+            NSUInteger n = size - done;
+            if (s->_placementMap) n = MIN(n, 16384 - (src & 16383));
+            if (d->_placementMap) n = MIN(n, 16384 - (dst & 16383));
+            if (nm_page_live(d,dst)) {
+                if (!nm_page_live(s,src)) [self fillBuffer:d range:NSMakeRange(dst,n) value:0];
+                else if (n == size) break;
+                else [self copyFromBuffer:s sourceOffset:src toBuffer:d destinationOffset:dst size:n];
+            }
+            done += n;
+        }
+        if (done == size) return;
     }
     if ((((uint64_t)sourceOffset | (uint64_t)destinationOffset | (uint64_t)size) & 3ULL) != 0ULL) {
         // v228: Non-overlapping unaligned buffer copies execute directly on Adreno 750 A2D
@@ -40320,17 +40402,19 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                 uint64_t slotVAs[32];
                 uint32_t dynTgBases[32];
                 uint32_t imageblock[4];
-                uint64_t placement[32][2];
+                NmSparseBindings sparse;
             } vaTable = {};
-            static_assert(offsetof(decltype(vaTable),imageblock)==384);
-            static_assert(offsetof(decltype(vaTable),placement)==400);
-            const uint32_t tableBytes = sparseMask ? sizeof(vaTable) : (_pipeline->_imageblockSampleBytes ? 400u : 384u);
-            for (uint32_t m = sparseMask; m; m &= m-1) {
-                unsigned slot = __builtin_ctz(m);
-                auto *b = _boundBuffers[slot];
-                auto *map = b->_placementMap;
-                vaTable.placement[slot][0] = b->_res.gpu_va;
-                vaTable.placement[slot][1] = map->_res.gpu_va;
+            static_assert(offsetof(decltype(vaTable), sparse)==400);
+            const uint32_t tableBytes = nm_placement_enabled() ? sizeof(vaTable) : (_pipeline->_imageblockSampleBytes ? 400u : 384u);
+            if (nm_placement_enabled()) {
+                auto *st = nm_v2_cb_device_state(_cmdBuf);
+                auto *map = nm_sparse_directory(st);
+                if (!map) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"sparse directory allocation failed"); return; }
+                vaTable.sparse.base = st->_sparseBase;
+                vaTable.sparse.directory = map->_res.gpu_va;
+                for (unsigned t=0;t<128;t++)
+                    if (((t<64 ? activeTexLo : activeTexHi) >> (t&63)) & 1)
+                        vaTable.sparse.texture(t, _boundTextures[t]);
                 pushRef(map->_res, 0u);
                 nm_v2_cb_retain_fast(_cmdBuf, map);
             }
@@ -42789,26 +42873,40 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
                 }
                 struct {
                     uint64_t slotVAs[32];
-                    uint32_t dynTgBases[32];
+                    uint32_t dynTgBases[32], padding[4];
+                    NmSparseBindings sparse;
                 } vaTable = {};
-                static_assert(sizeof(vaTable) == 384u);
+                static_assert(offsetof(decltype(vaTable), sparse)==400);
+                const uint32_t tableBytes = nm_placement_enabled() ? sizeof(vaTable) : 384u;
+                if (nm_placement_enabled()) {
+                    auto *st = nm_v2_cb_device_state(_cmdBuf);
+                    auto *map = nm_sparse_directory(st);
+                    if (!map) return NO;
+                    vaTable.sparse.base = st->_sparseBase;
+                    vaTable.sparse.directory = map->_res.gpu_va;
+                    for (unsigned t=0;t<128;t++)
+                        if (((t<64 ? activeTexMaskLo : activeTexMaskHi) >> (t&63)) & 1)
+                            vaTable.sparse.texture(t, (texs && texs[t]) ? texs[t] : (fallbackTexs ? fallbackTexs[t] : nil));
+                    pushRef(map->_res, 0u);
+                    nm_v2_cb_retain_fast(_cmdBuf, map);
+                }
                 memcpy(vaTable.slotVAs, slotVAs, sizeof(slotVAs));
                 uint64_t vaOff = 0ULL;
                 NMV2TransientBO *vaBo = [_cmdBuf _allocDataArenaSlice:&vaTable
-                                                              byteLen:sizeof(vaTable)
-                                                           allocBytes:sizeof(vaTable)
+                                                              byteLen:tableBytes
+                                                           allocBytes:tableBytes
                                                             outOffset:&vaOff];
                 if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL) {
                     vaOff = 0ULL;
                     vaBo = nm_v2_alloc_pooled_staging_bo_state(
-                        nm_v2_cb_device_state(_cmdBuf), &vaTable, sizeof(vaTable), sizeof(vaTable), YES);
+                        nm_v2_cb_device_state(_cmdBuf), &vaTable, tableBytes, tableBytes, YES);
                     if (vaBo) nm_v2_cb_retain_fast(_cmdBuf, vaBo);
                 }
                 if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL) {
                     [self _recordError:NM_V2_ERR_BACKEND message:@"graphics buffer VA table staging BO alloc failed"];
                     return NO;
                 }
-                if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va + vaOff, sizeof(vaTable),
+                if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va + vaOff, tableBytes,
                                                 slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
                     [self _recordError:NM_V2_ERR_BACKEND message:@"graphics buffer VA table UBO descriptor pack failed"];
                     return NO;
@@ -47192,17 +47290,11 @@ static NSUInteger nm_q2_texture_count(bool owners);
         (options & MTLResourceStorageModeMask) != MTLResourceStorageModePrivate) return nil;
     NMV2Buffer *buf = [[NMV2Buffer alloc] init];
     if (!buf || nm_v2_placement_alloc(st->_dev, 0, length, page, &buf->_res)) return nil;
-    // A zero-filled 256-byte read target followed by one residency word per 16 KiB.
-    NSUInteger bytes = 256 + length / 4096;
-    NMV2Buffer *map = (NMV2Buffer *)[self newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-    if (!map || !map.contents) {
-        nm_v2_resource_destroy(st->_dev, buf->_res.token_id, buf->_res.token_generation,
-                               buf->_res.token_kind, buf->_res.token_flags);
-        buf->_res = {};
-        return nil;
-    }
-    memset(map.contents, 0, bytes);
-    buf->_placementMap = map;
+    buf->_device = (id<MTLDevice>)self;
+    buf->_backendBox = st->_backendBox;
+    buf->_placementMap = nm_sparse_directory(st);
+    if (!buf->_placementMap) return nil;
+    memset(nm_sparse_flags(buf), 0, length / 4096);
     buf->_placementBytes = page;
     buf->_device = (id<MTLDevice>)self;
     buf->_backendBox = st->_backendBox;

@@ -550,6 +550,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     iova_alloc: IovaAllocator,
     last_faults: u64,
     last_suspends: u64,
+    placement_window: Option<(u64, IovaAllocator)>,
     placements: BTreeMap<u64, placement::Range>,
     bos: metal_plan::FxHashMap<u64, XnuBo>,
     /// Compact set of currently live imported BO token IDs (IOSurface / HostImport), allowing
@@ -743,6 +744,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             iova_alloc,
             last_faults: st.faults,
             last_suspends: st.suspends,
+            placement_window: None,
             placements: BTreeMap::new(),
             bos: metal_plan::FxHashMap::default(),
             imported_ids: metal_plan::FxHashSet::default(),
@@ -2106,7 +2108,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn free_iova_bytes(&self) -> u64 {
-        self.iova_alloc.free_bytes()
+        self.iova_alloc.free_bytes() + self.placement_window.as_ref().map_or(0, |(_, w)| w.free_bytes())
     }
 
     /// Stepped rollback helper: unmaps CPU view -> `BO_CPU_UNMAP` -> `BO_FREE` in strict order,

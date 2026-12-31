@@ -4211,7 +4211,7 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
                   batch:(const std::vector<std::array<uint64_t,4>> &)batch {
     auto *dev = b->_backendBox->_dev;
     auto *map = b->_placementMap;
-    auto *flags = (uint32_t *)map.contents + 64;
+    auto *flags = nm_sparse_flags(b);
     int rc = nm_v2_placement_update(dev, &b->_res, source,
         reinterpret_cast<const uint64_t (*)[4]>(batch.data()), batch.size(), flags, b->_length / 16384);
     auto &r = map->_res;

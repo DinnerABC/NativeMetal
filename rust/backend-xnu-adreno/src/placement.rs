@@ -52,6 +52,17 @@ impl Drop for Range {
 }
 
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+    // A disjoint aligned aperture lets indirect GPU addresses select the
+    // residency directory without relying on the originating Metal slot.
+    pub fn placement_window(&mut self) -> Result<u64, Error> {
+        if let Some((base, _)) = &self.placement_window {
+            return Ok(*base);
+        }
+        let size = 1u64 << 32;
+        let base = self.alloc_iova(size, size)?;
+        self.placement_window = Some((base, IovaAllocator::new(base, size)?));
+        Ok(base)
+    }
     pub fn placement_alloc(
         &mut self,
         heap: bool,
@@ -61,7 +72,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if !matches!(page, 16384 | 65536 | 262144) || bytes == 0 || bytes % page != 0 {
             return Err(INVALID);
         }
-        let va = self.alloc_iova(bytes, page)?;
+        let va = if heap {
+            self.alloc_iova(bytes, page)?
+        } else {
+            self.placement_window()?;
+            self.placement_window
+                .as_mut()
+                .unwrap()
+                .1
+                .alloc(bytes, page)?
+        };
         let id = self.next_token_id;
         self.next_token_id += 1;
         let token = NmResourceToken {
@@ -149,9 +169,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         while let Some(&i) = self.placements[&t.id].live.keys().next() {
             self.detach(t.id, i)?;
         }
-        self.placements.remove(&t.id);
+        let heap = self.placements.remove(&t.id).unwrap().heap;
         let b = self.bos.remove(&t.id).unwrap();
-        self.iova_alloc.free(b.iova, b.size_bytes);
+        if heap {
+            self.iova_alloc.free(b.iova, b.size_bytes);
+        } else {
+            self.placement_window
+                .as_mut()
+                .unwrap()
+                .1
+                .free(b.iova, b.size_bytes);
+        }
         Ok(())
     }
     fn bind_tile(&mut self, id: u64, i: u64, tile: Arc<Tile>) -> Result<(), Error> {

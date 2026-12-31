@@ -99,3 +99,12 @@ pub extern "C" fn nm_v2_placement_bytes(dev: *mut NmV2Device, id: u64) -> u64 {
         .map(|g| g.backend.placement_bytes(id))
         .unwrap_or(0)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_placement_window(dev: *mut NmV2Device) -> u64 {
+    let Some(d) = (unsafe { dev.as_ref() }) else {
+        return 0;
+    };
+    let Ok(mut g) = d.inner.lock() else { return 0 };
+    g.backend.placement_window().unwrap_or(0)
+}
