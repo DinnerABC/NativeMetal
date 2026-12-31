@@ -142,7 +142,12 @@ int main(int argc,char **argv) {
             [render drawMeshThreads:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
         [render endEncoding]; [command endCommandBuffer];
         failure=nil;
-        [q commit:&command count:1 options:opts];
+        // The framework consumes the feedback dispatch when it runs.
+        auto options=[MTL4CommitOptions new];
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            failure=f.error; dispatch_semaphore_signal(done);
+        }];
+        [q commit:&command count:1 options:options];
         CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
         if (failure) NSLog(@"mesh dispatch %@",failure);
         CHECK(!failure);
