@@ -122,7 +122,22 @@ int main(int argc,char **argv) {
                                               compilerTaskOptions:nil error:&error];
     if (!standalone) NSLog(@"standalone mesh pipeline %@",error);
     CHECK(standalone);
-    for (int variant : {-1,1,2,3}) {
+    md.meshFunctionDescriptor=function(@"gridDirect");
+    md.maxTotalThreadgroupsPerMeshGrid=8;
+    auto gridDirect=[compiler newRenderPipelineStateWithDescriptor:md dynamicLinkingDescriptor:nil
+                                              compilerTaskOptions:nil error:&error];
+    if (!gridDirect) NSLog(@"direct grid %@",error);
+    CHECK(gridDirect);
+    md.objectFunctionDescriptor=function(@"gridObject");
+    md.meshFunctionDescriptor=function(@"gridMesh");
+    md.fragmentFunctionDescriptor=function(@"gridColor");
+    md.payloadMemoryLength=16;
+    md.maxTotalThreadgroupsPerMeshGrid=2;
+    auto gridPS=[compiler newRenderPipelineStateWithDescriptor:md dynamicLinkingDescriptor:nil
+                                              compilerTaskOptions:nil error:&error];
+    if (!gridPS) NSLog(@"grid pipeline %@",error);
+    CHECK(gridPS);
+    for (int variant : {-1,1,2,3,4,5}) {
         bool direct=variant>1;
         bool culled=variant==3;
         int direction=direct?0:variant;
@@ -144,10 +159,16 @@ int main(int argc,char **argv) {
         auto arena=[d newCommandAllocator];
         [command beginCommandBufferWithAllocator:arena];
         auto render=[command renderCommandEncoderWithDescriptor:pass];
-        [render setRenderPipelineState:direct?standalone:meshPS];
+        [render setRenderPipelineState:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
         [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
-        if (direct)
+        if (variant==5)
+            [render drawMeshThreads:MTLSizeMake(2,2,1) threadsPerObjectThreadgroup:one
+                threadsPerMeshThreadgroup:MTLSizeMake(4,1,1)];
+        else if (variant==4)
+            [render drawMeshThreadgroups:MTLSizeMake(2,2,2) threadsPerObjectThreadgroup:one
+                threadsPerMeshThreadgroup:one];
+        else if (direct)
             [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:MTLSizeMake(0,0,0)
                 threadsPerMeshThreadgroup:MTLSizeMake(3,1,1)];
         else if (direction<0)
@@ -178,9 +199,12 @@ int main(int argc,char **argv) {
             bool covered=!culled && dx<(y+.5f)/64.f;
             auto pixel=((uint32_t *)buf.contents)[64*y+x];
             red+=pixel==0xff0000ffu;
-            errors+=pixel!=(covered?0xff0000ffu:0xff000000u);
+            uint32_t ref=covered?0xff0000ffu:0xff000000u;
+            if (variant==4) ref=0xff000000u|(((x/32)^(y/16)^(y/32))&1)*255;
+            if (variant==5) ref=0xff000000u|((x/32)^((x/16)&1))*255|((y/16)&1)*0xff00|(y/32)*0xff0000;
+            if (pixel!=ref && errors++<3) printf("variant=%d (%d,%d) got=%08x ref=%08x\n",variant,x,y,pixel,ref);
         }
-        printf("object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",!direct,shift,culled,red,errors);
+        printf("variant=%d object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",variant,!direct || variant==5,shift,culled,red,errors);
         CHECK(errors==0);
     }
     return 0;

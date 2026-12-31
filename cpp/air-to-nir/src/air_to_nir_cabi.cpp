@@ -783,6 +783,43 @@ void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
     std::free(funcs);
 }
 
+NmAirStatus nm_air_mesh_layout(const uint8_t *metallib_bytes, size_t metallib_size,
+                               const char *function_name, NmMeshLayout *layout) {
+    if (!metallib_bytes || !function_name || !layout) return NM_AIR_ERR_INVALID_ARGUMENT;
+    const uint8_t *bc_ptr = nullptr;
+    size_t bc_size = 0;
+    nm::air::MtlbArchive arc;
+    std::string err;
+
+    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
+        const nm::air::MtlbFunctionEntry *fe = nullptr;
+        if (function_name && function_name[0] != '\0') {
+            fe = arc.find_function(function_name);
+        } else if (arc.functions.size() == 1) {
+            fe = &arc.functions[0];
+        }
+        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
+            return NM_AIR_ERR_INVALID_BITCODE;
+        }
+        bc_ptr = fe->bitcode_ptr;
+        bc_size = fe->bitcode_size;
+    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+        return NM_AIR_ERR_INVALID_MTLB;
+    }
+
+    nm::air::AirModule mod;
+    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err) ||
+        !nm::air::parse_air_metadata(mod, err)) return NM_AIR_ERR_INVALID_BITCODE;
+    for (const auto &ep : mod.entries) {
+        if (ep.func_name == function_name && ep.mesh.stride) {
+            *layout = ep.mesh;
+            return NM_AIR_OK;
+        }
+    }
+    return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+}
+
 NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,

@@ -74,3 +74,46 @@ fragment float4 meshSolid() { return float4(1,0,0,1); }
         if (i==0) out.set_primitive_count(control[1]>0.f ? 1u : 0u);
     }
 }
+
+struct GridVertex {
+    float4 pos [[position]];
+    float2 uv;
+    half3 tint;
+    uint mask [[flat]];
+};
+[[object]] void gridObject(object_data Payload &payload [[payload]], mesh_grid_properties grid,
+                           uint3 g [[threadgroup_position_in_grid]]) {
+    payload.dx=float(g.x+2*g.y);
+    grid.set_threadgroups_per_grid(uint3(2,1,1));
+}
+[[mesh]] void gridMesh(const object_data Payload &payload [[payload]],
+                       metal::mesh<GridVertex,void,4,2,topology::triangle> out,
+                       uint3 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    uint row=uint(payload.dx);
+    float2 uv=float2(i&1,i>>1);
+    float2 xy=float2(g.x,row)+uv;
+    out.set_vertex(i,GridVertex{float4(xy.x-1,1-xy.y*.5f,0,1),uv,
+        half3(half(g.x),half(row&1),0),row>>1});
+    out.set_index(i,uchar(i==3?2:i));
+    if (i==0) {
+        out.set_index(4,1); out.set_index(5,3);
+        out.set_primitive_count(2);
+    }
+}
+fragment float4 gridColor(GridVertex v [[stage_in]]) {
+    return float4(v.uv.x>.5f ? 1.f-float(v.tint.x) : float(v.tint.x),float(v.tint.y),float(v.mask),1);
+}
+
+// Only odd checkerboard cells survive. All three group coordinates
+// participate in the record address and in the reference image.
+[[mesh]] void gridDirect(uint3 g [[threadgroup_position_in_grid]],
+                         metal::mesh<V,void,4,2,topology::triangle> out) {
+    float x=float(g.x)-1.f, y=1.f-.5f*float(g.y+2*g.z);
+    out.set_vertex(0,V{float4(x,y,0,1)});
+    out.set_vertex(1,V{float4(x+1,y,0,1)});
+    out.set_vertex(2,V{float4(x,y-.5f,0,1)});
+    out.set_vertex(3,V{float4(x+1,y-.5f,0,1)});
+    out.set_index(0,0); out.set_index(1,1); out.set_index(2,2);
+    out.set_index(3,2); out.set_index(4,1); out.set_index(5,3);
+    out.set_primitive_count(((g.x+g.y+g.z)&1)*2);
+}

@@ -480,6 +480,9 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                            uint32_t *out_count);
 void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
 
+#include "mesh_layout.h"
+NmAirStatus nm_air_mesh_layout(const uint8_t *bytes, size_t size, const char *name, NmMeshLayout *layout);
+
 /* Fast metadata-only query of a function's !air.function_constants (index, name, encoded scalar/vector
  * type via NM_AIR_FC_MAKE_TYPE, required). Accepts MTLB/FAT-MTLB or raw/wrapped AIR bitcode. */
 NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,

@@ -681,7 +681,7 @@ struct NMV2MTL4RenderSavedState {
     id<MTLComputePipelineState> _objectKernel, _meshKernel;
     id<MTLRenderPipelineState> _raster;
     MTLSize _objectSize, _meshSize;
-    NSUInteger _objectLimit, _meshLimit;
+    NSUInteger _objectLimit, _meshLimit, _stride, _indices, _children;
 }
 @end
 @implementation NMV2MeshPipeline
@@ -1860,22 +1860,31 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
              (t.width==req.width && t.height==req.height && t.depth==req.depth));
     };
     auto tex=_origRpd.colorAttachments[0].texture;
-    if (!p || _ended || grid.width!=1 || grid.height!=1 || grid.depth!=1 ||
+    if (!p || _ended || grid.width>65535/grid.height/grid.depth ||
         !tex || tex.storageMode==MTLStorageModeMemoryless || tex.sampleCount!=1 ||
         _origRpd.depthAttachment.texture || _origRpd.stencilAttachment.texture ||
         _origRpd.rasterizationRateMap || _origRpd.renderTargetArrayLength>1 ||
         !valid(meshSize,p->_meshSize,p->_meshLimit) ||
         (p->_objectKernel && !valid(objectSize,p->_objectSize,p->_objectLimit))) {
-        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Invalid single-group mesh dispatch");
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Invalid mesh dispatch or attachment");
         return;
     }
-    auto payload=[_device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
-    auto gridArgs=[_device newBufferWithLength:16 options:MTLResourceStorageModeShared];
-    auto record=[_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    NSUInteger groups=grid.width*grid.height*grid.depth;
+    NSUInteger records=groups*p->_children;
+    if (records>(64u<<20)/p->_stride || (p->_objectKernel && groups>256)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Mesh scratch budget exceeded");
+        return;
+    }
+    auto payload=[_device newBufferWithLength:p->_objectKernel?groups*16384:16384 options:MTLResourceStorageModeShared];
+    auto gridArgs=[_device newBufferWithLength:p->_objectKernel?groups*16:16 options:MTLResourceStorageModeShared];
+    auto record=[_device newBufferWithLength:records*p->_stride options:MTLResourceStorageModeShared];
     if (!payload || !gridArgs || !record || !nm_v2_mtl4_ensure_render_enc(self)) {
         nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_BACKEND,@"Mesh storage or pass allocation failed");
         return;
     }
+    // Undispatched child slots must emit no triangles, including on BO reuse.
+    memset(record.contents,0,record.length);
+    memset(gridArgs.contents,0,gridArgs.length);
     [self _splitRenderPass];
     auto ce=[_underlyingCB computeCommandEncoder];
     if (!ce) {
@@ -1894,17 +1903,21 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     [ce setComputePipelineState:p->_meshKernel];
     NMV2MTL4StageCache cache{};
     if (_mt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_mt,&cache);
-    [ce setBuffer:payload offset:0 atIndex:14];
-    [ce setBuffer:record offset:0 atIndex:15];
-    if (p->_objectKernel)
-        [ce dispatchThreadgroupsWithIndirectBuffer:gridArgs indirectBufferOffset:0 threadsPerThreadgroup:meshSize];
-    else
+    if (p->_objectKernel) {
+        for (NSUInteger g=0;g<groups;g++) {
+            [ce setBuffer:payload offset:g*16384 atIndex:14];
+            [ce setBuffer:record offset:g*p->_children*p->_stride atIndex:15];
+            [ce dispatchThreadgroupsWithIndirectBuffer:gridArgs indirectBufferOffset:g*16 threadsPerThreadgroup:meshSize];
+        }
+    } else {
+        [ce setBuffer:record offset:0 atIndex:15];
         [ce dispatchThreadgroups:grid threadsPerThreadgroup:meshSize];
+    }
     [ce endEncoding];
     nm_v2_mtl4_flush_render_tables(self);
     [_enc setRenderPipelineState:p->_raster];
     [_enc setVertexBuffer:record offset:0 atIndex:0];
-    [_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:records*p->_indices];
     _vCache->reset();
 }
 - (void)drawMeshThreads:(MTLSize)threads
@@ -1912,11 +1925,11 @@ threadsPerObjectThreadgroup:(MTLSize)os
 threadsPerMeshThreadgroup:(MTLSize)ms {
     if (!threads.width || !threads.height || !threads.depth) return;
     auto size=_meshPipeline && _meshPipeline->_objectKernel ? os : ms;
-    if (threads.width!=size.width || threads.height!=size.height || threads.depth!=size.depth) {
-        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Expected one complete mesh workgroup");
+    if (!size.width || !size.height || !size.depth || threads.width%size.width || threads.height%size.height || threads.depth%size.depth) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Expected complete mesh workgroups");
         return;
     }
-    [self drawMeshThreadgroups:MTLSizeMake(1,1,1) threadsPerObjectThreadgroup:os threadsPerMeshThreadgroup:ms];
+    [self drawMeshThreadgroups:MTLSizeMake(threads.width/size.width,threads.height/size.height,threads.depth/size.depth) threadsPerObjectThreadgroup:os threadsPerMeshThreadgroup:ms];
 }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                    threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
@@ -4484,12 +4497,13 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                       error:(NSError **)error {
     if ([descriptor isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) {
+#if NM_V2_HAS_AIR_COMPILER
         auto m=(MTL4MeshRenderPipelineDescriptor *)descriptor;
         if (dynamicLinkingDescriptor || !m.isRasterizationEnabled || m.rasterSampleCount>1 ||
-            m.payloadMemoryLength>16384 || m.maxTotalThreadgroupsPerMeshGrid>1 ||
+            m.payloadMemoryLength>16384 || m.maxTotalThreadgroupsPerMeshGrid>NM_MESH_CHILDREN ||
             m.maxVertexAmplificationCount>1 || m.colorAttachments[0].blendingState==MTL4BlendStateEnabled ||
             m.colorAttachments[0].pixelFormat==MTLPixelFormatInvalid) {
-            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Expected single-group triangle mesh without linking or blending");
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported mesh pipeline configuration");
             return nil;
         }
         for (NSUInteger i=1;i<8;i++) if (m.colorAttachments[i].pixelFormat!=MTLPixelFormatInvalid) {
@@ -4508,6 +4522,13 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
             if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Invalid mesh function stages or devices");
             return nil;
         }
+        NmMeshLayout layout{};
+        auto fn=(NMV2Function *)mesh;
+        if (nm_air_mesh_layout((const uint8_t *)fn->_metallibData.bytes,fn->_metallibData.length,
+                               fn.name.UTF8String,&layout)!=NM_AIR_OK) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported mesh output layout");
+            return nil;
+        }
         auto p=[[NMV2MeshPipeline alloc] init];
         p->_device=_device;
         p->_meshKernel=[_device newComputePipelineStateWithFunction:mesh error:error];
@@ -4524,16 +4545,38 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
             p->_objectLimit=std::min(p->_objectLimit,m.maxTotalThreadsPerObjectThreadgroup);
         if (m.maxTotalThreadsPerMeshThreadgroup)
             p->_meshLimit=std::min(p->_meshLimit,m.maxTotalThreadsPerMeshThreadgroup);
-        static const char source[]=R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-struct NMOutput { float4 positions[3]; uint indices[3]; uint count; };
-vertex float4 nm_mesh_pull(uint i [[vertex_id]], device const NMOutput &record [[buffer(0)]]) {
-    uint idx=record.indices[i];
-    return record.count==1 && idx<3 ? record.positions[idx] : float4(0,0,0,1);
-}
-)MSL";
-        auto lib=[_device newLibraryWithSource:@(source) options:nil error:error];
+        p->_stride=layout.stride;
+        p->_indices=layout.primitives*3;
+        p->_children=obj?NM_MESH_CHILDREN:1;
+        // Preserve generated varying names and explicit user semantics.
+        // Only identifiers and numeric types validated by the AIR reader
+        // can enter this source. Each slot holds four zero-extended words.
+        auto source=[NSMutableString stringWithString:
+            @"#include <metal_stdlib>\nusing namespace metal;\nstruct NMOut {float4 nm_position [[position]];"];
+        for (unsigned i=0;i<layout.attributes;i++) {
+            const auto &a=layout.fields[i];
+            [source appendFormat:@"%s %s",a.type,a.name];
+            if (*a.user) [source appendFormat:@" [[user(%s)]]",a.user];
+            [source appendString:@";"];
+        }
+        [source appendFormat:@"}; vertex NMOut nm_mesh_pull(uint i [[vertex_id]],device const uint *r [[buffer(0)]]) {"
+            "uint base=i/%uu*%uu, k=i%%%uu, idx=r[base+1+k];"
+            "bool live=k/3<r[base] && idx<%uu;"
+            "uint v=base+%uu+min(idx,%uu)*4; NMOut o;"
+            "o.nm_position=live?as_type<float4>(uint4(r[v],r[v+1],r[v+2],r[v+3])):float4(0,0,0,1);",
+            layout.primitives*3,layout.stride/4,layout.primitives*3,layout.vertices,
+            layout.position_offset/4,layout.vertices-1];
+        for (unsigned i=0;i<layout.attributes;i++) {
+            const auto &a=layout.fields[i];
+            [source appendFormat:@"o.%s=as_type<%s>(%s",a.name,a.type,a.bits==16?"ushort":"uint"];
+            if (a.lanes>1) [source appendFormat:@"%u",a.lanes];
+            [source appendString:@"("];
+            for (unsigned c=0;c<a.lanes;c++)
+                [source appendFormat:@"%sr[v+%u]",c?",":"",4*layout.vertices*(i+1)+c];
+            [source appendString:@"));"];
+        }
+        [source appendString:@"return o;}"];
+        auto lib=[_device newLibraryWithSource:source options:nil error:error];
         if (!lib) return nil;
         auto render=[MTLRenderPipelineDescriptor new];
         render.vertexFunction=[lib newFunctionWithName:@"nm_mesh_pull"];
@@ -4543,6 +4586,10 @@ vertex float4 nm_mesh_pull(uint i [[vertex_id]], device const NMOutput &record [
         p->_raster=[_device newRenderPipelineStateWithDescriptor:render error:error];
         if (!p->_raster) return nil;
         return p;
+#else
+        if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Mesh requires the AIR compiler");
+        return nil;
+#endif
     }
     if ([descriptor isKindOfClass:[MTL4TileRenderPipelineDescriptor class]]) {
         auto tile=(MTL4TileRenderPipelineDescriptor *)descriptor;

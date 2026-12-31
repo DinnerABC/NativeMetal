@@ -463,6 +463,66 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
     return out;
 }
 
+bool parse_mesh_layout(const AirModule &mod, const AirMetadata &arg, NmMeshLayout &layout) {
+    if (arg.operands.size()<3) return false;
+    auto info=get_md(mod,arg.operands[2]);
+    std::string key;
+    uint64_t vertices, primitives;
+    if (!info || info->operands.size()!=6 ||
+        !md_is_string(mod,info->operands[0],key) || key!="air.mesh_type_info" ||
+        !md_is_uint(mod,info->operands[3],vertices) || !vertices || vertices>256 ||
+        !md_is_uint(mod,info->operands[4],primitives) || !primitives || primitives>256 ||
+        !md_is_string(mod,info->operands[5],key) || key!="air.triangle") return false;
+    auto fields=get_md(mod,info->operands[1]);
+    auto perPrimitive=get_md(mod,info->operands[2]);
+    if (!fields || !perPrimitive || !perPrimitive->operands.empty()) return false;
+    bool position=false;
+    auto identifier=[](const std::string &s) {
+        return !s.empty() && s.size()<96 && !(s[0]>='0' && s[0]<='9') &&
+            s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")==std::string::npos;
+    };
+    for (auto id:fields->operands) {
+        auto field=get_md(mod,id);
+        if (!field || field->operands.empty()) return false;
+        auto &ops=field->operands;
+        if (!md_is_string(mod,ops[0],key)) return false;
+        std::string type,name,semantic;
+        if (key=="air.position") {
+            if (position || ops.size()<3 || !md_is_string(mod,ops[2],type) || type!="float4") return false;
+            position=true;
+            continue;
+        }
+        uint64_t slot;
+        if (key!="air.mesh_vertex_data" || ops.size()!=7 ||
+            !md_is_uint(mod,ops[1],slot) || slot!=layout.attributes || slot>=NM_MESH_ATTRIBUTES ||
+            !md_is_string(mod,ops[2],semantic) || !md_is_string(mod,ops[4],type) ||
+            !md_is_string(mod,ops[6],name) || !identifier(name) || type.empty()) return false;
+        auto &a=layout.fields[layout.attributes++];
+        a.lanes=1;
+        auto base=type;
+        if (base.back()>='2' && base.back()<='4') {
+            a.lanes=base.back()-'0';
+            base.pop_back();
+        }
+        if (base=="half" || base=="short" || base=="ushort") a.bits=16;
+        else if (base=="float" || base=="int" || base=="uint") a.bits=32;
+        else return false;
+        if (semantic.rfind("generated(",0)!=0) {
+            if (semantic.rfind("user(",0)!=0 || semantic.back()!=')') return false;
+            auto user=semantic.substr(5,semantic.size()-6);
+            if (!identifier(user)) return false;
+            std::memcpy(a.user,user.c_str(),user.size()+1);
+        }
+        std::memcpy(a.type,type.c_str(),type.size()+1);
+        std::memcpy(a.name,name.c_str(),name.size()+1);
+    }
+    layout.vertices=vertices;
+    layout.primitives=primitives;
+    layout.position_offset=(4+12*primitives+15)&~15u;
+    layout.stride=(layout.position_offset+16*vertices*(1+layout.attributes)+255)&~255u;
+    return position;
+}
+
 void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage stage) {
     auto it = mod.named_metadata.find(named_key);
     if (it == mod.named_metadata.end()) return;
@@ -498,6 +558,8 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     const AirMetadata *im = get_md(mod, iid);
                     if (im && im->kind == MdKind::Node) {
                         ep.inputs.push_back(parse_arg_node(mod, *im));
+                        if (named_key=="air.mesh" && ep.inputs.back().type_name.rfind("mesh<",0)==0 &&
+                            !parse_mesh_layout(mod,*im,ep.mesh)) ep.mesh={};
                     }
                 }
             }
@@ -525,11 +587,12 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 }
             }
         }
-        // One object/mesh workgroup. Preserve the public MTLB function
+        // Preserve the public MTLB function
         // types, but bind the inter-stage data as internal compute SSBOs.
         if (named_key=="air.mesh" || named_key=="air.object") {
             bool mesh=named_key=="air.mesh";
-            bool valid=ep.outputs.empty();
+            ep.object_stage=!mesh;
+            bool valid=ep.outputs.empty() && (!mesh || ep.mesh.stride);
             for (auto &arg:ep.inputs) {
                 bool payload=arg.intersection_semantic=="air.payload";
                 bool result=arg.type_name=="mesh_grid_properties" || arg.type_name.rfind("mesh<",0)==0;
@@ -539,8 +602,6 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     continue;
                 }
                 if (payload && (!arg.type_size || arg.type_size>16384)) valid=false;
-                if (result && mesh && arg.type_name.find(", void, 3, 1, triangle>")==std::string::npos)
-                    valid=false;
                 arg.kind=AirArgKind::Buffer;
                 arg.address_space=1;
                 arg.access=payload && mesh ? 1u : 2u;

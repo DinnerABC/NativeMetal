@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include "mesh_layout.h"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -345,6 +346,8 @@ struct AirInlineSamplerMeta {
 };
 
 struct AirEntryPointMeta {
+    bool object_stage = false;
+    NmMeshLayout mesh{};
     AirStage stage = AirStage::Unknown;
     uint32_t func_val_id = 0;
     std::string func_name;

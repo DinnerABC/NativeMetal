@@ -3596,6 +3596,19 @@ private:
                     mark_compact_slot_used(arg.location_index);
                     record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
                 }
+                // Object dispatches share one allocation. Each child dispatch
+                // rebinds its own payload and record range at the encoder.
+                if ((entry_.object_stage && arg.location_index>=14) ||
+                    (entry_.mesh.stride && arg.location_index==15)) {
+                    auto id=nir_load_workgroup_id(&b_);
+                    auto dims=nir_load_num_workgroups(&b_);
+                    auto row=nir_iadd(&b_,nir_channel(&b_,id,1),
+                        nir_imul(&b_,nir_channel(&b_,id,2),nir_channel(&b_,dims,1)));
+                    auto group=nir_iadd(&b_,nir_channel(&b_,id,0),
+                        nir_imul(&b_,row,nir_channel(&b_,dims,0)));
+                    auto stride=entry_.object_stage ? (arg.location_index==14 ? 16384u : 16u) : entry_.mesh.stride;
+                    av.ptr.byte_offset=nir_imul_imm(&b_,group,stride);
+                }
                 if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind != TypeKind::Pointer) {
                     PointerRef cb_ptr = av.ptr;
                     av = AirVal{};
@@ -7989,30 +8002,49 @@ private:
                               AirVal &out) {
         out.type_id = inst.type_id;
 
-        // Internal mesh record: 3 positions, 3 expanded indices, primitive
-        // count. The object stage writes its grid into a separate buffer.
-        if (name=="air.set_position_mesh" || name=="air.set_index_mesh" ||
+        const bool attribute=starts_with(name,"air.set_vertex_data_mesh.");
+        if (attribute || name=="air.set_position_mesh" || name=="air.set_index_mesh" ||
             name=="air.set_primitive_count_mesh" || name=="air.set_threadgroups_per_grid_mesh_properties") {
             const bool grid=name=="air.set_threadgroups_per_grid_mesh_properties";
             const bool count=name=="air.set_primitive_count_mesh";
-            const bool pos=name=="air.set_position_mesh";
-            if (args.size()!=((grid || count)?2u:3u) || !args[0].is_ptr ||
+            const bool index=name=="air.set_index_mesh";
+            const auto &layout=entry_.mesh;
+            if ((grid ? !entry_.object_stage : !layout.stride) ||
+                args.size()!=(attribute?4u:(grid || count)?2u:3u) || !args[0].is_ptr ||
                 args[0].ptr.metal_index!=15 || !args.back().ssa)
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported mesh export layout");
             auto ptr=args[0].ptr;
             AirVal v=args.back();
-            if (grid || count) {
-                ptr.byte_offset=nir_imm_int(&b_,grid?0:60);
-                if (grid && v.ssa->num_components!=3)
+            if (grid) {
+                if (v.ssa->num_components!=3 || v.ssa->bit_size!=32)
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid object grid");
+                // Bound each dimension before multiplying so malformed grids
+                // cannot wrap around the per-object allocation.
+                auto n=nir_imm_int(&b_,1);
+                for (unsigned c=0;c<3;c++)
+                    n=nir_imul(&b_,n,nir_umin(&b_,nir_channel(&b_,v.ssa,c),nir_imm_int(&b_,NM_MESH_CHILDREN+1)));
+                v.ssa=nir_bcsel(&b_,nir_ult_imm(&b_,n,NM_MESH_CHILDREN+1),v.ssa,nir_imm_ivec3(&b_,0,0,0));
+            } else if (count) {
+                v.ssa=nir_umin(&b_,v.ssa,nir_imm_int(&b_,layout.primitives));
             } else {
-                if (!args[1].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"missing mesh index");
-                auto idx=nir_umin(&b_,nir_u2u32(&b_,args[1].ssa),nir_imm_int(&b_,2));
-                ptr.byte_offset=nir_iadd_imm(&b_,nir_imul_imm(&b_,idx,pos?16:4),pos?0:48);
-                if (!pos) v.ssa=nir_u2u32(&b_,v.ssa);
+                auto id=args[attribute?2:1].ssa;
+                if (!id) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"missing mesh index");
+                uint32_t base=index?4:layout.position_offset;
+                if (attribute) {
+                    if (!args[1].ssa || !nir_src_is_const(nir_src_for_ssa(args[1].ssa)))
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"dynamic attribute slot");
+                    auto slot=nir_src_as_uint(nir_src_for_ssa(args[1].ssa));
+                    if (slot>=layout.attributes || layout.fields[slot].lanes!=v.ssa->num_components ||
+                        layout.fields[slot].bits!=v.ssa->bit_size)
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"mesh attribute mismatch");
+                    base+=16*layout.vertices*(slot+1);
+                }
+                auto limit=index?3*layout.primitives:layout.vertices;
+                auto idx=nir_umin(&b_,nir_u2u32(&b_,id),nir_imm_int(&b_,limit-1));
+                auto offset=nir_iadd_imm(&b_,nir_imul_imm(&b_,idx,index?4:16),base);
+                ptr.byte_offset=nir_iadd(&b_,ptr.byte_offset,offset);
+                if (index || attribute) v.ssa=nir_u2u32(&b_,v.ssa);
             }
-            // The emulated pipeline reserves one mesh output record.
-            if (grid) v.ssa=nir_umin(&b_,v.ssa,nir_imm_ivec3(&b_,1,1,1));
             return lower_store(ptr,v,4);
         }
         if (name=="air.map_screen_to_physical_coordinates.v2f32.p2i8.i32")
