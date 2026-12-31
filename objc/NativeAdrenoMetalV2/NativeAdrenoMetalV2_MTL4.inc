@@ -3531,7 +3531,13 @@ struct NMV2MTL4PendingWait {
             destination->_pendingCpuBlitCount.fetch_add(1u, std::memory_order_release);
             if (recorded->_queue) recorded->_queue->_pendingCpuBlitCount.fetch_sub(1u, std::memory_order_release);
         }
-        if (recorded->_queue != destination) recorded->_queue = destination;
+        if (recorded->_queue != destination) {
+            // This recording already owns an admission slot. Completion and
+            // abandonment return it on the submit queue, not the backing queue.
+            destination->_activeCommandBufferCount.fetch_add(1, std::memory_order_relaxed);
+            [recorded->_queue _releaseCommandBufferSlot:NO];
+            recorded->_queue = destination;
+        }
         if (count == 1) single = ncb->_underlyingCB;
         else ucbs.push_back(ncb->_underlyingCB);
     }

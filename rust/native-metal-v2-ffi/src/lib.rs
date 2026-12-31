@@ -1491,7 +1491,6 @@ impl DeviceInner {
                 .any(|entries| entries.iter().any(|(t, _)| *t == tok))
     }
 
-    #[cfg_attr(any(test, feature = "host-mock"), expect(dead_code, reason = "native submit only"))]
     fn cleanup_freed_root_metadata(&mut self, tok: NmResourceToken, mark_ex_receipt: bool) {
         self.clear_pending_ubwc_for_freed_root(tok);
         self.tiled_sample_counts.remove(&tok.id);
@@ -4914,7 +4913,6 @@ fn resource_destroy_impl(
 
     let mut target_prep: Option<(backend_xnu_adreno::PreparedBoFree, Option<usize>)> = None;
     let mut immediate_ret: Option<(i32, u32)> = None;
-    let mut over_budget = false;
 
     // 0. If an unlocked tunnel free for this root BO is already in flight, preserve PENDING status
     //    without dispatching a duplicate retry or falling through to registry lookup.
@@ -5082,7 +5080,6 @@ fn resource_destroy_impl(
         }
     }
     let needs_reclaim = g.pending_fence_bo_free_bytes > 0;
-    let _ = over_budget;
 
     drop(g);
 

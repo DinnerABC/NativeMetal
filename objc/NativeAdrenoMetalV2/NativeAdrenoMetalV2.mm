@@ -28807,9 +28807,9 @@ static void nm_v2_reserve_heap_ranges(NSArray *objects, NSMutableArray<NMV2HeapR
             pin(heap, 0, heap.size);
         } else if ([object isKindOfClass:[NSArray class]]) {
             nm_v2_reserve_heap_ranges(object, pins);
-        } else if (type == [NMV2CommandBuffer class]) {
+        } else if ([object isKindOfClass:[NMV2CommandBuffer class]]) {
             nm_v2_reserve_heap_ranges(((NMV2CommandBuffer *)object)->_retainedObjects, pins);
-        } else if (type == [NMV2ResidencySnapshot class]) {
+        } else if ([object isKindOfClass:[NMV2ResidencySnapshot class]]) {
             nm_v2_reserve_heap_ranges(((NMV2ResidencySnapshot *)object)->owners, pins);
         }
         if (buffer && buffer->_heap) pin(buffer->_heap, buffer->_heapOffset, buffer->_heapAllocSize);
@@ -28827,7 +28827,7 @@ static void nm_v2_collect_fence_leases(NSArray *objects, NSMutableArray *leases)
         }
         if ([object isKindOfClass:[NSArray class]]) {
             nm_v2_collect_fence_leases(object, leases);
-        } else if (type == [NMV2ResidencySnapshot class]) {
+        } else if ([object isKindOfClass:[NMV2ResidencySnapshot class]]) {
             nm_v2_collect_fence_leases(((NMV2ResidencySnapshot *)object)->owners, leases);
             continue;
         }
