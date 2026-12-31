@@ -45722,6 +45722,7 @@ static inline Class nm_v2_device_superclass(void) {
     if (nm_v2_device_memory_stats(st->_dev, &ms) != NM_V2_OK) return 0;
     return (NSUInteger)ms.allocated_bytes;
 }
+static NSUInteger nm_q2_texture_count(bool owners);
 - (NSDictionary<NSString *, NSNumber *> *)nmTelemetrySnapshot {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) return @{};
@@ -45733,7 +45734,16 @@ static inline Class nm_v2_device_superclass(void) {
         retained = st->_timedOutRetained.count;
         for (NSNumber *key in st->_timeoutBuckets) retained += st->_timeoutBuckets[key].count;
     }
+    NSUInteger pipelines = 0;
+    NMV2_LOCK(st) { pipelines = st->_pipelineCache.count; }
+    os_unfair_lock_lock(&st->_bufVaMapLock);
+    NSUInteger ranges = st->_bufVaMap.size();
+    os_unfair_lock_unlock(&st->_bufVaMapLock);
     return @{
+        @"texture_rids": @(nm_q2_texture_count(false)),
+        @"texture_owners": @(nm_q2_texture_count(true)),
+        @"buffer_ranges": @(ranges),
+        @"pipeline_entries": @(pipelines),
         @"timed_out_retained_count": @(retained),
         @"pending_bo_free_count": @(nm_v2_pending_bo_count(st->_dev)),
         @"gmem_pass_count": @(snap.gmem_pass_count),
@@ -54884,6 +54894,10 @@ static void nm_v2_fill_base_limits(id device);
 @end
 
 #include "NativeAdrenoMetalV2_MTL4.inc"
+static NSUInteger nm_q2_texture_count(bool owners) {
+    NMV2UnfairGuard guard(&nmTextures.lock);
+    return owners ? nmTextures.owners.size() : nmTextures.entries.size();
+}
 
 static void nm_v2_fill_base_limits(id device) {
     Class base = objc_getClass("_MTLDevice");

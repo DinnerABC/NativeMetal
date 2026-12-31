@@ -193,7 +193,11 @@ static bool classic(id<MTLCommandQueue> q,id<MTLLibrary> lib,bool trace) {
 
 static bool stress(id<MTLDevice> d,id<MTLLibrary> lib) {
     auto q=[d newMTL4CommandQueue];
-    auto samples=[NSMutableArray new];
+    // Keep a fixed, pre-touched buffer during measurement. Do not retain
+    // Foundation dictionaries and telemetry objects from previous rounds.
+    constexpr size_t stride=8192;
+    std::vector<char> rows(21*stride, ' ');
+    size_t sizes[21]={};
     CHECK(q);
     for(unsigned i=0;i<=1000;i++){
         if(i) @autoreleasepool {
@@ -244,10 +248,18 @@ static bool stress(id<MTLDevice> d,id<MTLLibrary> lib) {
             CHECK(task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vm,&count)==KERN_SUCCESS);
             NSDictionary *snap=[d respondsToSelector:@selector(nmTelemetrySnapshot)] ?
                 [(NSObject*)d nmTelemetrySnapshot] : @{};
-            [samples addObject:@{@"round":@(i),@"currentAllocatedSize":@(d.currentAllocatedSize),
-                @"phys_footprint":@(vm.phys_footprint),@"rss":@(vm.resident_size),@"telemetry":snap}];
+            auto row=[NSJSONSerialization dataWithJSONObject:@{@"round":@(i),@"currentAllocatedSize":@(d.currentAllocatedSize),
+                @"phys_footprint":@(vm.phys_footprint),@"rss":@(vm.resident_size),@"telemetry":snap} options:0 error:nil];
+            CHECK(row && row.length<=stride);
+            sizes[i/50]=row.length;
+            memcpy(rows.data()+(i/50)*stride,row.bytes,row.length);
             printf("round=%u allocated=%lu footprint=%llu\n",i,d.currentAllocatedSize,vm.phys_footprint);
         }
+    }
+    auto samples=[NSMutableArray new];
+    for(unsigned i=0;i<21;i++){
+        auto row=[NSData dataWithBytes:rows.data()+i*stride length:sizes[i]];
+        [samples addObject:[NSJSONSerialization JSONObjectWithData:row options:0 error:nil]];
     }
     auto slopes=[NSMutableDictionary new];
     for(NSString *key in @[@"currentAllocatedSize",@"phys_footprint",@"rss",

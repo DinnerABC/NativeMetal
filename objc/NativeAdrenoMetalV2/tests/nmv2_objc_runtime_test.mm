@@ -8842,6 +8842,30 @@ static void test_metal4_q1_rid(id<MTLDevice> dev) {
         }
     });
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    auto snapshot = ^NSDictionary *{ return [(id)dev valueForKey:@"nmTelemetrySnapshot"]; };
+    auto before = snapshot();
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:32 height:32 mipmapped:YES];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    for (int i=0; i<1000; ++i) {
+        __weak id weakView, weakParent, weakBuffer, weakTable;
+        @autoreleasepool {
+            auto parent = [dev newTextureWithDescriptor:td];
+            auto view = [parent newTextureViewWithPixelFormat:td.pixelFormat textureType:td.textureType
+                                                       levels:NSMakeRange(0,2) slices:NSMakeRange(0,1)];
+            auto buffer = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            auto desc = [MTL4ArgumentTableDescriptor new];
+            desc.maxTextureBindCount = 1;
+            auto table = [dev newArgumentTableWithDescriptor:desc error:nil];
+            weakView = view; weakParent = parent; weakBuffer = buffer; weakTable = table;
+            assert(view && buffer && table && nm_q1_lookup(dev,0,view.gpuResourceID._impl) == view);
+            [table setTexture:view.gpuResourceID atIndex:0];
+        }
+        assert(!weakView && !weakParent && !weakBuffer && !weakTable);
+    }
+    auto after = snapshot();
+    for (NSString *key in @[@"texture_rids",@"texture_owners",@"buffer_ranges"])
+        assert(before[key] && [before[key] isEqual:after[key]]);
     printf("PASS: metal4_q1_rid\n");
 }
 
