@@ -783,9 +783,9 @@ void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
     std::free(funcs);
 }
 
-NmAirStatus nm_air_mesh_layout(const uint8_t *metallib_bytes, size_t metallib_size,
-                               const char *function_name, NmMeshLayout *layout) {
-    if (!metallib_bytes || !function_name || !layout) return NM_AIR_ERR_INVALID_ARGUMENT;
+static NmAirStatus read_stage_metadata(const uint8_t *metallib_bytes, size_t metallib_size,
+                                       const char *function_name, nm::air::AirModule &mod) {
+    if (!metallib_bytes || !function_name) return NM_AIR_ERR_INVALID_ARGUMENT;
     const uint8_t *bc_ptr = nullptr;
     size_t bc_size = 0;
     nm::air::MtlbArchive arc;
@@ -808,9 +808,32 @@ NmAirStatus nm_air_mesh_layout(const uint8_t *metallib_bytes, size_t metallib_si
         return NM_AIR_ERR_INVALID_MTLB;
     }
 
-    nm::air::AirModule mod;
     if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err) ||
         !nm::air::parse_air_metadata(mod, err)) return NM_AIR_ERR_INVALID_BITCODE;
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_tile_color0(const uint8_t *bytes, size_t size, const char *name, uint32_t *implicit) {
+    if (!implicit) return NM_AIR_ERR_INVALID_ARGUMENT;
+    nm::air::AirModule mod;
+    auto status=read_stage_metadata(bytes,size,name,mod);
+    if (status!=NM_AIR_OK) return status;
+    for (const auto &ep:mod.entries) {
+        if (ep.func_name!=name) continue;
+        *implicit=0;
+        for (const auto &arg:ep.inputs)
+            if (arg.kind==nm::air::AirArgKind::Imageblock &&
+                arg.type_name.find("layout_implicit")!=std::string::npos) *implicit=1;
+        return NM_AIR_OK;
+    }
+    return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+}
+
+NmAirStatus nm_air_mesh_layout(const uint8_t *bytes, size_t size, const char *function_name, NmMeshLayout *layout) {
+    if (!layout) return NM_AIR_ERR_INVALID_ARGUMENT;
+    nm::air::AirModule mod;
+    auto status=read_stage_metadata(bytes,size,function_name,mod);
+    if (status!=NM_AIR_OK) return status;
     for (const auto &ep : mod.entries) {
         if (ep.func_name == function_name && ep.mesh.stride) {
             *layout = ep.mesh;

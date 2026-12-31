@@ -481,6 +481,7 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
 void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
 
 #include "mesh_layout.h"
+NmAirStatus nm_air_tile_color0(const uint8_t *bytes, size_t size, const char *name, uint32_t *implicit);
 NmAirStatus nm_air_mesh_layout(const uint8_t *bytes, size_t size, const char *name, NmMeshLayout *layout);
 
 /* Fast metadata-only query of a function's !air.function_constants (index, name, encoded scalar/vector

@@ -698,6 +698,7 @@ struct NMV2MTL4RenderSavedState {
     MTLSize _required;
     NSUInteger _limit;
     BOOL _matches;
+    MTLPixelFormat _implicitColor;
 }
 @end
 @implementation NMV2TilePipeline
@@ -2033,6 +2034,18 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
         fail(@"Invalid tile render extent or attachment");
         return;
     }
+    auto color=r.colorAttachments[0];
+    if (p->_implicitColor) {
+        auto tex=color.texture;
+        const auto rw=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
+        if (!_colorMapIdentity || !tex || tex.textureType!=MTLTextureType2D ||
+            tex.pixelFormat!=p->_implicitColor || (tex.usage && (tex.usage&rw)!=rw) ||
+            color.level || color.slice || color.depthPlane || w%tw || h%th ||
+            t.width!=tw || t.height!=th) {
+            fail(@"Implicit color(0) requires full read/write 2D tiles");
+            return;
+        }
+    }
     if (!nm_v2_mtl4_ensure_render_enc(self)) { fail(@"Cannot begin tile pass"); return; }
     [self _splitRenderPass];
     auto ce=[_underlyingCB computeCommandEncoder];
@@ -2043,6 +2056,7 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
     if (_tileMemory) [ce setThreadgroupMemoryLength:_tileMemory atIndex:0];
     NMV2MTL4StageCache cache{};
     if (_tt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_tt,&cache);
+    if (p->_implicitColor) [ce setTexture:color.texture atIndex:0];
     [ce dispatchThreadgroups:MTLSizeMake(1+(w-1)/tw,1+(h-1)/th,1) threadsPerThreadgroup:t];
     [ce endEncoding];
 }
@@ -4682,6 +4696,22 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
         auto state=[[NMV2TilePipeline alloc] init];
         state->_device=_device;
         state->_kernel=kernel;
+#if NM_V2_HAS_AIR_COMPILER
+        auto tileFn=(NMV2Function *)fn;
+        uint32_t implicit=0;
+        if (nm_air_tile_color0((const uint8_t *)tileFn->_metallibData.bytes,tileFn->_metallibData.length,
+                               tileFn.name.UTF8String,&implicit)!=NM_AIR_OK) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Cannot inspect tile layout");
+            return nil;
+        }
+        if (implicit) {
+            if (tile.colorAttachments[0].pixelFormat!=MTLPixelFormatRGBA8Unorm) {
+                if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Expected RGBA8 color(0)");
+                return nil;
+            }
+            state->_implicitColor=tile.colorAttachments[0].pixelFormat;
+        }
+#endif
         state->_matches=tile.threadgroupSizeMatchesTileSize;
         state->_required=tile.requiredThreadsPerThreadgroup;
         state->_limit=kernel.maxTotalThreadsPerThreadgroup;

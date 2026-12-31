@@ -728,6 +728,7 @@ private:
     const LoweringOptions &opts_;
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
+    AirVal implicit_color_{};
     uint32_t imageblock_stride_ = 0;
     int32_t mip_write_tex_index_ = -1;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
@@ -4314,6 +4315,19 @@ private:
                     if (callee.name.find("implicit_imageblock") != std::string::npos)
                         referenced = true;
                 if (!referenced) continue;
+                if (entry_.stage!=AirStage::Compute || !opts_.bindless)
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"implicit tile requires bindless compute");
+                for (const auto &other:entry_.inputs)
+                    if (other.kind==AirArgKind::Texture ||
+                        (other.kind==AirArgKind::Imageblock && other.arg_index!=arg.arg_index))
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"mixed tile imageblock bindings");
+                arg.kind=AirArgKind::Texture;
+                arg.location_index=0;
+                arg.has_location_index=true;
+                arg.tex_dim=2;
+                arg.access=3;
+                arg.address_space=1;
+                arg.unused=false;
             }
             if (!arg.unused && arg.kind == AirArgKind::Buffer &&
                 arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
@@ -4359,6 +4373,8 @@ private:
                                            av, allow_compact)) {
                     return false;
                 }
+                if (ra.arg.kind==AirArgKind::Texture && ra.arg.type_name.find("layout_implicit")!=std::string::npos)
+                    implicit_color_=av;
                 vals[ra.vid] = std::move(av);
             }
         }
@@ -8002,6 +8018,27 @@ private:
                               AirVal &out) {
         out.type_id = inst.type_id;
 
+        if (starts_with(name,"air.load.implicit_imageblock.") ||
+            starts_with(name,"air.store.implicit_imageblock.")) {
+            const bool store=starts_with(name,"air.store.");
+            const unsigned first=store?1:0;
+            auto zero=[&](unsigned i) {
+                uint64_t n=0;
+                return args[i].ssa && eval_const_u64(args[i].ssa,n) && n==0;
+            };
+            if (!implicit_color_.is_ptr || args.size()!=first+4 ||
+                (!contains(name,".v4f32") && !contains(name,".v4f16")) ||
+                !zero(first) || !zero(first+2) || !zero(first+3) ||
+                !args[first+1].ssa || args[first+1].ssa->num_components!=2)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported implicit tile slice or attachment");
+            // Encoder requires one thread per pixel, full tiles, level 0.
+            auto origin=nir_imul(&b_,nir_load_workgroup_id(&b_),nir_load_workgroup_size(&b_));
+            AirVal coord=args[first+1];
+            coord.ssa=nir_iadd(&b_,resize_vec(origin,2),nir_u2u32(&b_,coord.ssa));
+            if (store)
+                return lower_texture_call("air.write_texture_2d.v4f32",inst,{implicit_color_,coord,args[0]},out);
+            return lower_texture_call("air.read_texture_2d.v4f32",inst,{implicit_color_,coord},out);
+        }
         const bool primitive=starts_with(name,"air.set_primitive_data_mesh.");
         const bool pointSize=name=="air.set_point_size_mesh";
         const bool attribute=primitive || starts_with(name,"air.set_vertex_data_mesh.");

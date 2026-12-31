@@ -32,3 +32,9 @@ kernel void tileAttachment(texture2d<float,access::read_write> color [[texture(0
     float4 c=color.read(xy);
     color.write(float4(c.g,0,c.r,1),xy);
 }
+struct Pixel { float4 rgba [[color(0)]]; };
+kernel void tileImplicit(imageblock<Pixel,imageblock_layout_implicit> ib, ushort2 xy [[thread_position_in_threadgroup]]) {
+    Pixel v=ib.read(xy);
+    v.rgba=float4(v.rgba.g,0,v.rgba.r,1);
+    ib.write(v,xy);
+}

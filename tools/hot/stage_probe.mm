@@ -207,12 +207,18 @@ int main(int argc,char **argv) {
                                           compilerTaskOptions:nil error:&error];
     if (!attachment) NSLog(@"tile attachment %@",error);
     CHECK(attachment);
+    tileFn.name=@"tileImplicit";
+    tileDesc.tileFunctionDescriptor=tileFn;
+    auto implicit=[compiler newRenderPipelineStateWithDescriptor:tileDesc dynamicLinkingDescriptor:nil
+                                         compilerTaskOptions:nil error:&error];
+    if (!implicit) NSLog(@"implicit tile %@",error);
+    CHECK(implicit);
     auto textures=[MTL4ArgumentTableDescriptor new];
     textures.maxTextureBindCount=1;
     auto shared=[d newArgumentTableWithDescriptor:textures error:&error];
     CHECK(shared);
     [shared setTexture:rt.gpuResourceID atIndex:0];
-    for (int variant : {-1,1,2,3,4,5,6,7,8,9,10,11,12,13}) {
+    for (int variant : {-1,1,2,3,4,5,6,7,8,9,10,11,12,13,14}) {
         bool direct=variant>1;
         bool culled=variant==3;
         int direction=direct?0:variant;
@@ -230,7 +236,7 @@ int main(int argc,char **argv) {
         [resources addAllocation:rt]; [resources addAllocation:offsets];
         [resources commit]; [q addResidencySet:resources];
         auto pass=[MTL4RenderPassDescriptor new];
-        if (variant==13) { pass.tileWidth=16; pass.tileHeight=16; }
+        if (variant>=13) { pass.tileWidth=16; pass.tileHeight=16; }
         pass.colorAttachments[0].texture=rt;
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;
         pass.colorAttachments[0].storeAction=MTLStoreActionStore;
@@ -244,7 +250,7 @@ int main(int argc,char **argv) {
             [copy endEncoding];
         }
         auto render=[command renderCommandEncoderWithDescriptor:pass];
-        [render setRenderPipelineState:variant==13?shapes[0]:variant>=10?(variant==11?variable:gridDirect):variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
+        [render setRenderPipelineState:variant>=13?shapes[0]:variant>=10?(variant==11?variable:gridDirect):variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
         [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
         if (variant>=10 && variant<=12) {
@@ -270,9 +276,9 @@ int main(int argc,char **argv) {
             [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
         else
             [render drawMeshThreads:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
-        if (variant==13) {
-            [render setRenderPipelineState:attachment];
-            [render setArgumentTable:shared atStages:MTLRenderStageTile];
+        if (variant>=13) {
+            [render setRenderPipelineState:variant==13?attachment:implicit];
+            if (variant==13) [render setArgumentTable:shared atStages:MTLRenderStageTile];
             [render dispatchThreadsPerTile:MTLSizeMake(16,16,1)];
             [render setRenderPipelineState:shapes[1]];
             [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
@@ -310,7 +316,7 @@ int main(int argc,char **argv) {
                 (y==16?0xff0000ffu:0xff00ff00u):0xff000000u;
             if (variant==9) ref=y==16 && (x==16 || x==48)?
                 (x==16?0xff0000ffu:0xff00ff00u):0xff000000u;
-            if (variant==13) {
+            if (variant>=13) {
                 ref=x+y<63?0xffff0000u:0xff0000ffu;
                 if (x>=8 && x<56 && (y==16 || y==48)) ref=y==16?0xff0000ffu:0xff00ff00u;
             }
