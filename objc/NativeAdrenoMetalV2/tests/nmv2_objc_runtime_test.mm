@@ -9293,6 +9293,20 @@ static void test_metal4_p6_archive_batch(id<MTLDevice> dev) {
             assert([c newBinaryFunctionWithDescriptor:p5aBinary(dev, i+1) compilerTaskOptions:nil error:NULL]);
         }
     });
+    id serializer = c.pipelineDataSetSerializer;
+    NSNumber *bytes = [serializer valueForKey:@"captureBytes"];
+    assert(bytes.unsignedIntegerValue > 0);
+    // Simulate a detached flush reserving the remaining space without allocating 256 MiB.
+    [serializer setValue:@((256u << 20) - bytes.unsignedIntegerValue) forKey:@"flushingBytes"];
+    assert([c newBinaryFunctionWithDescriptor:p5aBinary(dev, 65) compilerTaskOptions:nil error:NULL]);
+    assert([[serializer valueForKey:@"captureBytes"] isEqual:bytes]);
+    [serializer setValue:@0 forKey:@"flushingBytes"];
+    NSError *budgetError = nil;
+    assert(![serializer serializeAsArchiveAndFlushToURL:url error:&budgetError] && budgetError);
+    for (int retry=0; retry<3; ++retry) {
+        assert(![serializer serializeAsArchiveAndFlushToURL:[url URLByAppendingPathComponent:@"absent/file"] error:NULL]);
+        assert([[serializer valueForKey:@"captureBytes"] isEqual:bytes]);
+    }
     assert([c.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:url error:NULL]);
     auto archive = [dev newArchiveWithURL:url error:NULL];
     assert(archive);

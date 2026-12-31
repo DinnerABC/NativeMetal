@@ -8,7 +8,30 @@ static NSString *nm_archive_version(id<MTLDevice> d) {
     NMV2DeviceState *st = nm_v2_state(d);
     return [NSString stringWithFormat:@"NM4A1-%08x-%s",st ? st->_devInfo.chip_id : 0, nm_v2_compiler_rev_str()];
 }
-static constexpr NSUInteger kNMArchiveLimit = 256u << 20;
+// Estimate retained property-list objects without serializing or duplicating AIR.
+static NSUInteger nm_capture_cost(id value) {
+    if (!value) return 0;
+    NSUInteger n = 96;
+    if ([value isKindOfClass:NSData.class])
+        return n + std::min<NSUInteger>([value length], kNMArchiveLimit);
+    if ([value isKindOfClass:NSString.class])
+        return n + 2 * std::min<NSUInteger>([value length], kNMArchiveLimit);
+    const bool dict = [value isKindOfClass:NSDictionary.class];
+    if (dict || [value isKindOfClass:NSArray.class]) {
+        for (id item in value) {
+            n += nm_capture_cost(item);
+            if (dict) n += nm_capture_cost([(NSDictionary *)value objectForKey:item]);
+            if (n > kNMArchiveLimit) break;
+        }
+    }
+    return n;
+}
+
+static NSUInteger nm_capture_update(NSUInteger total, NSDictionary *table, NSString *key, id value) {
+    id old = table[key];
+    if (old == value) return total;
+    return total - nm_capture_cost(old) + nm_capture_cost(value) + (old ? 0 : nm_capture_cost(key));
+}
 // A visible/intersection function is an AIR link unit. Its IR3 and resource
 // reflection live in the consuming stage's relocatable shader snapshot.
 static NSString *nm_archive_digest(NSData *data) {
@@ -118,6 +141,8 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
     NSMutableDictionary *_functions;
     NSMutableDictionary *_shaders;
     NSMutableDictionary *_pipelines;
+    NSUInteger _captureBytes, _flushingBytes;
+    BOOL _overflow;
     std::mutex _capture;
     std::mutex _flush;
 }
@@ -140,11 +165,22 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
     if (!_descriptors && !_binaries) return;
     NSString *key = nm_binary_key(binary->_entry);
     std::lock_guard<std::mutex> guard(_capture);
+    NSUInteger next = nm_capture_update(_captureBytes, _functions, key, binary->_entry);
+    if (next > kNMArchiveLimit - _flushingBytes) { _overflow = YES; return; }
     _functions[key] = binary->_entry;
+    _captureBytes = next;
 }
 - (void)record:(NMArchiveScope *)scope descriptor:(NSDictionary *)descriptor {
     if (!scope->pipeline) return;
     std::lock_guard<std::mutex> guard(_capture);
+    NSUInteger next = nm_capture_update(_captureBytes, _pipelines, scope->pipeline, descriptor);
+    if (_binaries) {
+        if (scope->overflow) { _overflow = YES; return; }
+        for (NSString *key in scope->records)
+            next = nm_capture_update(next, _shaders, key, scope->records[key]);
+    }
+    if (next > kNMArchiveLimit - _flushingBytes) { _overflow = YES; return; }
+    _captureBytes = next;
     if (_binaries) [_shaders addEntriesFromDictionary:scope->records];
     _pipelines[scope->pipeline] = descriptor;
 }
@@ -157,10 +193,17 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
     NSDictionary *shaders, *pipelines, *functions;
     {
         std::lock_guard<std::mutex> guard(_capture);
+        if (_overflow) {
+            _overflow = NO;
+            if (error) *error = nm_v2_archive_unavailable(@"Capture budget exceeded. Retry to flush accepted records.");
+            return NO;
+        }
         if ((!_pipelines.count && !_functions.count) || (_pipelines.count && !_shaders.count)) {
             if (error) *error = nm_v2_archive_unavailable(@"No compiled pipeline to archive");
             return NO;
         }
+        _flushingBytes = _captureBytes;
+        _captureBytes = 0;
         shaders = _shaders; pipelines = _pipelines; functions = _functions;
         _functions = [NSMutableDictionary new];
         _shaders = [NSMutableDictionary new]; _pipelines = [NSMutableDictionary new];
@@ -173,19 +216,35 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
         CC_SHA256(body.bytes,(CC_LONG)body.length,digest);
         NSMutableData *file = [NSMutableData dataWithBytes:digest length:32];
         [file appendData:body];
-        if ([file writeToURL:url options:NSDataWritingAtomic error:error]) return YES;
+        if ([file writeToURL:url options:NSDataWritingAtomic error:error]) {
+            std::lock_guard<std::mutex> guard(_capture);
+            _flushingBytes = 0;
+            return YES;
+        }
     } else if (body && error) *error = nm_v2_archive_unavailable(@"Archive exceeds size limit");
     // Preserve captures for retry, including those made concurrently with I/O.
     std::lock_guard<std::mutex> guard(_capture);
-    [_shaders addEntriesFromDictionary:shaders];
-    for (NSString *key in pipelines) if (!_pipelines[key]) _pipelines[key] = pipelines[key];
-    for (NSString *key in functions) if (!_functions[key]) _functions[key] = functions[key];
+    _flushingBytes = 0;
+    for (NSDictionary *pair in @[@{@"old":shaders,@"live":_shaders},
+                                 @{@"old":pipelines,@"live":_pipelines},
+                                 @{@"old":functions,@"live":_functions}]) {
+        NSMutableDictionary *live = pair[@"live"];
+        NSDictionary *old = pair[@"old"];
+        for (NSString *key in old) if (!live[key]) {
+            _captureBytes = nm_capture_update(_captureBytes, live, key, old[key]);
+            live[key] = old[key];
+        }
+    }
     return NO;
 }
 - (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError **)error {
     NSDictionary *pipelines, *entries;
     {
         std::lock_guard<std::mutex> guard(_capture);
+        if (_overflow) {
+            if (error) *error = nm_v2_archive_unavailable(@"Capture budget exceeded");
+            return nil;
+        }
         if (!_descriptors || (!_pipelines.count && !_functions.count)) {
             if (error) *error = nm_v2_archive_unavailable(@"Pipeline script needs CaptureDescriptors and a nonempty dataset");
             return nil;

@@ -535,7 +535,10 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 // Scoped to one synchronous pipeline build, including builds on the async compiler queue.
 struct NMArchiveScope;
 static thread_local NMArchiveScope *nmArchive = nullptr;
+static constexpr NSUInteger kNMArchiveLimit = 256u << 20;
 struct NMArchiveScope {
+    NSUInteger snapshotBytes = 0;
+    bool overflow = false;
     NMArchiveScope *previous;
     NSDictionary *source;
     NSMutableDictionary *records;
@@ -561,15 +564,22 @@ struct NMArchiveScope {
     }
 #if NM_V2_HAS_AIR_CACHE
     void save(const uint8_t *bytes, const NmAirCompiledShader *compiled) {
-        if (!records) return;
+        if (!records || overflow) return;
         NmAirCacheKey key{};
         memcpy(key.bytes, bytes, 32);
         for (int i=0; i<32; ++i) snprintf(key.hex + i*2, 3, "%02x", bytes[i]);
         NSString *name = [NSString stringWithUTF8String:key.hex];
         if (records[name]) return;
         void *data = nullptr; size_t len = 0;
-        if (nm_air_cache_snapshot(&key, compiled, &data, &len) == NM_AIR_CACHE_STORED)
+        if (nm_air_cache_snapshot(&key, compiled, &data, &len) == NM_AIR_CACHE_STORED) {
+            if (len > kNMArchiveLimit - snapshotBytes) {
+                free(data);
+                overflow = true;
+                return;
+            }
+            snapshotBytes += len;
             records[name] = [NSData dataWithBytesNoCopy:data length:len freeWhenDone:YES];
+        }
     }
 #endif
 };
