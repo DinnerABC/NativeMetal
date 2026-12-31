@@ -2666,6 +2666,21 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         };
 
         switch (c.opcode) {
+            case NM_CMD_WRITE_TIMESTAMP: {
+                // GMEM records into scratch before selecting the tile plan. Only
+                // replay diagnostics in the render body, never in the binning IB.
+                // The pass scan forbids fusion and multi-tile replay of writes.
+                if (!record_only || !dst_writer.in_pass() || !c.inline_args[1] ||
+                    c.inline_args[1] > UINT32_MAX) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                const uint64_t va = c.inline_args[0];
+                if (!va || (va & 7u)) return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                if (pstate.binning_only) return NM_EMIT_OK;
+                const uint32_t words[] = {uint32_t(va), uint32_t(va >> 32), uint32_t(c.inline_args[1])};
+                rs = dst_writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                if (rs == NM_EMIT_OK) rs = dst_writer.emit_pkt7(CP_MEM_WRITE, words, 3);
+                if (rs != NM_EMIT_OK) return rs;
+                return dst_writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            }
             case NM_CMD_NOP: {
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(2, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);

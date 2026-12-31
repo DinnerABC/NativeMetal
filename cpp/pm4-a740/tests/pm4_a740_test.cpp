@@ -1826,6 +1826,45 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
     // #214.1: Verify ZERO non-context regs inside CP_CONTEXT_REG_BUNCH and WFI+PKT4 RB_CCU_CNTL.
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     nm_pm4_a740_result_free(&res);
+
+    // A small single-tile pass must execute the diagnostic exactly once.
+    for (auto mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+        rp1.render_mode = mode;
+        vp.width = vp.height = 192;
+        vp.scissor_w = vp.scissor_h = 192;
+        memcpy(payload.data()+vp_off, &vp, sizeof(vp));
+        cmds.clear();
+        rels.clear();
+        rp1.render_width = rp1.render_height = 192;
+        rp1.has_depth_stencil = 0;
+        rp1.depth_stencil = {};
+        rp1.colors[0].width = rp1.colors[0].height = 192;
+        rp1.colors[0].stride_bytes = 768;
+        auto [off, size] = push_pod(rp1);
+        append_gmem_pass(1, off, size);
+        NmCommandRecord mark{};
+        mark.opcode = NM_CMD_WRITE_TIMESTAMP;
+        mark.pass_id = 1;
+        mark.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        mark.resource_start = 4;
+        mark.resource_count = 1;
+        mark.inline_args[0] = ress[4].gpu_addr.va;
+        mark.inline_args[1] = 16;
+        cmds.insert(cmds.end()-1, mark);
+        rels.push_back(NmRelocEntry{5, 4, 0, mark.inline_args[0], 2, 0});
+        batch = build_batch(as_gen, cmds, ress, rels, {}, payload);
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        unsigned writes = 0;
+        for (uint32_t i = 1; i + 4 < res.word_count; ++i) {
+            if (((res.words[i] >> 16) & 0x7f) != 0x3d || res.words[i+1] != uint32_t(mark.inline_args[0])) continue;
+            assert(res.words[i+2] == uint32_t(mark.inline_args[0] >> 32) && res.words[i+3] == 16);
+            assert(((res.words[i-1] >> 16) & 0x7f) == 0x26);
+            assert(((res.words[i+4] >> 16) & 0x7f) == 0x12);
+            ++writes;
+        }
+        assert(writes == 1 && res.bo_ref_count == 5);
+        nm_pm4_a740_result_free(&res);
+    }
 }
 
 // #214.1 Raw PM4 Packet Walker:
