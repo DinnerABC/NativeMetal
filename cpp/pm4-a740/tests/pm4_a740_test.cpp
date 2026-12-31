@@ -405,6 +405,19 @@ void test_compute_and_blit_full_rd(const char *rd_out_path) {
         assert(nm_pm4_a740_write_rd(&res, 0x0000000105000000ULL, rd_out_path) == NM_EMIT_OK);
     }
     nm_pm4_a740_result_free(&res);
+    cmds.back().inline_args[1] = 12345;
+    batch = build_batch(as_gen, cmds, ress, rels, {sig}, payload);
+    assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+    bool marker = false;
+    for (uint32_t i = 1; i + 4 < res.word_count; ++i) {
+        if (res.words[i] == pm4_pkt7_hdr(CP_MEM_WRITE, 3) &&
+            res.words[i+1] == uint32_t(ress[6].gpu_addr.va) &&
+            res.words[i+2] == uint32_t(ress[6].gpu_addr.va >> 32) && res.words[i+3] == 12345)
+            marker = res.words[i-1] == pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0) &&
+                     res.words[i+4] == pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0);
+    }
+    assert(marker);
+    nm_pm4_a740_result_free(&res);
 }
 
 void test_auto_segmentation_and_state_restore(const char *rd_split_path) {

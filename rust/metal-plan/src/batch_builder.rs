@@ -599,6 +599,7 @@ enum PlannedOp {
         res_hints: u32,
     },
     WriteTimestamp {
+        marker: u32, // zero samples the clock, nonzero writes a diagnostic sequence
         dst: NmResourceToken,
         dst_offset: u64,
     },
@@ -3422,9 +3423,63 @@ impl CommandPlan {
         });
     }
 
+    /// Run only for a dedicated diagnostic CB, after deferred encoding and
+    /// before freeze. Share timestamp relocation, split and write-lease rules.
+    pub fn instrument_gpu(&mut self, dst: NmResourceToken, mut seq: u32,
+                          mut report: impl FnMut(u32, u32, u64)) -> bool {
+        if self.ops.len() > ((u32::MAX - seq) / 2) as usize {
+            return false;
+        }
+        let mut ops = Vec::with_capacity(self.ops.len());
+        let (mut render, mut compute, mut pass) = (0, 0, 0);
+        let mut mark = |ops: &mut Vec<PlannedOp>, stage, pass, shader| {
+            seq += 1;
+            ops.push(PlannedOp::WriteTimestamp { dst, dst_offset: 0, marker: seq });
+            report(stage, pass, shader);
+        };
+        for op in self.ops.drain(..) {
+            let stage = match op {
+                PlannedOp::BeginPass { pass_id, .. } => {
+                    pass = pass_id;
+                    render = 0;
+                    mark(&mut ops, 0, pass, 0);
+                    None
+                }
+                PlannedOp::BindRenderPipeline { pipeline } => {
+                    render = match &self.arenas.render_pipelines[pipeline as usize] {
+                        PlannedRenderPipelineEntry::Inline(i) =>
+                            self.arenas.inline_render_pipelines[*i as usize].pso.vs_shader.id,
+                        PlannedRenderPipelineEntry::Cached { prebuilt, .. } => prebuilt.pso.vs_shader.id,
+                    };
+                    None
+                }
+                PlannedOp::BindComputePipeline { pipeline } => {
+                    compute = self.arenas.compute_pipelines[pipeline as usize].shader_token.id;
+                    None
+                }
+                PlannedOp::DrawPrimitives { .. } | PlannedOp::DrawIndexedPrimitives { .. }
+                | PlannedOp::DrawPrimitivesIndirect { .. }
+                | PlannedOp::DrawIndexedPrimitivesIndirect { .. } => Some((2, render)),
+                PlannedOp::DispatchCompute { .. } | PlannedOp::DispatchComputeIndirect { .. } =>
+                    Some((4, compute)),
+                _ => None,
+            };
+            if let Some((kind, shader)) = stage { mark(&mut ops, kind, pass, shader); }
+            ops.push(op);
+            if let Some((kind, shader)) = stage { mark(&mut ops, kind + 1, pass, shader); }
+            if matches!(op, PlannedOp::EndPass { .. }) {
+                mark(&mut ops, 1, pass, render);
+                pass = 0;
+            }
+        }
+        self.explicit_leases.add(dst, ACCESS_WRITE);
+        self.ops = ops;
+        true
+    }
+
     pub fn write_timestamp(&mut self, dst: NmResourceToken, dst_offset: u64) {
         self.explicit_leases.add(dst, ACCESS_WRITE);
-        self.ops.push(PlannedOp::WriteTimestamp { dst, dst_offset });
+        self.ops.push(PlannedOp::WriteTimestamp { dst, dst_offset, marker: 0 });
     }
 
     pub fn add_fence_dependency(&mut self, dep: NmFenceDependency) {
@@ -9340,7 +9395,7 @@ impl CommandPlan {
                         inline_args,
                     });
                 }
-                PlannedOp::WriteTimestamp { dst, dst_offset } => {
+                PlannedOp::WriteTimestamp { dst, dst_offset, marker } => {
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     let end = dst_offset
@@ -9367,7 +9422,7 @@ impl CommandPlan {
                         resource_count: 1,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [va, 0, 0, 0, 0],
+                        inline_args: [va, u64::from(marker), 0, 0, 0],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,

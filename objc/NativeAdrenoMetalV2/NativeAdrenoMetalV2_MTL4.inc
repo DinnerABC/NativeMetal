@@ -3128,6 +3128,9 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 }
 
 @implementation NMV2MTL4CommandBuffer
+- (NSDictionary *)nmBreadcrumbSnapshot {
+    return [(NMV2CommandBuffer *)_underlyingCB nmBreadcrumbSnapshot];
+}
 - (instancetype)initWithDevice:(id<MTLDevice>)device backingQueue:(id<MTLCommandQueue>)backingQueue {
     self = [super init];
     if (!self) return nil;

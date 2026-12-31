@@ -14465,6 +14465,14 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     return *mp;
 }
 
+static bool nm_breadcrumb_enabled() {
+    static const bool enabled = [] {
+        const char *v = getenv("NM_V2_BREADCRUMB");
+        return v && !strcmp(v, "1");
+    }();
+    return enabled;
+}
+
 @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
 @public
     NMV2Lock _lock;
@@ -14479,6 +14487,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
     uint64_t _fenceValue;
     uint64_t _failedSegmentFence;
+    NMV2Buffer *_breadcrumbSlot;
+    NSMutableArray<NSString *> *_breadcrumbNames;
     MTLCommandBufferStatus _status;
     NSError *_error;
     NSMutableDictionary *_userDictionary;
@@ -14636,6 +14646,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
                    outDidSplit:(BOOL *)outDidSplit;
 - (void)_recordLinearAnchorUse:(NMV2Texture *)tex;
 - (NMV2LinearUseLease *)_detachLinearAnchorUseLease;
+- (NSDictionary *)nmBreadcrumbSnapshot;
 - (void)_releaseEncodedLinearTexUses;
 - (void)_registerCommittedShadowWritesIfNeeded;
 - (BOOL)_hasAnyDirectShadowOverlapForDeviceState:(NMV2DeviceState *)st;
@@ -27722,7 +27733,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             [_readyToSubmit removeObjectAtIndex:0];
             _submitExecuting = YES;
             _currentExecutingCB = item;
-            if (!sDisableCbCoalesce && _readyToSubmit.count > 0 &&
+            if (!sDisableCbCoalesce && !nm_breadcrumb_enabled() && _readyToSubmit.count > 0 &&
                 item->_canCoalesceLeaderAtCommit &&
                 !item->_hasScheduledHandlerAtomic.load(std::memory_order_acquire)) {
                 uint32_t combinedOps = item->_opCountAtCommit;
@@ -28164,7 +28175,66 @@ static void nm_poll_timeout(NMV2DeviceState *st) {
         nm_reap_through(st, retired);
 }
 
+static void nm_shader_names(NSArray *objects, NSMutableDictionary *names) {
+    for (id obj in objects) {
+        if ([obj isKindOfClass:NMV2CommandBuffer.class]) {
+            nm_shader_names(((NMV2CommandBuffer *)obj)->_retainedObjects, names);
+        } else if ([obj isKindOfClass:NMV2RenderPipelineState.class]) {
+            NMV2RenderPipelineState *p = obj;
+            names[@(p->_vsRes.token_id)] = [NSString stringWithFormat:@"PSO=%@ VS=%@ FS=%@",
+                p.label ?: @"-", p->_vertexFunction.name, p->_fragmentFunction.name];
+        } else if ([obj isKindOfClass:NMV2ComputePipelineState.class]) {
+            NMV2ComputePipelineState *p = obj;
+            names[@(p->_shaderRes.token_id)] = [NSString stringWithFormat:@"PSO=%@ CS=%@",
+                p.label ?: @"-", p->_function.name];
+        }
+    }
+}
+
+struct NMTraceContext {
+    __unsafe_unretained NSMutableArray *records;
+    __unsafe_unretained NSDictionary *names;
+};
+
+static void nm_record_stage(void *ctx, uint32_t stage, uint32_t pass, uint64_t shader) {
+    auto &trace = *static_cast<NMTraceContext *>(ctx);
+    static const char *stages[] = {"pass.begin","pass.end","draw.before","draw.after",
+                                   "dispatch.before","dispatch.after"};
+    [trace.records addObject:[NSString stringWithFormat:@"pass=%u %s token=%llu %@",
+        pass, stages[stage], (unsigned long long)shader, trace.names[@(shader)] ?: @"-"]];
+}
+
+static int32_t nm_instrument(NMV2CommandBuffer *cb, NmV2CommandBatch *batch) {
+    if (!cb->_breadcrumbSlot) {
+        NMV2Buffer *slot = (NMV2Buffer *)[cb->_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!slot || !slot.contents) return NM_V2_ERR_BACKEND;
+        memset(slot.contents, 0, 64);
+        cb->_breadcrumbSlot = slot;
+        cb->_breadcrumbNames = [NSMutableArray new];
+        [cb->_retainedObjects addObject:slot];
+    }
+    NSMutableDictionary *names = [NSMutableDictionary new];
+    nm_shader_names(cb->_retainedObjects, names);
+    NMTraceContext ctx{cb->_breadcrumbNames, names};
+    auto &r = cb->_breadcrumbSlot->_res;
+    return nm_v2_instrument_gpu(batch, r.token_id, r.token_generation, r.token_kind, r.token_flags,
+                                (uint32_t)cb->_breadcrumbNames.count, &ctx, nm_record_stage);
+}
+
 @implementation NMV2CommandBuffer
+// Query only after completion. No CPU-side prediction of GPU progress.
+- (NSDictionary *)nmBreadcrumbSnapshot {
+    if (!_breadcrumbSlot) return @{};
+    auto &r = _breadcrumbSlot->_res;
+    int32_t rc = nm_v2_resource_prepare_cpu_read(_deviceState->_dev, r.token_id,
+        r.token_generation, r.token_kind, r.token_flags);
+    uint32_t last = *(volatile uint32_t *)r.cpu_ptr;
+    NSUInteger total = _breadcrumbNames.count;
+    return @{@"last":@(last), @"total":@(total), @"read_status":@(rc),
+             @"stage":last && last <= total ? _breadcrumbNames[last-1] : @"unknown",
+             @"next":last < total ? _breadcrumbNames[last] : @"-",
+             @"records":[_breadcrumbNames copy]};
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
@@ -29762,6 +29832,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
         _profDispatches.clear();
     }
+    if (wrc != NM_V2_OK && _breadcrumbSlot) {
+        NSDictionary *diag = [self nmBreadcrumbSnapshot];
+        nm_v2_oslog_err("GPU breadcrumb last=%u total=%u read=%d %s next=%s",
+            [diag[@"last"] unsignedIntValue], [diag[@"total"] unsignedIntValue],
+            [diag[@"read_status"] intValue], [diag[@"stage"] UTF8String], [diag[@"next"] UTF8String]);
+    }
     NMV2DeviceState *shadowSt = capturedState ?: nm_v2_state(_device);
     // #510 P1 #4/#12: Release (or permanently quarantine on `!fenceRetired`) direct-access lease FIRST
     // so shadow writeback/subsequent uploads immediately observe retired GPU fences or fault state.
@@ -30289,7 +30365,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     }
                     uint64_t segFence = 0;
                     BOOL segPreFault = NO;
-                    const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
+                    int32_t traceRc = nm_breadcrumb_enabled() ? nm_instrument(self, seg->_batch) : NM_V2_OK;
+                    const int32_t crc = traceRc ? traceRc : [st _commitBatchWithDirectLease:segLeaseId
                                                                   batch:seg->_batch
                                                                outFence:&segFence
                                                              outFaulted:&segPreFault];
@@ -30611,7 +30688,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _committingTailBatch = YES;
         }
         BOOL tailPreFault = NO;
-        commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
+        int32_t traceRc = nm_breadcrumb_enabled() ? nm_instrument(self, _batch) : NM_V2_OK;
+        commitRc = traceRc ? traceRc : [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
                                           outFence:&submittedFence
                                         outFaulted:&tailPreFault];
@@ -45649,7 +45727,15 @@ static inline Class nm_v2_device_superclass(void) {
     if (!st || !st->_dev) return @{};
     NmV2TelemetrySnapshot snap{};
     if (nm_v2_device_get_telemetry(st->_dev, &snap) != NM_V2_OK) return @{};
+    nm_poll_timeout(st);
+    NSUInteger retained = 0;
+    NMV2_LOCK(st) {
+        retained = st->_timedOutRetained.count;
+        for (NSNumber *key in st->_timeoutBuckets) retained += st->_timeoutBuckets[key].count;
+    }
     return @{
+        @"timed_out_retained_count": @(retained),
+        @"pending_bo_free_count": @(nm_v2_pending_bo_count(st->_dev)),
         @"gmem_pass_count": @(snap.gmem_pass_count),
         @"sysmem_pass_count": @(snap.sysmem_pass_count),
         @"ubwc_alloc_count": @(snap.ubwc_alloc_count),

@@ -9237,6 +9237,31 @@ pub extern "C" fn nm_v2_batch_signal_event(
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_pending_bo_count(dev: *mut NmV2Device) -> u64 {
+    if dev.is_null() { return 0; }
+    let Ok(g) = (unsafe { &*dev }).inner.lock() else { return 0; };
+    (g.pending_bo_free_retries.len() + g.pending_fence_bo_frees.len()
+        + g.pending_lrz_bo_frees.len() + g.pending_vsc_bo_frees.len()) as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_instrument_gpu(
+    batch: *mut NmV2CommandBatch, id: u64, generation: u32, kind: u16, flags: u16,
+    base: u32, ctx: *mut core::ffi::c_void,
+    record: extern "C" fn(*mut core::ffi::c_void, u32, u32, u64),
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || id == 0 { return NM_V2_ERR_INVALID_ARG; }
+        let Ok(mut p) = (unsafe { &*batch }).plan.lock() else { return NM_V2_ERR_FAULT; };
+        let dst = token_from_raw(id, generation, kind, flags);
+        if !p.instrument_gpu(dst, base, |k, pass, shader| record(ctx, k, pass, shader)) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        NM_V2_OK
+    })
+}
+
 /// Record a 64-bit GPU `CP_ALWAYS_ON_COUNTER` (19.2 MHz) sample into `dst` at `dst_offset`
 /// (8-byte aligned) at this point of the batch. Used for opt-in real GPU command-buffer times.
 #[unsafe(no_mangle)]

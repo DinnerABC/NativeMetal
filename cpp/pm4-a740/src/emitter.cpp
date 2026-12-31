@@ -10949,6 +10949,17 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 // retires unless we explicitly drain it. One + four dwords.
                 st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
                 if (st != NM_EMIT_OK) return st;
+                // The diagnostic form owns the same validated 8-byte write
+                // destination. Drain each write before the next observation.
+                if (cmd.inline_args[1]) {
+                    const uint32_t words[] = {uint32_t(dst_va), uint32_t(dst_va >> 32),
+                                              uint32_t(cmd.inline_args[1])};
+                    st = writer.emit_pkt7(CP_MEM_WRITE, words, 3);
+                    if (st != NM_EMIT_OK) return st;
+                    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                    if (st != NM_EMIT_OK) return st;
+                    break;
+                }
                 const auto r2m0 = CP_REG_TO_MEM_0(
                     .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
                     .cnt = 2,

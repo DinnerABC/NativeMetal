@@ -8863,6 +8863,16 @@ static void test_metal4_q1_grid(id<MTLDevice> dev) {
     printf("PASS: metal4_q1_grid\n");
 }
 
+
+static void test_metal4_q1_telemetry(id<MTLDevice> dev) {
+    auto get = (id (*)(id, SEL))objc_msgSend;
+    NSDictionary *snap = get(dev, NSSelectorFromString(@"nmTelemetrySnapshot"));
+    assert(snap[@"timed_out_retained_count"] && snap[@"pending_bo_free_count"] && snap[@"submit_count"]);
+    id cb = [[dev newCommandQueue] commandBuffer];
+    assert([get(cb, NSSelectorFromString(@"nmBreadcrumbSnapshot")) count] == 0);
+    printf("PASS: metal4_q1_telemetry\n");
+}
+
 static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) {
     NSError *err = nil;
     id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
@@ -13038,6 +13048,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_q1_timeout, dev);
         NMV2_RUN_TEST(test_metal4_q1_rid, dev);
         NMV2_RUN_TEST(test_metal4_q1_grid, dev);
+        NMV2_RUN_TEST(test_metal4_q1_telemetry, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_binary_script, dev);
