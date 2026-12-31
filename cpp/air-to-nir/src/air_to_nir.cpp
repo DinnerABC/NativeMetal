@@ -5648,7 +5648,18 @@ private:
                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
                        : static_cast<enum gl_access_qualifier>(0));
             nir_def *v = nullptr;
-            if (nc <= 4u) {
+            if (placement_arg(ptr.metal_index) && nc > 1 && eff_align < nc * elem_bytes) {
+                // Packed vectors can straddle a residency boundary.
+                nir_def *lanes[16];
+                for (unsigned k = 0; k < nc; ++k) {
+                    auto *lane = nir_iadd_imm(&b_, effective_global_va(ptr), k * elem_bytes);
+                    struct _nir_load_global_indices g{};
+                    g.align_mul = std::min<uint32_t>(eff_align, elem_bytes);
+                    g.access = gacc;
+                    lanes[k] = _nir_build_load_global(&b_, 1, load_bs, placement_read(ptr, lane), g);
+                }
+                v = nir_vec(&b_, lanes, nc);
+            } else if (nc <= 4u) {
                 struct _nir_load_global_indices gidx{};
                 gidx.access = gacc;
                 gidx.align_mul = eff_align;
@@ -6258,6 +6269,20 @@ private:
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
+            if (placement_arg(ptr.metal_index) && nc > 1 && eff_align < nc * std::max(1u, bs / 8u)) {
+                const uint32_t bytes = std::max(1u, bs / 8u);
+                for (unsigned k = 0; k < nc; ++k) {
+                    if (!(wrmask & (1u << k))) continue;
+                    auto *lane = nir_iadd_imm(&b_, addr, k * bytes);
+                    auto *branch = nir_push_if(&b_, placement_valid(ptr, lane));
+                    struct _nir_store_global_indices g{};
+                    g.align_mul = std::min<uint32_t>(eff_align, bytes);
+                    g.write_mask = 1;
+                    _nir_build_store_global(&b_, nir_channel(&b_, sv, k), lane, g);
+                    nir_pop_if(&b_, branch);
+                }
+                return true;
+            }
             auto *resident = placement_valid(ptr, addr);
             auto *guard = resident ? nir_push_if(&b_, resident) : nullptr;
             const uint32_t elem_bytes = std::max(1u, bs / 8u);

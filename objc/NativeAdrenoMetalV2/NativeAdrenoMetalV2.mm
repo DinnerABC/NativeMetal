@@ -12865,7 +12865,7 @@ static void nm_v2_register_spi_protocols(void);
 // ============================================================================
 @class NMV2Heap;
 
-// Unbacked accesses are not safe yet. Never advertise tier 1.
+// Opt in to placement buffers for direct AIR compute bindings only.
 static bool nm_placement_enabled() {
     const char *flag = getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
     return flag && !strcmp(flag, "1");
@@ -16673,7 +16673,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (MTLResourceOptions)unfilteredResourceOptions { return _options; }
 - (NSUInteger)protectionOptions { return 0; }
 - (NSUInteger)resourceIndex { return 0; }
-- (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
+- (MTLBufferSparseTier)sparseBufferTier { return _placementMap ? MTLBufferSparseTier1 : MTLBufferSparseTierNone; }
 - (IOSurfaceRef)iosurface { return _iosurface; }
 - (IOSurfaceRef)_aneIOSurface { return _iosurface; }
 - (uint64_t)parentGPUAddress { return _parentGPUAddress ? _parentGPUAddress : _res.gpu_va; }
@@ -47517,7 +47517,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
         return nil;
     }
-    if (desc.placementSparsePageSize) {
+    if (nm_placement_enabled() && desc.placementSparsePageSize) {
         MTLSize tile = [self sparseTileSizeWithTextureType:desc.textureType pixelFormat:desc.pixelFormat
             sampleCount:desc.sampleCount sparsePageSize:desc.placementSparsePageSize];
         if (!tile.width || desc.width != tile.width || desc.height % tile.height || desc.height > 16384 ||

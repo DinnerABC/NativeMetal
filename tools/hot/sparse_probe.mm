@@ -33,13 +33,14 @@ int main(int argc,char **argv) {
       auto a=[d newBufferWithLength:5*page options:MTLResourceStorageModePrivate placementSparsePageSize:MTLSparsePageSize16];
       auto b=[d newBufferWithLength:5*page options:MTLResourceStorageModePrivate placementSparsePageSize:MTLSparsePageSize16];
       CHECK(a && b && heap && a.gpuAddress && b.gpuAddress && a.gpuAddress!=b.gpuAddress);
+      CHECK(a.sparseBufferTier==MTLBufferSparseTier1 && b.sparseBufferTier==MTLBufferSparseTier1);
       CHECK(!a.allocatedSize && !b.allocatedSize && !heap.usedSize);
       MTL4UpdateSparseBufferMappingOperation map[]={
           {MTLSparseTextureMappingModeMap,{1,1},1},{MTLSparseTextureMappingModeMap,{2,1},2}};
       [q updateBufferMappings:a heap:heap operations:map count:2];
       CHECK(a.allocatedSize==2*page && heap.usedSize==2*page);
       auto exchange=[&](id<MTLBuffer> buf, unsigned start, unsigned old, unsigned value)->int {
-        CHECK(buf.allocatedSize==2*page || !buf.allocatedSize);
+        CHECK(buf.allocatedSize<=2*page);
         uint32_t input[]={uint32_t((start+1)*page/4-16),value};
         auto params=[d newBufferWithBytes:input length:sizeof(input) options:MTLResourceStorageModeShared];
         auto out=[d newBufferWithLength:128 options:MTLResourceStorageModeShared];
@@ -76,7 +77,7 @@ int main(int argc,char **argv) {
         [q removeResidencySet:rs];
         auto words=(uint32_t *)out.contents;
         CHECK(words);
-        for (unsigned i=0;i<32;i++) CHECK(words[i]==(old?old+i:0));
+        for (unsigned i=0;i<32;i++) CHECK(words[i]==((old && (buf.allocatedSize!=page || i<16))?old+i:0));
         return 0;
       };
       CHECK(!exchange(a,1,0,100));
@@ -104,7 +105,13 @@ int main(int argc,char **argv) {
       CHECK(!b.allocatedSize);
       [q updateBufferMappings:a heap:heap operations:map count:2];
       CHECK(!exchange(a,1,400,500));
-      unmap.bufferRange.location=1;
+      unmap.bufferRange=NSMakeRange(2,1);
+      [q updateBufferMappings:a heap:nil operations:&unmap count:1];
+      CHECK(a.allocatedSize==page && !exchange(a,1,500,500));
+      [q updateBufferMappings:a heap:heap operations:map+1 count:1];
+      CHECK(!exchange(a,1,500,600));
+      puts("Tier 1 mixed resident and hole PASS");
+      unmap.bufferRange=NSMakeRange(1,2);
       [q updateBufferMappings:a heap:nil operations:&unmap count:1];
       CHECK(!a.allocatedSize);
       printf("heap=%ld sparse cross-page compute, bidirectional alias, unmap and rebind PASS\n",(long)type);
