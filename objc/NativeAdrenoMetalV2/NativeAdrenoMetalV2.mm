@@ -55639,6 +55639,9 @@ extern "C" uint64_t nm_v2_test_device_cache_epoch(id devObj) {
     [st->_ioSurfaceRootCond unlock];
     return e;
 }
+extern "C" id nm_q1_lookup(id dev, int kind, uint64_t rid) {
+    return (kind == 0 ? nmTextures : kind == 1 ? nmSamplers : nmTensors).lookup(rid, dev);
+}
 extern "C" BOOL nm_q1_mock_timeout(id<MTLDevice> dev) {
     NMV2DeviceState *st = nm_v2_state(dev);
     __weak id weakChild, weakResource;

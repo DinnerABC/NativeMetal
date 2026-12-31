@@ -11,6 +11,72 @@
 #include <time.h>
 #include <unordered_map>
 
+// A weak load promotes atomically with respect to dealloc. The numeric
+// identity is only for unregister (weak references may already be zero).
+struct NMWeakRIDRegistry {
+    struct Key {
+        uintptr_t device;
+        uint64_t rid;
+        bool operator==(const Key &k) const { return device == k.device && rid == k.rid; }
+    };
+    struct Hash {
+        size_t operator()(Key k) const { return (k.device >> 4) ^ k.rid; }
+    };
+    struct Entry { __weak id object; uintptr_t identity; };
+    NMV2Lock lock{};
+    std::unordered_map<Key, Entry, Hash> entries;
+    std::unordered_map<uintptr_t, Key> owners;
+    std::atomic<uint64_t> epoch{1};
+
+    void bind(uint64_t rid, id object) {
+        if (!rid || !object) return;
+        id dev = [object device];
+        if (!dev) return;
+        Key key{(uintptr_t)(__bridge void *)dev, rid};
+        uintptr_t owner = (uintptr_t)(__bridge void *)object;
+        NMV2_LOCK_RAW(lock) {
+            auto old = owners.find(owner);
+            if (old != owners.end()) {
+                if (old->second == key) return;
+                entries.erase(old->second);
+            }
+            auto &entry = entries[key];
+            owners.erase(entry.identity);
+            entry.identity = owner;
+            entry.object = object;
+            owners[owner] = key;
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+    void remove(__unsafe_unretained id object) {
+        uintptr_t owner = (uintptr_t)(__bridge void *)object;
+        NMV2_LOCK_RAW(lock) {
+            auto it = owners.find(owner);
+            if (it == owners.end()) return;
+            entries.erase(it->second);
+            owners.erase(it);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+    id lookup(uint64_t rid, id dev) {
+        if (!rid || !dev) return nil;
+        id result = nil;
+        NMV2_LOCK_RAW(lock) {
+            auto it = entries.find({(uintptr_t)(__bridge void *)dev, rid});
+            if (it != entries.end()) result = it->second.object;
+        }
+        return [result device] == dev ? result : nil;
+    }
+};
+
+static auto &nmTextures = *new NMWeakRIDRegistry;
+static auto &nmSamplers = *new NMWeakRIDRegistry;
+static auto &nmTensors = *new NMWeakRIDRegistry;
+static inline void nm_v2_mtl4_register_tex_rid(uint64_t rid, NMV2Texture *tex) { nmTextures.bind(rid, tex); }
+static inline void nm_v2_mtl4_unregister_tex_owner(NMV2Texture *tex) { nmTextures.remove(tex); }
+static inline void nm_v2_mtl4_register_smp_rid(uint64_t rid, NMV2SamplerState *smp) { nmSamplers.bind(rid, smp); }
+static inline void nm_v2_mtl4_unregister_smp_owner(NMV2SamplerState *smp) { nmSamplers.remove(smp); }
+
 #include "NativeAdrenoMetalV2_MTL4_Tensor.inc"
 
 // ---------------------------------------------------------------------------
@@ -33,134 +99,6 @@ static inline BOOL nm_v2_metal4_enabled(void) {
     const char *en = getenv("NM_V2_ENABLE_METAL4");
     return (en && en[0] != '\0' && en[0] != '0') ? YES : NO;
 #endif
-}
-
-static os_unfair_lock gNmV2Mtl4RidLock = OS_UNFAIR_LOCK_INIT;
-static std::atomic<uint64_t> gNmV2Mtl4TexEpoch{1ULL};
-static std::atomic<uint64_t> gNmV2Mtl4SmpEpoch{1ULL};
-static std::unordered_map<uint64_t, __unsafe_unretained NMV2Texture *> &nm_v2_mtl4_tex_by_rid(void) {
-    static auto *m = new std::unordered_map<uint64_t, __unsafe_unretained NMV2Texture *>();
-    return *m;
-}
-static std::unordered_map<const void *, uint64_t> &nm_v2_mtl4_rid_by_tex(void) {
-    static auto *m = new std::unordered_map<const void *, uint64_t>();
-    return *m;
-}
-static std::unordered_map<uint64_t, __unsafe_unretained NMV2SamplerState *> &nm_v2_mtl4_smp_by_rid(void) {
-    static auto *m = new std::unordered_map<uint64_t, __unsafe_unretained NMV2SamplerState *>();
-    return *m;
-}
-static std::unordered_map<const void *, uint64_t> &nm_v2_mtl4_rid_by_smp(void) {
-    static auto *m = new std::unordered_map<const void *, uint64_t>();
-    return *m;
-}
-
-static inline void nm_v2_mtl4_register_tex_rid(uint64_t rid, NMV2Texture *tex) {
-    if (rid == 0ULL || !tex) return;
-    os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto &texByRid = nm_v2_mtl4_tex_by_rid();
-    auto &ridByTex = nm_v2_mtl4_rid_by_tex();
-    // A repeated getter must still detect a resource ID recycled by a different owner.
-    auto current = texByRid.find(rid);
-    if (current != texByRid.end() && current->second == tex) {
-        os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-        return;
-    }
-    auto oldIt = ridByTex.find((__bridge const void *)tex);
-    if (oldIt != ridByTex.end() && oldIt->second != rid) {
-        auto rev = texByRid.find(oldIt->second);
-        if (rev != texByRid.end() && rev->second == tex) {
-            texByRid.erase(rev);
-        }
-    }
-    texByRid[rid] = tex;
-    ridByTex[(__bridge const void *)tex] = rid;
-    gNmV2Mtl4TexEpoch.fetch_add(1ULL, std::memory_order_release);
-    os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-}
-
-static inline void nm_v2_mtl4_unregister_tex_owner(NMV2Texture *tex) {
-    if (!tex) return;
-    os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto &texByRid = nm_v2_mtl4_tex_by_rid();
-    auto &ridByTex = nm_v2_mtl4_rid_by_tex();
-    auto it = ridByTex.find((__bridge const void *)tex);
-    if (it != ridByTex.end()) {
-        auto rev = texByRid.find(it->second);
-        if (rev != texByRid.end() && rev->second == tex) {
-            texByRid.erase(rev);
-        }
-        ridByTex.erase(it);
-        gNmV2Mtl4TexEpoch.fetch_add(1ULL, std::memory_order_release);
-    }
-    os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-}
-
-static inline NMV2Texture *nm_v2_mtl4_lookup_tex_rid(uint64_t rid) {
-    if (rid == 0ULL) return nil;
-    NMV2Texture *result = nil;
-    os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto &texByRid = nm_v2_mtl4_tex_by_rid();
-    auto it = texByRid.find(rid);
-    if (it != texByRid.end()) {
-        result = it->second;
-    }
-    os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-    return result;
-}
-
-static inline void nm_v2_mtl4_register_smp_rid(uint64_t rid, NMV2SamplerState *smp) {
-    if (rid == 0ULL || !smp) return;
-    os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto &smpByRid = nm_v2_mtl4_smp_by_rid();
-    auto &ridBySmp = nm_v2_mtl4_rid_by_smp();
-    // A repeated getter must still detect a resource ID recycled by a different owner.
-    auto current = smpByRid.find(rid);
-    if (current != smpByRid.end() && current->second == smp) {
-        os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-        return;
-    }
-    auto oldIt = ridBySmp.find((__bridge const void *)smp);
-    if (oldIt != ridBySmp.end() && oldIt->second != rid) {
-        auto rev = smpByRid.find(oldIt->second);
-        if (rev != smpByRid.end() && rev->second == smp) {
-            smpByRid.erase(rev);
-        }
-    }
-    smpByRid[rid] = smp;
-    ridBySmp[(__bridge const void *)smp] = rid;
-    gNmV2Mtl4SmpEpoch.fetch_add(1ULL, std::memory_order_release);
-    os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-}
-
-static inline void nm_v2_mtl4_unregister_smp_owner(NMV2SamplerState *smp) {
-    if (!smp) return;
-    os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto &smpByRid = nm_v2_mtl4_smp_by_rid();
-    auto &ridBySmp = nm_v2_mtl4_rid_by_smp();
-    auto it = ridBySmp.find((__bridge const void *)smp);
-    if (it != ridBySmp.end()) {
-        auto rev = smpByRid.find(it->second);
-        if (rev != smpByRid.end() && rev->second == smp) {
-            smpByRid.erase(rev);
-        }
-        ridBySmp.erase(it);
-        gNmV2Mtl4SmpEpoch.fetch_add(1ULL, std::memory_order_release);
-    }
-    os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-}
-
-static inline NMV2SamplerState *nm_v2_mtl4_lookup_smp_rid(uint64_t rid) {
-    if (rid == 0ULL) return nil;
-    NMV2SamplerState *result = nil;
-    os_unfair_lock_lock(&gNmV2Mtl4RidLock);
-    auto &smpByRid = nm_v2_mtl4_smp_by_rid();
-    auto it = smpByRid.find(rid);
-    if (it != smpByRid.end()) {
-        result = it->second;
-    }
-    os_unfair_lock_unlock(&gNmV2Mtl4RidLock);
-    return result;
 }
 
 static inline NMV2Buffer *nm_v2_mtl4_lookup_buf_va_ex(NMV2DeviceState *st,
@@ -448,7 +386,7 @@ struct NMV2MTL4SmpBinding {
         return;
     }
     [self _bindAddress:resourceID._impl attributeStride:0u atIndex:bindingIndex];
-    _buffers[bindingIndex].tensor = nm_v2_mtl4_lookup_tensor_rid(resourceID._impl);
+    _buffers[bindingIndex].tensor = nmTensors.lookup(resourceID._impl, _device);
 }
 
 - (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
@@ -458,7 +396,7 @@ struct NMV2MTL4SmpBinding {
     }
     NMV2MTL4TexBinding &slot = _textures[bindingIndex];
     const uint64_t rid = resourceID._impl;
-    const uint64_t curEpoch = gNmV2Mtl4TexEpoch.load(std::memory_order_acquire);
+    const uint64_t curEpoch = nmTextures.epoch.load(std::memory_order_acquire);
     if (slot.rid == rid && (rid == 0ULL || (slot.cachedTex && slot.resolvedEpoch == curEpoch))) return;
     slot.resolvedEpoch = curEpoch;
     slot.rid = rid;
@@ -472,7 +410,7 @@ struct NMV2MTL4SmpBinding {
         // reuse it after a registry change, or extend its lifetime past unbind.
         const auto &other = _textures[bindingIndex ^ 1u];
         NMV2Texture *tex = other.rid == rid && other.resolvedEpoch == curEpoch && other.cachedTex
-            ? other.cachedTex : nm_v2_mtl4_lookup_tex_rid(rid);
+            ? other.cachedTex : nmTextures.lookup(rid, _device);
         if (slot.cachedTex != tex) slot.cachedTex = tex;
         _texMask[word] |= bit;
     }
@@ -487,7 +425,7 @@ struct NMV2MTL4SmpBinding {
     }
     NMV2MTL4SmpBinding &slot = _samplers[bindingIndex];
     const uint64_t rid = resourceID._impl;
-    const uint64_t curEpoch = gNmV2Mtl4SmpEpoch.load(std::memory_order_acquire);
+    const uint64_t curEpoch = nmSamplers.epoch.load(std::memory_order_acquire);
     if (slot.rid == rid && (rid == 0ULL || (slot.cachedSmp && slot.resolvedEpoch == curEpoch))) return;
     slot.resolvedEpoch = curEpoch;
     slot.rid = rid;
@@ -499,7 +437,7 @@ struct NMV2MTL4SmpBinding {
         // reuse it after a registry change, or extend its lifetime past unbind.
         const auto &other = _samplers[bindingIndex ^ 1u];
         NMV2SamplerState *smp = other.rid == rid && other.resolvedEpoch == curEpoch && other.cachedSmp
-            ? other.cachedSmp : nm_v2_mtl4_lookup_smp_rid(rid);
+            ? other.cachedSmp : nmSamplers.lookup(rid, _device);
         if (slot.cachedSmp != smp) slot.cachedSmp = smp;
         _smpMask |= (1u << bindingIndex);
     }

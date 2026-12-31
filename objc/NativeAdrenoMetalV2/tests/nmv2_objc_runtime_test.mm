@@ -8811,6 +8811,40 @@ static void test_metal4_q1_timeout(id<MTLDevice> dev) {
     printf("PASS: metal4_q1_timeout\n");
 }
 
+extern "C" id nm_q1_lookup(id, int, uint64_t);
+static void test_metal4_q1_rid(id<MTLDevice> dev) {
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_apply(4, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t) {
+        for (int i = 0; i < 128; ++i) @autoreleasepool {
+            MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+            NSInteger dims[] = {4,3};
+            td.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dims];
+            td.dataType = MTLTensorDataTypeFloat32;
+            td.usage = MTLTensorUsageCompute;
+            td.resourceOptions = MTLResourceStorageModeShared;
+            id<MTLTensor> tensor = [dev newTensorWithDescriptor:td error:nil];
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:[MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]];
+            id<MTLSamplerState> sampler = [dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+            uint64_t ids[] = {tex.gpuResourceID._impl, sampler.gpuResourceID._impl, tensor.gpuResourceID._impl};
+            id objects[] = {tex, sampler, tensor};
+            for (int k = 0; k < 3; ++k) {
+                assert(objects[k] && nm_q1_lookup(dev, k, ids[k]) == objects[k]);
+                assert(!nm_q1_lookup([NSObject new], k, ids[k]));
+                uint64_t rid = ids[k];
+                dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                    @autoreleasepool {
+                        id obj = nm_q1_lookup(dev, k, rid);
+                        if (obj) assert([obj device] == dev && [obj gpuResourceID]._impl == rid);
+                    }
+                });
+            }
+        }
+    });
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    printf("PASS: metal4_q1_rid\n");
+}
+
 static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) {
     NSError *err = nil;
     id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
@@ -12984,6 +13018,7 @@ int main() {
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_q1_timeout, dev);
+        NMV2_RUN_TEST(test_metal4_q1_rid, dev);
         NMV2_RUN_TEST(test_metal4_argtable_unbinding_and_compute_cache, dev);
         NMV2_RUN_TEST(test_metal4_compute_and_counter_fences, dev);
         NMV2_RUN_TEST(test_metal4_binary_script, dev);

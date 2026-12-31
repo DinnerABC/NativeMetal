@@ -196,40 +196,6 @@ static void nm_v2_tensor_strided_copy_bytes(uint8_t *dstBase,
 
 @class NMV2Tensor;
 
-static os_unfair_lock gNmV2Mtl4TensorRegLock = OS_UNFAIR_LOCK_INIT;
-static std::unordered_map<uint64_t, __unsafe_unretained NMV2Tensor *> &nm_v2_mtl4_tensor_by_rid(void) {
-    static auto *m = new std::unordered_map<uint64_t, __unsafe_unretained NMV2Tensor *>();
-    return *m;
-}
-
-static inline void nm_v2_mtl4_register_tensor(uint64_t rid, NMV2Tensor *tensor) {
-    if (rid == 0ULL || !tensor) return;
-    os_unfair_lock_lock(&gNmV2Mtl4TensorRegLock);
-    nm_v2_mtl4_tensor_by_rid()[rid] = tensor;
-    os_unfair_lock_unlock(&gNmV2Mtl4TensorRegLock);
-}
-
-static inline void nm_v2_mtl4_unregister_tensor(uint64_t rid, NMV2Tensor *tensor) {
-    if (rid == 0ULL) return;
-    os_unfair_lock_lock(&gNmV2Mtl4TensorRegLock);
-    auto &tensorByRid = nm_v2_mtl4_tensor_by_rid();
-    auto it = tensorByRid.find(rid);
-    if (it != tensorByRid.end() && it->second == tensor) {
-        tensorByRid.erase(it);
-    }
-    os_unfair_lock_unlock(&gNmV2Mtl4TensorRegLock);
-}
-
-static inline NMV2Tensor *nm_v2_mtl4_lookup_tensor_rid(uint64_t rid) {
-    if (rid == 0ULL) return nil;
-    os_unfair_lock_lock(&gNmV2Mtl4TensorRegLock);
-    auto &tensorByRid = nm_v2_mtl4_tensor_by_rid();
-    auto it = tensorByRid.find(rid);
-    __strong NMV2Tensor *res = (it != tensorByRid.end()) ? it->second : nil;
-    os_unfair_lock_unlock(&gNmV2Mtl4TensorRegLock);
-    return res;
-}
-
 @interface NMV2Tensor : NMV2Object <MTLTensor> {
 @public
     __weak id<MTLDevice> _device;
@@ -341,12 +307,12 @@ static inline NMV2Tensor *nm_v2_mtl4_lookup_tensor_rid(uint64_t rid) {
         if (rank == 2) words[10+i] = (uint32_t)dims[i];
     }
     _gpuRid = _airDescriptor.gpuAddress;
-    nm_v2_mtl4_register_tensor(_gpuRid, self);
+    nmTensors.bind(_gpuRid, self);
     return self;
 }
 
 - (void)dealloc {
-    nm_v2_mtl4_unregister_tensor(_gpuRid, self);
+    nmTensors.remove(self);
 }
 
 // MTLAllocation / MTLResource
