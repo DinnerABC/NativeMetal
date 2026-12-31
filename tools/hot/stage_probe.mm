@@ -218,8 +218,10 @@ int main(int argc,char **argv) {
     auto shared=[d newArgumentTableWithDescriptor:textures error:&error];
     CHECK(shared);
     [shared setTexture:rt.gpuResourceID atIndex:0];
-    for (int variant : {-1,1,2,3,4,5,6,7,8,9,10,11,12,13,14}) {
+    for (int variant : {-1,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}) {
         bool direct=variant>1;
+        bool tilePass=variant==13 || variant==14;
+        bool indirectDraw=(variant>=10 && variant<=12) || variant==15;
         bool culled=variant==3;
         int direction=direct?0:variant;
         float shift=direction*.5f;
@@ -228,7 +230,7 @@ int main(int argc,char **argv) {
         auto args=[d newArgumentTableWithDescriptor:ad error:&error];
         CHECK(offsets && args);
         [args setAddress:offsets.gpuAddress atIndex:0];
-        const uint32_t dimensions[]={variant==12?0u:2u,variant==10?2u:1u,variant==10?2u:1u};
+        const uint32_t dimensions[]={variant==15?UINT32_MAX:variant==12?0u:2u,variant==10?2u:1u,variant==10?2u:1u};
         auto source=[d newBufferWithBytes:dimensions length:12 options:MTLResourceStorageModeShared];
         auto indirect=[d newBufferWithLength:32 options:MTLResourceStorageModePrivate];
         auto resources=[d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
@@ -236,7 +238,7 @@ int main(int argc,char **argv) {
         [resources addAllocation:rt]; [resources addAllocation:offsets];
         [resources commit]; [q addResidencySet:resources];
         auto pass=[MTL4RenderPassDescriptor new];
-        if (variant>=13) { pass.tileWidth=16; pass.tileHeight=16; }
+        if (tilePass) { pass.tileWidth=16; pass.tileHeight=16; }
         pass.colorAttachments[0].texture=rt;
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;
         pass.colorAttachments[0].storeAction=MTLStoreActionStore;
@@ -244,16 +246,23 @@ int main(int argc,char **argv) {
         auto command=[d newCommandBuffer];
         auto arena=[d newCommandAllocator];
         [command beginCommandBufferWithAllocator:arena];
-        if (variant>=10 && variant<=12) {
+        if (indirectDraw) {
             auto copy=[command computeCommandEncoder];
             [copy copyFromBuffer:source sourceOffset:0 toBuffer:indirect destinationOffset:4 size:12];
             [copy endEncoding];
         }
         auto render=[command renderCommandEncoderWithDescriptor:pass];
-        [render setRenderPipelineState:variant>=13?shapes[0]:variant>=10?(variant==11?variable:gridDirect):variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
+        id<MTLRenderPipelineState> selected=direct?standalone:meshPS;
+        if (tilePass) selected=shapes[0];
+        else if (indirectDraw) selected=variant==11?variable:gridDirect;
+        else if (variant>=7) selected=shapes[variant-7];
+        else if (variant==6) selected=variable;
+        else if (variant==5) selected=gridPS;
+        else if (variant==4) selected=gridDirect;
+        [render setRenderPipelineState:selected];
         [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
-        if (variant>=10 && variant<=12) {
+        if (indirectDraw) {
             [render drawMeshThreadgroupsWithIndirectBuffer:indirect.gpuAddress+4 threadsPerObjectThreadgroup:one
                               threadsPerMeshThreadgroup:variant==11?MTLSizeMake(4,1,1):one];
         } else if (variant>=7) {
@@ -276,7 +285,7 @@ int main(int argc,char **argv) {
             [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
         else
             [render drawMeshThreads:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
-        if (variant>=13) {
+        if (tilePass) {
             [render setRenderPipelineState:variant==13?attachment:implicit];
             if (variant==13) [render setArgumentTable:shared atStages:MTLRenderStageTile];
             [render dispatchThreadsPerTile:MTLSizeMake(16,16,1)];
@@ -310,13 +319,13 @@ int main(int argc,char **argv) {
             uint32_t ref=covered?0xff0000ffu:0xff000000u;
             if (variant==4 || variant==10) ref=0xff000000u|(((x/32)^(y/16)^(y/32))&1)*255;
             if (variant>=5 && variant!=10) ref=0xff000000u|((x/32)^((x/16)&1))*255|((y/16)&1)*0xff00|(y/32)*0xff0000;
-            if (((variant==6 || variant==11) && y>=48) || variant==12) ref=0xff000000u;
+            if (((variant==6 || variant==11) && y>=48) || variant==12 || variant==15) ref=0xff000000u;
             if (variant==7) ref=x+y<63?0xff0000ffu:0xff00ff00u;
             if (variant==8) ref=x>=8 && x<56 && (y==16 || y==48)?
                 (y==16?0xff0000ffu:0xff00ff00u):0xff000000u;
-            if (variant==9) ref=y==16 && (x==16 || x==48)?
-                (x==16?0xff0000ffu:0xff00ff00u):0xff000000u;
-            if (variant>=13) {
+            if (variant==9) ref=abs(y-16)<=1 && (abs(x-16)<=1 || abs(x-48)<=1)?
+                (x<32?0xff0000ffu:0xff00ff00u):0xff000000u;
+            if (tilePass) {
                 ref=x+y<63?0xffff0000u:0xff0000ffu;
                 if (x>=8 && x<56 && (y==16 || y==48)) ref=y==16?0xff0000ffu:0xff00ff00u;
             }

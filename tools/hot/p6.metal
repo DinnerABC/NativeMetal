@@ -155,7 +155,7 @@ fragment float4 edgeColor(EdgeInput v [[stage_in]]) {
 }
 [[mesh]] void dots(metal::mesh<DotVertex,EdgeData,2,3,topology::point> m) {
     for (uint i=0;i<2;i++) {
-        m.set_vertex(i,DotVertex{float4(float(i)-.484375f,.484375f,0,1),1,short2(-7,260),uchar2(201,3)});
+        m.set_vertex(i,DotVertex{float4(float(i)-.484375f,.484375f,0,1),3,short2(-7,260),uchar2(201,3)});
         m.set_index(i,uchar(i));
     }
     m.set_primitive(0,EdgeData{0,float4(1)});
