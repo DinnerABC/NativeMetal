@@ -879,6 +879,9 @@ private:
 
     static bool disable_argbuf_tp_promote() {
         static const bool sOff = []() {
+            // Promoted SSBO/UBO loads bypass the global address residency check.
+            const char *sparse = std::getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
+            if (sparse && !std::strcmp(sparse,"1")) return true;
             const char *e1 = std::getenv("NM_AIR_DISABLE_ARGBUF_TP_PROMOTE");
             const char *e2 = std::getenv("NM_AIR_DISABLE_ARGBUF_UBO_PROMOTE");
             return (e1 && e1[0] != '\0' && e1[0] != '0') ||
@@ -897,6 +900,9 @@ private:
 
     static bool disable_as1_ubo_promote() {
         static const bool sOff = []() {
+            // Promoted SSBO/UBO loads bypass the global address residency check.
+            const char *sparse = std::getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
+            if (sparse && !std::strcmp(sparse,"1")) return true;
             const char *e = std::getenv("NM_AIR_DISABLE_AS1_UBO_PROMOTE");
             return e && e[0] != '\0' && e[0] != '0';
         }();
@@ -7626,7 +7632,8 @@ private:
             if (returns_sparse_struct) {
                 out.is_agg = true;
                 AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = live ? nir_b2i8(&b_, live) : nir_imm_intN_t(&b_, 1, 8);
+                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; // AIR returns a fault bit. sparse_color::resident() inverts its low bit.
+                rval.ssa = live ? nir_b2i8(&b_, nir_inot(&b_, live)) : nir_imm_intN_t(&b_, 0, 8);
                 out.agg = {cval, rval};
             } else {
                 out.ssa = color_res;

@@ -16621,7 +16621,8 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 // The first 256 bytes remain zero and serve guarded loads.
 static NMV2Buffer *nm_sparse_directory(NMV2DeviceState *st) {
     if (!st || !st->_dev) return nil;
-    std::lock_guard<std::mutex> lock(st->_sparseDirectoryLock); {
+    {
+        std::lock_guard<std::mutex> lock(st->_sparseDirectoryLock);
         if (!st->_sparseDirectory) {
             st->_sparseBase = nm_v2_placement_window(st->_dev);
             if (!st->_sparseBase) return nil;
@@ -47304,8 +47305,6 @@ static NSUInteger nm_q2_texture_count(bool owners);
     if (!buf->_placementMap) return nil;
     memset(nm_sparse_flags(buf), 0, length / 4096);
     buf->_placementBytes = page;
-    buf->_device = (id<MTLDevice>)self;
-    buf->_backendBox = st->_backendBox;
     buf->_length = length;
     buf->_options = options;
     [st _registerBufferVa:buf->_res.gpu_va length:length res:buf->_res owner:buf];
