@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+use super::*;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_placement_alloc(
+    dev: *mut NmV2Device,
+    heap: u32,
+    bytes: u64,
+    page: u64,
+    out: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        let (Some(d), Some(out)) = (unsafe { dev.as_ref() }, unsafe { out.as_mut() }) else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_BACKEND;
+        };
+        g.sync_registry_generation();
+        let Ok(desc) = g.backend.placement_alloc(heap != 0, bytes, page) else {
+            return NM_V2_ERR_BACKEND;
+        };
+        if g.registry.register_resource(desc, None, None).is_err() {
+            let _ = g.backend.free_bo(desc.token);
+            return NM_V2_ERR_NO_RESOURCES;
+        }
+        *out = NmV2ResourceInfo {
+            token_id: desc.token.id,
+            token_generation: desc.token.generation,
+            token_kind: desc.token.kind,
+            token_flags: desc.token.flags,
+            gpu_va: desc.gpu_addr.va,
+            size_bytes: bytes,
+            cpu_ptr: std::ptr::null_mut(),
+            coherency_mode: desc.visibility.coherency_mode,
+            stride_bytes: desc.stride_bytes,
+        };
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_placement_update(
+    dev: *mut NmV2Device,
+    dst: *const NmV2ResourceInfo,
+    start: u64,
+    count: u64,
+    src: *const NmV2ResourceInfo,
+    offset: u64,
+) -> i32 {
+    guard_ffi(|| {
+        let (Some(d), Some(dst)) = (unsafe { dev.as_ref() }, unsafe { dst.as_ref() }) else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        let token = |r: &NmV2ResourceInfo| NmResourceToken {
+            id: r.token_id,
+            generation: r.token_generation,
+            kind: r.token_kind,
+            flags: r.token_flags,
+        };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_BACKEND;
+        };
+        g.poll_status_page_retire();
+        if g.last_completed_fence < g.last_submitted_fence {
+            return NM_V2_ERR_TIMEOUT;
+        }
+        match g.backend.placement_update(
+            token(dst),
+            start,
+            count,
+            unsafe { src.as_ref() }.map(token),
+            offset,
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(e) => {
+                eprintln!("placement update failed: {e:?}");
+                NM_V2_ERR_BACKEND
+            }
+        }
+    })
+}

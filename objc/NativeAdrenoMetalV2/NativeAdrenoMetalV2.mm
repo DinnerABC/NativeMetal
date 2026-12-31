@@ -12865,8 +12865,15 @@ static void nm_v2_register_spi_protocols(void);
 // ============================================================================
 @class NMV2Heap;
 
+// Unbacked accesses are not safe yet. Never advertise tier 1.
+static bool nm_placement_enabled() {
+    const char *flag = getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
+    return flag && !strcmp(flag, "1");
+}
+
 @interface NMV2Buffer : NMV2Object <MTLBuffer> {
 @public
+    NSUInteger _placementBytes;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
@@ -13108,6 +13115,7 @@ struct NMV2QuarantinedHeapPins {
 
 @interface NMV2Heap : NMV2Object <MTLHeap> {
 @public
+    NSUInteger _placementBytes;
     NMV2Lock _lock;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
@@ -20859,7 +20867,7 @@ static void nm_v2_heap_reserve_locked(NMV2Heap *heap, uint64_t start, uint64_t e
                   align:(uint64_t)align
          explicitOffset:(NSUInteger)explicitOff
       hasExplicitOffset:(BOOL)hasExplicit {
-    if (!outOffset || size == 0 || align == 0 || (align & (align - 1ULL)) != 0ULL) return NO;
+    if (_placementBytes || !outOffset || size == 0 || align == 0 || (align & (align - 1ULL)) != 0ULL) return NO;
     NMV2_LOCK(self) {
         if (_backingPurged || _res.token_id == 0) return NO;
         if (hasExplicit) {
@@ -47138,6 +47146,23 @@ static NSUInteger nm_q2_texture_count(bool owners);
     return buf;
 }
 
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+             placementSparsePageSize:(MTLSparsePageSize)size {
+    auto *st = nm_v2_state(self);
+    NSUInteger page = [self sparseTileSizeInBytesForSparsePageSize:size];
+    if (!nm_placement_enabled() || !st || !st->_dev || !page || !length || length % page ||
+        (options & MTLResourceStorageModeMask) != MTLResourceStorageModePrivate) return nil;
+    NMV2Buffer *buf = [[NMV2Buffer alloc] init];
+    if (!buf || nm_v2_placement_alloc(st->_dev, 0, length, page, &buf->_res)) return nil;
+    buf->_placementBytes = page;
+    buf->_device = (id<MTLDevice>)self;
+    buf->_backendBox = st->_backendBox;
+    buf->_length = length;
+    buf->_options = options;
+    [st _registerBufferVa:buf->_res.gpu_va length:length res:buf->_res owner:buf];
+    return buf;
+}
+
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     return [self _newOwnedBufferWithLength:length initialBytes:nullptr options:options];
 }
@@ -50493,6 +50518,19 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !descriptor || descriptor.size == 0) return nil;
+    if (nm_placement_enabled() && (descriptor.type == MTLHeapTypeSparse ||
+        (descriptor.type == MTLHeapTypePlacement && descriptor.maxCompatiblePlacementSparsePageSize))) {
+        NSUInteger page = [self sparseTileSizeInBytesForSparsePageSize:
+            descriptor.type == MTLHeapTypeSparse ? descriptor.sparsePageSize : descriptor.maxCompatiblePlacementSparsePageSize];
+        if (!page || descriptor.size % page || descriptor.storageMode != MTLStorageModePrivate) return nil;
+        NMV2Heap *heap = [[NMV2Heap alloc] init];
+        if (!heap || nm_v2_placement_alloc(st->_dev, 1, descriptor.size, page, &heap->_res)) return nil;
+        heap->_device = (id<MTLDevice>)self;
+        heap->_backendBox = st->_backendBox;
+        heap->_placementBytes = page;
+        heap->_desc = [descriptor copy];
+        return heap;
+    }
     static const bool sLogAllocs = []() {
         const char *e = getenv("NATIVE_METAL_LOG_ALLOCS");
         return e && e[0] != '\0' && e[0] != '0';

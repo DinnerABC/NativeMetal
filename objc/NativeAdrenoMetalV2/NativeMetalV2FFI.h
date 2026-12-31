@@ -111,6 +111,10 @@ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_press
 int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
 int32_t nm_v2_device_supports_ubwc_companion_state(NmV2Device *dev);
 
+int32_t nm_v2_placement_alloc(NmV2Device *, uint32_t heap, uint64_t bytes, uint64_t page, NmV2ResourceInfo *);
+int32_t nm_v2_placement_update(NmV2Device *, const NmV2ResourceInfo *dst, uint64_t start,
+                               uint64_t count, const NmV2ResourceInfo *src, uint64_t offset);
+
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
                              uint32_t height, uint32_t stride_bytes, uint64_t host_import_addr,

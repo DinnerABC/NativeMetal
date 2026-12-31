@@ -4174,20 +4174,60 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
     nm_v2_oslog_err("[NM-V2 MTL4] unsupported: copyTextureMappingsFromTexture: (sparse textures not implemented)");
 }
 
+// Synchronous experimental path. Serialize the barrier with submissions;
+// the backend also refuses to edit mappings with unretired GPU work.
+- (BOOL)_placementBarrier {
+    id<MTLCommandBuffer> cb = [_underlyingQueue commandBuffer];
+    if (!cb) return NO;
+    [self _drainPendingWaitsIntoCB:cb];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted;
+}
+
 - (void)updateBufferMappings:(id<MTLBuffer>)buffer
                         heap:(nullable id<MTLHeap>)heap
                   operations:(const MTL4UpdateSparseBufferMappingOperation *)operations
                        count:(NSUInteger)count {
-    (void)buffer; (void)heap; (void)operations; (void)count;
-    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: updateBufferMappings: (sparse buffers not implemented)");
+    if (!count) return;
+    NMV2Buffer *b = (NMV2Buffer *)buffer;
+    NMV2Heap *h = (NMV2Heap *)heap;
+    if (!operations || ![b isKindOfClass:NMV2Buffer.class] || b.device != _device || !b->_placementBytes ||
+        (h && (![h isKindOfClass:NMV2Heap.class] || h.device != _device || h->_placementBytes < b->_placementBytes))) {
+        nm_v2_oslog_err("invalid placement buffer or heap"); return;
+    }
+    std::unique_lock submit(_submitLock);
+    if (![self _placementBarrier]) { nm_v2_oslog_err("placement barrier failed"); return; }
+    for (NSUInteger i = 0; i < count; ++i) {
+        const auto &op = operations[i];
+        bool map = op.mode == MTLSparseTextureMappingModeMap;
+        if ((map && !h) || (!map && op.mode != MTLSparseTextureMappingModeUnmap) ||
+            nm_v2_placement_update(b->_backendBox->_dev, &b->_res, op.bufferRange.location,
+                                   op.bufferRange.length, map ? &h->_res : nullptr, map ? op.heapOffset : 0)) {
+            nm_v2_oslog_err("placement update failed at %lu", (unsigned long)i); return;
+        }
+    }
 }
 
 - (void)copyBufferMappingsFromBuffer:(id<MTLBuffer>)sourceBuffer
                             toBuffer:(id<MTLBuffer>)destinationBuffer
                           operations:(const MTL4CopySparseBufferMappingOperation *)operations
                                count:(NSUInteger)count {
-    (void)sourceBuffer; (void)destinationBuffer; (void)operations; (void)count;
-    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: copyBufferMappingsFromBuffer: (sparse buffers not implemented)");
+    if (!count) return;
+    NMV2Buffer *a = (NMV2Buffer *)sourceBuffer, *b = (NMV2Buffer *)destinationBuffer;
+    if (!operations || ![a isKindOfClass:NMV2Buffer.class] || ![b isKindOfClass:NMV2Buffer.class] ||
+        a.device != _device || b.device != _device || !a->_placementBytes || a->_placementBytes != b->_placementBytes) {
+        nm_v2_oslog_err("incompatible placement buffers"); return;
+    }
+    std::unique_lock submit(_submitLock);
+    if (![self _placementBarrier]) { nm_v2_oslog_err("placement barrier failed"); return; }
+    for (NSUInteger i = 0; i < count; ++i) {
+        const auto &op = operations[i];
+        if (nm_v2_placement_update(b->_backendBox->_dev, &b->_res, op.destinationOffset,
+                                   op.sourceRange.length, &a->_res, op.sourceRange.location)) {
+            nm_v2_oslog_err("placement copy failed at %lu", (unsigned long)i); return;
+        }
+    }
 }
 @end
 

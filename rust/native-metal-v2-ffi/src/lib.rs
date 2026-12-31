@@ -25235,3 +25235,5 @@ fn nm_prof_ctrs_geom() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("NATIVE_METAL_PROFILE_CTRS").as_deref(), Ok("3")))
 }
+
+mod placement;
