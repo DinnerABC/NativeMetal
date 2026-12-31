@@ -196,7 +196,7 @@ int main(int argc,char **argv) {
         if (!shapes[i]) NSLog(@"shape %u %@",i,error);
         CHECK(shapes[i]);
     }
-    for (int variant : {-1,1,2,3,4,5,6,7,8,9}) {
+    for (int variant : {-1,1,2,3,4,5,6,7,8,9,10,11,12}) {
         bool direct=variant>1;
         bool culled=variant==3;
         int direction=direct?0:variant;
@@ -206,7 +206,11 @@ int main(int argc,char **argv) {
         auto args=[d newArgumentTableWithDescriptor:ad error:&error];
         CHECK(offsets && args);
         [args setAddress:offsets.gpuAddress atIndex:0];
+        const uint32_t dimensions[]={variant==12?0u:2u,variant==10?2u:1u,variant==10?2u:1u};
+        auto source=[d newBufferWithBytes:dimensions length:12 options:MTLResourceStorageModeShared];
+        auto indirect=[d newBufferWithLength:32 options:MTLResourceStorageModePrivate];
         auto resources=[d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+        [resources addAllocation:indirect]; [resources addAllocation:source];
         [resources addAllocation:rt]; [resources addAllocation:offsets];
         [resources commit]; [q addResidencySet:resources];
         auto pass=[MTL4RenderPassDescriptor new];
@@ -217,11 +221,19 @@ int main(int argc,char **argv) {
         auto command=[d newCommandBuffer];
         auto arena=[d newCommandAllocator];
         [command beginCommandBufferWithAllocator:arena];
+        if (variant>=10) {
+            auto copy=[command computeCommandEncoder];
+            [copy copyFromBuffer:source sourceOffset:0 toBuffer:indirect destinationOffset:4 size:12];
+            [copy endEncoding];
+        }
         auto render=[command renderCommandEncoderWithDescriptor:pass];
-        [render setRenderPipelineState:variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
+        [render setRenderPipelineState:variant>=10?(variant==11?variable:gridDirect):variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
         [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
-        if (variant>=7) {
+        if (variant>=10) {
+            [render drawMeshThreadgroupsWithIndirectBuffer:indirect.gpuAddress+4 threadsPerObjectThreadgroup:one
+                              threadsPerMeshThreadgroup:variant==11?MTLSizeMake(4,1,1):one];
+        } else if (variant>=7) {
             [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
         } else if (variant==6) {
             [render drawMeshThreadgroups:MTLSizeMake(2,1,1) threadsPerObjectThreadgroup:one
@@ -266,9 +278,9 @@ int main(int argc,char **argv) {
             auto pixel=((uint32_t *)buf.contents)[64*y+x];
             red+=pixel==0xff0000ffu;
             uint32_t ref=covered?0xff0000ffu:0xff000000u;
-            if (variant==4) ref=0xff000000u|(((x/32)^(y/16)^(y/32))&1)*255;
-            if (variant>=5) ref=0xff000000u|((x/32)^((x/16)&1))*255|((y/16)&1)*0xff00|(y/32)*0xff0000;
-            if (variant==6 && y>=48) ref=0xff000000u;
+            if (variant==4 || variant==10) ref=0xff000000u|(((x/32)^(y/16)^(y/32))&1)*255;
+            if (variant>=5 && variant!=10) ref=0xff000000u|((x/32)^((x/16)&1))*255|((y/16)&1)*0xff00|(y/32)*0xff0000;
+            if (((variant==6 || variant==11) && y>=48) || variant==12) ref=0xff000000u;
             if (variant==7) ref=x+y<63?0xff0000ffu:0xff00ff00u;
             if (variant==8) ref=x>=8 && x<56 && (y==16 || y==48)?
                 (y==16?0xff0000ffu:0xff00ff00u):0xff000000u;
@@ -276,7 +288,7 @@ int main(int argc,char **argv) {
                 (x==16?0xff0000ffu:0xff00ff00u):0xff000000u;
             if (pixel!=ref && errors++<3) printf("variant=%d (%d,%d) got=%08x ref=%08x\n",variant,x,y,pixel,ref);
         }
-        printf("variant=%d object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",variant,!direct || variant==5 || variant==6,shift,culled,red,errors);
+        printf("variant=%d object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",variant,!direct || variant==5 || variant==6 || variant==11,shift,culled,red,errors);
         CHECK(errors==0);
     }
     return 0;

@@ -676,7 +676,8 @@ struct NMV2MTL4RenderSavedState {
 // Restricted compute-backed mesh path. Positions and indices stay on GPU.
 @interface NMV2MeshPipeline : NMV2RenderPipelineState {
 @public
-    id<MTLComputePipelineState> _objectKernel, _meshKernel;
+    id<MTLComputePipelineState> _objectKernel, _meshKernel, _gridGuard;
+    NSUInteger _capacity;
     id<MTLRenderPipelineState> _raster;
     MTLSize _objectSize, _meshSize;
     NSUInteger _objectLimit, _meshLimit, _stride, _indices, _children;
@@ -1868,6 +1869,10 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
 - (void)drawMeshThreadgroups:(MTLSize)grid
  threadsPerObjectThreadgroup:(MTLSize)objectSize
    threadsPerMeshThreadgroup:(MTLSize)meshSize {
+    [self _drawMesh:grid objectSize:objectSize meshSize:meshSize indirect:nil offset:0];
+}
+- (void)_drawMesh:(MTLSize)grid objectSize:(MTLSize)objectSize meshSize:(MTLSize)meshSize
+         indirect:(id<MTLBuffer>)input offset:(NSUInteger)offset {
     if (!grid.width || !grid.height || !grid.depth) return;
     auto p=_meshPipeline;
     auto valid=[](MTLSize t, MTLSize req, NSUInteger limit) {
@@ -1894,7 +1899,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     auto payload=[_device newBufferWithLength:p->_objectKernel?groups*16384:16384 options:MTLResourceStorageModeShared];
     auto gridArgs=[_device newBufferWithLength:p->_objectKernel?groups*16:16 options:MTLResourceStorageModeShared];
     auto record=[_device newBufferWithLength:records*p->_stride options:MTLResourceStorageModeShared];
-    if (!payload || !gridArgs || !record || !nm_v2_mtl4_ensure_render_enc(self)) {
+    id<MTLBuffer> checked=input?[_device newBufferWithLength:16 options:MTLResourceStorageModeShared]:nil;
+    if ((input && !checked) || !payload || !gridArgs || !record || !nm_v2_mtl4_ensure_render_enc(self)) {
         nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_BACKEND,@"Mesh storage or pass allocation failed");
         return;
     }
@@ -1907,6 +1913,21 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_BACKEND,@"Cannot begin mesh dispatch");
         return;
     }
+    if (input) {
+        // Read the arguments after preceding GPU writes. Never use a CPU
+        // snapshot or dispatch unbounded counts into fixed scratch storage.
+        [ce setComputePipelineState:p->_gridGuard];
+        [ce setBuffer:input offset:offset atIndex:0];
+        [ce setBuffer:checked offset:0 atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [ce setBuffer:nil offset:0 atIndex:0];
+        [ce setBuffer:nil offset:0 atIndex:1];
+    }
+    auto dispatch=[&](MTLSize size) {
+        if (checked) [ce dispatchThreadgroupsWithIndirectBuffer:checked indirectBufferOffset:0 threadsPerThreadgroup:size];
+        else [ce dispatchThreadgroups:grid threadsPerThreadgroup:size];
+    };
     if (p->_objectKernel) {
         [ce setComputePipelineState:p->_objectKernel];
         for (NSUInteger i=0;i<kNMV2MaxComputeBufferSlots;i++)
@@ -1915,7 +1936,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         if (_ot) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_ot,&cache);
         [ce setBuffer:payload offset:0 atIndex:14];
         [ce setBuffer:gridArgs offset:0 atIndex:15];
-        [ce dispatchThreadgroups:grid threadsPerThreadgroup:objectSize];
+        dispatch(objectSize);
         [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     for (NSUInteger i=0;i<kNMV2MaxComputeBufferSlots;i++)
@@ -1931,7 +1952,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         }
     } else {
         [ce setBuffer:record offset:0 atIndex:15];
-        [ce dispatchThreadgroups:grid threadsPerThreadgroup:meshSize];
+        dispatch(meshSize);
     }
     [ce endEncoding];
     nm_v2_mtl4_flush_render_tables(self);
@@ -1954,9 +1975,15 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                    threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
                      threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    (void)indirectBuffer; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
-    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : _underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 drawMeshThreadgroupsWithIndirectBuffer: is not implemented");
+    NSUInteger off=0;
+    auto buf=[self _resolveDrawBuf:indirectBuffer outOffset:&off];
+    if (!_meshPipeline || !indirectBuffer || (indirectBuffer&3) ||
+        !nm_v2_mtl4_valid_span(buf,off,sizeof(MTLDispatchThreadgroupsIndirectArguments))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_INVALID_ARG,@"Invalid indirect mesh arguments");
+        return;
+    }
+    [self _drawMesh:MTLSizeMake(_meshPipeline->_capacity,1,1) objectSize:threadsPerObjectThreadgroup
+           meshSize:threadsPerMeshThreadgroup indirect:buf offset:off];
 }
 - (void)dispatchThreadsPerTile:(MTLSize)t {
     auto p=_tilePipeline;
@@ -4615,9 +4642,17 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
             [source appendString:@"));"];
         }
         [source appendString:@"return o;}"];
+        p->_capacity=std::min<NSUInteger>(obj?16:256,(64u<<20)/p->_stride/p->_children);
+        [source appendFormat:@"kernel void nm_grid_guard(device const uint *a [[buffer(0)]],"
+            "device uint *b [[buffer(1)]]) {constexpr uint cap=%uu;"
+            "uint x=a[0],y=a[1],z=a[2];"
+            "bool ok=min(x,cap+1)*min(y,cap+1)*min(z,cap+1)<=cap && x && y && z;"
+            "b[0]=ok?x:0; b[1]=ok?y:0; b[2]=ok?z:0;}",(unsigned)p->_capacity];
         auto lib=[_device newLibraryWithSource:source options:nil error:error];
         if (!lib) return nil;
         auto render=[MTLRenderPipelineDescriptor new];
+        p->_gridGuard=[_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"nm_grid_guard"] error:error];
+        if (!p->_gridGuard) return nil;
         render.vertexFunction=[lib newFunctionWithName:@"nm_mesh_pull"];
         render.fragmentFunction=fs;
         render.colorAttachments[0].pixelFormat=m.colorAttachments[0].pixelFormat;
