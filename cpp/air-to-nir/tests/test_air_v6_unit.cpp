@@ -640,6 +640,42 @@ bool test_b1_p0_6_nested_struct_array_phi(struct ir3_compiler *ir3) {
 }
 
 // 6. B1-P0.7: Scalar (float) & vec2 (float2) + MSAA framebuffer fetch [[color(0)]] pass nir_validate!
+bool test_q2_half_dot(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    auto h = mb.t_half(), v = mb.t_vec(h, 3), v4 = mb.t_vec(h, 4);
+    auto dot = mb.add_func("air.dot.v3f16", mb.t_fn(h, {v,v}), true);
+    auto f = mb.add_func("edge_dot", mb.t_fn(v4, {v}), false);
+    auto zero = mb.add_const_null(v4), idx = mb.add_const_int(mb.t_int(32), 0);
+    mb.begin_func_body(f, 1);
+    auto x = mb.mod.functions[f].arg_value_ids[0];
+    AirInst call{}; call.kind = InstKind::Call; call.type_id = h;
+    call.callee_val_id = mb.mod.functions[dot].value_id;
+    call.operands = {x,x};
+    AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = v4;
+    ins.operands = {zero, mb.emit(f,0,call), idx};
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = v4;
+    ret.operands = {mb.emit(f,0,ins)};
+    mb.emit(f,0,ret,false);
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[f].value_id;
+    ep.func_name = "edge_dot";
+    AirArgMeta fb; fb.arg_index = 0; fb.kind = AirArgKind::RenderTargetInput; fb.location_index = 0;
+    ep.inputs = {fb};
+    AirOutputMeta rt; rt.kind = AirOutputKind::RenderTarget; rt.rt_index = 0;
+    ep.outputs = {rt};
+    LoweringOptions opts; opts.allow_fp16 = true; opts.capture_disasm = true;
+    auto res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+        res.disasm_text.find("mad.f16") != std::string::npos ||
+        res.disasm_text.find("mad.f32") == std::string::npos) {
+        fprintf(stderr,"[FAIL] half dot %s\n",res.error_detail.c_str());
+        return false;
+    }
+    puts("[PASS] Q2 half dot to IR3");
+    return true;
+}
+
 bool test_b1_p0_7_narrow_fb_fetch(struct ir3_compiler *ir3) {
     for (int mode = 0; mode < 3; ++mode) {
         ModBuilder mb;
@@ -8890,6 +8926,7 @@ int main() {
     if (!test_b1_p0_4_tex3way_phi_null(ir3)) ++failures;
     if (!test_b1_p0_5_multi_exit_helper_ptr(ir3)) ++failures;
     if (!test_b1_p0_6_nested_struct_array_phi(ir3)) ++failures;
+    if (!test_q2_half_dot(ir3)) ++failures;
     if (!test_b1_p0_7_narrow_fb_fetch(ir3)) ++failures;
     if (!test_b1_p0_8_irreducible_scc(ir3)) ++failures;
     if (!test_b2_p0_2_cs_dp_no_wgid(ir3)) ++failures;

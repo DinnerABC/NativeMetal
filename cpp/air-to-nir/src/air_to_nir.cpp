@@ -9566,7 +9566,15 @@ private:
             return true;
         }
         if (starts_with(op, "air.dot.") && a0() && a1()) {
-            out.ssa = nir_fdot(&b_, a0(), a1());
+            // A740 half MAD can flush individual subnormal products even
+            // when their sum is normal. Round once at the AIR dot boundary.
+            if (a0()->bit_size == 16) {
+                auto x = nir_f2f32(&b_, a0());
+                auto y = nir_f2f32(&b_, a1());
+                out.ssa = nir_f2f16(&b_, nir_fdot(&b_, x, y));
+            } else {
+                out.ssa = nir_fdot(&b_, a0(), a1());
+            }
             return true;
         }
         if (starts_with(op, "air.cross.") && a0() && a1()) {
@@ -9590,11 +9598,14 @@ private:
             return true;
         }
         if (starts_with(op, "air.normalize.") && a0()) {
-            nir_def *len2 = nir_fdot(&b_, a0(), a0());
+            const bool half = a0()->bit_size == 16;
+            nir_def *v = half ? nir_f2f32(&b_, a0()) : a0();
+            nir_def *len2 = nir_fdot(&b_, v, v);
             nir_def *zero = nir_imm_floatN_t(&b_, 0.0, len2->bit_size);
             nir_def *pos = nir_flt(&b_, zero, len2);
             nir_def *inv_len = nir_bcsel(&b_, pos, nir_frsq(&b_, len2), zero);
-            out.ssa = nir_fmul(&b_, a0(), inv_len);
+            out.ssa = nir_fmul(&b_, v, inv_len);
+            if (half) out.ssa = nir_f2f16(&b_, out.ssa);
             return true;
         }
         if (starts_with(op, "air.sign.") && a0()) {
