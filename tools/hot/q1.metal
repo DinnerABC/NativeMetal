@@ -31,3 +31,9 @@ fragment half4 edge(float4 p [[position]]) {
 kernel void tick(device uint *buf [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     buf[i] = i + 17;
 }
+
+fragment half4 accumulate(half4 previous [[color(0)]]) {
+    return previous + half4(0.125h, 0.25h, 0.0625h, 0.25h);
+}
+fragment half4 mark_depth() { return half4(1,0,0,1); }
+fragment half4 verify_depth() { return half4(0,1,0,1); }

@@ -84,8 +84,25 @@ static bool submit(id<MTL4CommandQueue> q,id<MTL4CommandBuffer> cb) {
 // identical per-target shading so a mid-encoder swap only forces a split.
 static bool mapped(id<MTLCommandQueue> q,id<MTLLibrary> lib,int mode) {
     auto d=q.device;
+    bool inherited=mode==4;
+    if(inherited) mode=0;
     int count=mode?2:4;
     auto p=pipeline(d,lib,mode?@"split":@"mrt",count);
+    if(inherited){
+        auto pd=[MTL4RenderPipelineDescriptor new];
+        auto vs=[MTL4LibraryFunctionDescriptor new];
+        auto fs=[MTL4LibraryFunctionDescriptor new];
+        vs.library=fs.library=lib;
+        vs.name=@"screen";
+        fs.name=@"mrt";
+        pd.vertexFunctionDescriptor=vs;
+        pd.fragmentFunctionDescriptor=fs;
+        pd.colorAttachmentMappingState=MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+        for(int j=0;j<4;j++) pd.colorAttachments[j].pixelFormat=fmt;
+        auto compiler=[d newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
+        p=[compiler newRenderPipelineStateWithDescriptor:pd dynamicLinkingDescriptor:nil
+                                      compilerTaskOptions:nil error:nil];
+    }
     auto pass=[MTL4RenderPassDescriptor new];
     pass.supportColorAttachmentMapping=YES;
     auto queue=[d newMTL4CommandQueue];
@@ -126,7 +143,7 @@ static bool mapped(id<MTLCommandQueue> q,id<MTLLibrary> lib,int mode) {
     [queue removeResidencySet:rs];
     for(int i=0;i<count;i++){
         NSString *name=mode?[NSString stringWithFormat:@"split_%c_%d",'A'+mode-1,i]:
-                            [NSString stringWithFormat:@"mrt_remap_%d",i];
+                            [NSString stringWithFormat:inherited?@"mrt_inherited_%d":@"mrt_remap_%d",i];
         CHECK(save(q,pass.colorAttachments[i].texture,name));
     }
     return true;
@@ -183,12 +200,97 @@ static bool classic(id<MTLCommandQueue> q,id<MTLLibrary> lib,bool trace) {
         CHECK([cb respondsToSelector:@selector(nmBreadcrumbSnapshot)]);
         NSDictionary *s=[(NSObject*)cb nmBreadcrumbSnapshot];
         NSLog(@"GPU breadcrumb %@",s);
+        auto stats=[(NSObject*)d nmTelemetrySnapshot];
+        bool sys=getenv("NATIVE_METAL_FORCE_SYSMEM") && !strcmp(getenv("NATIVE_METAL_FORCE_SYSMEM"),"1");
+        CHECK([stats[sys?@"sysmem_pass_count":@"gmem_pass_count"] intValue]>=2);
         constexpr int expected=2*(2+2*2+2);
         CHECK([s[@"read_status"] isEqual:@0] && [s[@"last"] intValue]==expected &&
               [s[@"total"] intValue]==expected && [s[@"records"] count]==expected);
     }
+    if(trace) puts("Q2 breadcrumb 16/16");
     for(int i=0;i<64;i++) CHECK(((uint32_t*)buf.contents)[i]==17u+(i%32));
     return save(q,targets[0],@"mip_swizzle") && save(q,targets[1],@"fp16_edge");
+}
+
+static bool fetchAccum(id<MTLCommandQueue> q,id<MTLLibrary> lib) {
+    auto d=q.device;
+    auto target=texture(d,fmt,N,N,MTLTextureUsageRenderTarget);
+    auto p=pipeline(d,lib,@"accumulate",1);
+    auto cb=[q commandBuffer];
+    CHECK(target && p && cb);
+    auto fused=[&]() -> long long {
+        if (![d respondsToSelector:@selector(nmTelemetrySnapshot)]) return -1;
+        return [[(NSObject*)d nmTelemetrySnapshot][@"gmem_fused_pass_count"] longLongValue];
+    };
+    auto start=fused();
+    for(int i=0;i<4;i++){
+        auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
+        auto a=rp.colorAttachments[0];
+        a.texture=target;
+        a.clearColor=MTLClearColorMake(0,0,0,0);
+        a.loadAction=i ? MTLLoadActionLoad : MTLLoadActionClear;
+        a.storeAction=MTLStoreActionStore;
+        auto e=[cb renderCommandEncoderWithDescriptor:rp];
+        CHECK(e);
+        [e setRenderPipelineState:p];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    }
+    CHECK(finish(cb));
+    printf("fetch_fused_delta=%lld\n",fused()-start);
+    return save(q,target,@"fetch_accum");
+}
+
+// A real store/load boundary. Red must survive on the left, green can
+// replace red only where both depth and stencil survived the first pass.
+static bool depthSplit(id<MTLCommandQueue> q,id<MTLLibrary> lib) {
+    auto d=q.device;
+    constexpr auto ds=MTLPixelFormatDepth32Float_Stencil8;
+    auto color=texture(d,fmt,N,N,MTLTextureUsageRenderTarget,4);
+    auto depth=texture(d,ds,N,N,MTLTextureUsageRenderTarget,4);
+    auto out=texture(d,fmt,N,N,MTLTextureUsageRenderTarget);
+    auto cb=[q commandBuffer];
+    CHECK(color && depth && out && cb);
+    for(int i=0;i<2;i++){
+        auto pd=[MTLRenderPipelineDescriptor new];
+        pd.vertexFunction=[lib newFunctionWithName:@"screen"];
+        pd.fragmentFunction=[lib newFunctionWithName:i?@"verify_depth":@"mark_depth"];
+        pd.rasterSampleCount=4;
+        pd.colorAttachments[0].pixelFormat=fmt;
+        pd.depthAttachmentPixelFormat=pd.stencilAttachmentPixelFormat=ds;
+        NSError *err=nil;
+        auto p=[d newRenderPipelineStateWithDescriptor:pd error:&err];
+        if(err) NSLog(@"%@",err);
+        auto desc=[MTLDepthStencilDescriptor new];
+        desc.depthCompareFunction=i?MTLCompareFunctionEqual:MTLCompareFunctionLess;
+        desc.depthWriteEnabled=!i;
+        auto st=[MTLStencilDescriptor new];
+        st.stencilCompareFunction=i?MTLCompareFunctionEqual:MTLCompareFunctionAlways;
+        st.depthStencilPassOperation=i?MTLStencilOperationKeep:MTLStencilOperationReplace;
+        desc.frontFaceStencil=desc.backFaceStencil=st;
+        auto state=[d newDepthStencilStateWithDescriptor:desc];
+        auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
+        auto a=rp.colorAttachments[0];
+        a.texture=color;
+        if(i) a.resolveTexture=out;
+        a.storeAction=i?MTLStoreActionMultisampleResolve:MTLStoreActionStore;
+        rp.depthAttachment.texture=rp.stencilAttachment.texture=depth;
+        rp.depthAttachment.clearDepth=1;
+        rp.stencilAttachment.clearStencil=0;
+        a.loadAction=rp.depthAttachment.loadAction=rp.stencilAttachment.loadAction=
+            i?MTLLoadActionLoad:MTLLoadActionClear;
+        rp.depthAttachment.storeAction=rp.stencilAttachment.storeAction=
+            i?MTLStoreActionDontCare:MTLStoreActionStore;
+        auto e=[cb renderCommandEncoderWithDescriptor:rp];
+        CHECK(p && state && e);
+        [e setRenderPipelineState:p];
+        [e setDepthStencilState:state];
+        [e setStencilReferenceValue:7];
+        if(i) [e setScissorRect:MTLScissorRect{N/2,0,N/2,N}];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    }
+    return finish(cb) && save(q,out,@"depth_stencil_msaa_split");
 }
 
 static bool stress(id<MTLDevice> d,id<MTLLibrary> lib) {
@@ -301,6 +403,9 @@ int main(int argc,char **argv) {
         if(!classic(q,lib,false)) return 6;
         if(trace && ![d respondsToSelector:@selector(nmTelemetrySnapshot)]) return 8;
         if(!stress(d,lib)) return 7;
+        @autoreleasepool { if(!mapped(q,lib,4)) return 9; }
+        @autoreleasepool { if(!fetchAccum(q,lib)) return 10; }
+        @autoreleasepool { if(!depthSplit(q,lib)) return 11; }
         puts("Q1 PASS");
     }
     return 0;
