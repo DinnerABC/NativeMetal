@@ -675,6 +675,21 @@ struct NMV2MTL4RenderSavedState {
 
 // A tile kernel with no imageblock or memoryless attachments can execute as
 // one compute workgroup per logical tile between two render segments.
+// Restricted compute-backed mesh path. Positions and indices stay on GPU.
+@interface NMV2MeshPipeline : NMV2RenderPipelineState {
+@public
+    id<MTLComputePipelineState> _objectKernel, _meshKernel;
+    id<MTLRenderPipelineState> _raster;
+    MTLSize _objectSize, _meshSize;
+    NSUInteger _objectLimit, _meshLimit;
+}
+@end
+@implementation NMV2MeshPipeline
+- (BOOL)usesMeshShaderEmulation { return YES; }
+- (MTLSize)requiredThreadsPerObjectThreadgroup { return _objectSize; }
+- (MTLSize)requiredThreadsPerMeshThreadgroup { return _meshSize; }
+@end
+
 @interface NMV2TilePipeline : NMV2RenderPipelineState {
 @public
     id<MTLComputePipelineState> _kernel;
@@ -702,6 +717,8 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder>,
     __strong NSMutableArray<void (^)(id<MTLRenderCommandEncoder>)> *_pendingState;
     __strong id<MTLRenderCommandEncoder> _enc;
     __unsafe_unretained NMV2RenderCommandEncoder *_rawEnc;
+    NMV2MeshPipeline *_meshPipeline;
+    NMV2MTL4ArgumentTable *_ot, *_mt;
     NMV2TilePipeline *_tilePipeline;
     __strong id<MTLRenderPipelineState> _savedPso;
     __strong id<MTLDepthStencilState> _savedDss;
@@ -1272,6 +1289,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     if (_pendingState) [_pendingState removeAllObjects];
     _enc = nil;
     _rawEnc = nil;
+    _meshPipeline=nil; _ot=nil; _mt=nil;
     _tilePipeline = nil;
     _savedPso = nil;
     _savedDss = nil;
@@ -1332,11 +1350,15 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     // Contents remain generation-checked at draw time, even for the same table.
     if ((!(stages & MTLRenderStageVertex) || argumentTable == _vt) &&
         (!(stages & MTLRenderStageFragment) || argumentTable == _ft) &&
+        (!(stages & MTLRenderStageObject) || argumentTable == _ot) &&
+        (!(stages & MTLRenderStageMesh) || argumentTable == _mt) &&
         (!(stages & MTLRenderStageTile) || argumentTable == _tt)) return;
     NMV2MTL4ArgumentTable *t = [argumentTable isKindOfClass:[NMV2MTL4ArgumentTable class]]
         ? (NMV2MTL4ArgumentTable *)argumentTable : nil;
     if (stages & MTLRenderStageVertex) _vt = t;
     if (stages & MTLRenderStageFragment) _ft = t;
+    if (stages & MTLRenderStageObject) _ot = t;
+    if (stages & MTLRenderStageMesh) _mt = t;
     if (stages & MTLRenderStageTile) _tt = t;
 }
 
@@ -1426,6 +1448,16 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     _colorMapIdentity = isIdentity;
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+    _meshPipeline=nil;
+    if ([pipelineState isKindOfClass:[NMV2MeshPipeline class]]) {
+        _tilePipeline=nil;
+        if (pipelineState.device!=_device) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_INVALID_ARG,@"Foreign mesh pipeline");
+            return;
+        }
+        _meshPipeline=(NMV2MeshPipeline *)pipelineState;
+        return;
+    }
     if ([pipelineState isKindOfClass:[NMV2TilePipeline class]]) {
         if (pipelineState.device!=_device) {
             nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_INVALID_ARG,@"Foreign tile pipeline");
@@ -1817,19 +1849,74 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     if (nm4_icb_range(_underlyingCB, va, &range)) [self executeCommandsInBuffer:buffer withRange:range];
 }
 
-- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
- threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
-   threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    (void)threadgroupsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
-    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : _underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 drawMeshThreadgroups: is not implemented");
+- (void)drawMeshThreadgroups:(MTLSize)grid
+ threadsPerObjectThreadgroup:(MTLSize)objectSize
+   threadsPerMeshThreadgroup:(MTLSize)meshSize {
+    if (!grid.width || !grid.height || !grid.depth) return;
+    auto p=_meshPipeline;
+    auto valid=[](MTLSize t, MTLSize req, NSUInteger limit) {
+        return t.width && t.height && t.depth && t.width<=limit/t.height/t.depth &&
+            ((!req.width && !req.height && !req.depth) ||
+             (t.width==req.width && t.height==req.height && t.depth==req.depth));
+    };
+    auto tex=_origRpd.colorAttachments[0].texture;
+    if (!p || _ended || grid.width!=1 || grid.height!=1 || grid.depth!=1 ||
+        !tex || tex.storageMode==MTLStorageModeMemoryless || tex.sampleCount!=1 ||
+        _origRpd.depthAttachment.texture || _origRpd.stencilAttachment.texture ||
+        _origRpd.rasterizationRateMap || _origRpd.renderTargetArrayLength>1 ||
+        !valid(meshSize,p->_meshSize,p->_meshLimit) ||
+        (p->_objectKernel && !valid(objectSize,p->_objectSize,p->_objectLimit))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Invalid single-group mesh dispatch");
+        return;
+    }
+    auto payload=[_device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+    auto gridArgs=[_device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    auto record=[_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    if (!payload || !gridArgs || !record || !nm_v2_mtl4_ensure_render_enc(self)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_BACKEND,@"Mesh storage or pass allocation failed");
+        return;
+    }
+    [self _splitRenderPass];
+    auto ce=[_underlyingCB computeCommandEncoder];
+    if (!ce) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_BACKEND,@"Cannot begin mesh dispatch");
+        return;
+    }
+    if (p->_objectKernel) {
+        [ce setComputePipelineState:p->_objectKernel];
+        NMV2MTL4StageCache cache{};
+        if (_ot) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_ot,&cache);
+        [ce setBuffer:payload offset:0 atIndex:14];
+        [ce setBuffer:gridArgs offset:0 atIndex:15];
+        [ce dispatchThreadgroups:grid threadsPerThreadgroup:objectSize];
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+    [ce setComputePipelineState:p->_meshKernel];
+    NMV2MTL4StageCache cache{};
+    if (_mt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_mt,&cache);
+    [ce setBuffer:payload offset:0 atIndex:14];
+    [ce setBuffer:record offset:0 atIndex:15];
+    if (p->_objectKernel)
+        [ce dispatchThreadgroupsWithIndirectBuffer:gridArgs indirectBufferOffset:0 threadsPerThreadgroup:meshSize];
+    else
+        [ce dispatchThreadgroups:grid threadsPerThreadgroup:meshSize];
+    [ce endEncoding];
+    nm_v2_mtl4_flush_render_tables(self);
+    [_enc setRenderPipelineState:p->_raster];
+    [_enc setVertexBuffer:record offset:0 atIndex:0];
+    [_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    _vCache->reset();
 }
-- (void)drawMeshThreads:(MTLSize)threadsPerGrid
-threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
-threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    (void)threadsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
-    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : _underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                               @"MTL4 drawMeshThreads: is not implemented");
+- (void)drawMeshThreads:(MTLSize)threads
+threadsPerObjectThreadgroup:(MTLSize)os
+threadsPerMeshThreadgroup:(MTLSize)ms {
+    if (!threads.width || !threads.height || !threads.depth) return;
+    auto size=_meshPipeline && _meshPipeline->_objectKernel ? os : ms;
+    if (threads.width!=size.width || threads.height!=size.height || threads.depth!=size.depth) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Expected one complete mesh workgroup");
+        return;
+    }
+    [self drawMeshThreadgroups:MTLSizeMake(1,1,1) threadsPerObjectThreadgroup:os threadsPerMeshThreadgroup:ms];
 }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                    threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
@@ -4396,6 +4483,67 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                                                    dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
                                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                       error:(NSError **)error {
+    if ([descriptor isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) {
+        auto m=(MTL4MeshRenderPipelineDescriptor *)descriptor;
+        if (dynamicLinkingDescriptor || !m.isRasterizationEnabled || m.rasterSampleCount>1 ||
+            m.payloadMemoryLength>16384 || m.maxTotalThreadgroupsPerMeshGrid>1 ||
+            m.maxVertexAmplificationCount>1 || m.colorAttachments[0].blendingState==MTL4BlendStateEnabled ||
+            m.colorAttachments[0].pixelFormat==MTLPixelFormatInvalid) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Expected single-group triangle mesh without linking or blending");
+            return nil;
+        }
+        for (NSUInteger i=1;i<8;i++) if (m.colorAttachments[i].pixelFormat!=MTLPixelFormatInvalid) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Mesh MRT is unavailable");
+            return nil;
+        }
+        auto mesh=nm_v2_mtl4_resolve_function(m.meshFunctionDescriptor,error);
+        if (!mesh) return nil;
+        auto fs=nm_v2_mtl4_resolve_function(m.fragmentFunctionDescriptor,error);
+        if (!fs) return nil;
+        id<MTLFunction> obj=m.objectFunctionDescriptor ?
+            nm_v2_mtl4_resolve_function(m.objectFunctionDescriptor,error) : nil;
+        if (mesh.functionType!=MTLFunctionTypeMesh || mesh.device!=_device ||
+            fs.functionType!=MTLFunctionTypeFragment || fs.device!=_device ||
+            (m.objectFunctionDescriptor && (!obj || obj.functionType!=MTLFunctionTypeObject || obj.device!=_device))) {
+            if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Invalid mesh function stages or devices");
+            return nil;
+        }
+        auto p=[[NMV2MeshPipeline alloc] init];
+        p->_device=_device;
+        p->_meshKernel=[_device newComputePipelineStateWithFunction:mesh error:error];
+        if (!p->_meshKernel) return nil;
+        if (obj) {
+            p->_objectKernel=[_device newComputePipelineStateWithFunction:obj error:error];
+            if (!p->_objectKernel) return nil;
+        }
+        p->_objectSize=m.requiredThreadsPerObjectThreadgroup;
+        p->_meshSize=m.requiredThreadsPerMeshThreadgroup;
+        p->_objectLimit=p->_objectKernel.maxTotalThreadsPerThreadgroup;
+        p->_meshLimit=p->_meshKernel.maxTotalThreadsPerThreadgroup;
+        if (m.maxTotalThreadsPerObjectThreadgroup)
+            p->_objectLimit=std::min(p->_objectLimit,m.maxTotalThreadsPerObjectThreadgroup);
+        if (m.maxTotalThreadsPerMeshThreadgroup)
+            p->_meshLimit=std::min(p->_meshLimit,m.maxTotalThreadsPerMeshThreadgroup);
+        static const char source[]=R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct NMOutput { float4 positions[3]; uint indices[3]; uint count; };
+vertex float4 nm_mesh_pull(uint i [[vertex_id]], device const NMOutput &record [[buffer(0)]]) {
+    uint idx=record.indices[i];
+    return record.count==1 && idx<3 ? record.positions[idx] : float4(0,0,0,1);
+}
+)MSL";
+        auto lib=[_device newLibraryWithSource:@(source) options:nil error:error];
+        if (!lib) return nil;
+        auto render=[MTLRenderPipelineDescriptor new];
+        render.vertexFunction=[lib newFunctionWithName:@"nm_mesh_pull"];
+        render.fragmentFunction=fs;
+        render.colorAttachments[0].pixelFormat=m.colorAttachments[0].pixelFormat;
+        render.colorAttachments[0].writeMask=m.colorAttachments[0].writeMask;
+        p->_raster=[_device newRenderPipelineStateWithDescriptor:render error:error];
+        if (!p->_raster) return nil;
+        return p;
+    }
     if ([descriptor isKindOfClass:[MTL4TileRenderPipelineDescriptor class]]) {
         auto tile=(MTL4TileRenderPipelineDescriptor *)descriptor;
         if (tile.rasterSampleCount>1 || dynamicLinkingDescriptor || tile.supportBinaryLinking) {

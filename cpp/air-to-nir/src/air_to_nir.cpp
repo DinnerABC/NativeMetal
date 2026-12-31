@@ -7989,6 +7989,32 @@ private:
                               AirVal &out) {
         out.type_id = inst.type_id;
 
+        // Internal mesh record: 3 positions, 3 expanded indices, primitive
+        // count. The object stage writes its grid into a separate buffer.
+        if (name=="air.set_position_mesh" || name=="air.set_index_mesh" ||
+            name=="air.set_primitive_count_mesh" || name=="air.set_threadgroups_per_grid_mesh_properties") {
+            const bool grid=name=="air.set_threadgroups_per_grid_mesh_properties";
+            const bool count=name=="air.set_primitive_count_mesh";
+            const bool pos=name=="air.set_position_mesh";
+            if (args.size()!=((grid || count)?2u:3u) || !args[0].is_ptr ||
+                args[0].ptr.metal_index!=15 || !args.back().ssa)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported mesh export layout");
+            auto ptr=args[0].ptr;
+            AirVal v=args.back();
+            if (grid || count) {
+                ptr.byte_offset=nir_imm_int(&b_,grid?0:60);
+                if (grid && v.ssa->num_components!=3)
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid object grid");
+            } else {
+                if (!args[1].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"missing mesh index");
+                auto idx=nir_umin(&b_,nir_u2u32(&b_,args[1].ssa),nir_imm_int(&b_,2));
+                ptr.byte_offset=nir_iadd_imm(&b_,nir_imul_imm(&b_,idx,pos?16:4),pos?0:48);
+                if (!pos) v.ssa=nir_u2u32(&b_,v.ssa);
+            }
+            // The emulated pipeline reserves one mesh output record.
+            if (grid) v.ssa=nir_umin(&b_,v.ssa,nir_imm_ivec3(&b_,1,1,1));
+            return lower_store(ptr,v,4);
+        }
         if (name=="air.map_screen_to_physical_coordinates.v2f32.p2i8.i32")
             return lower_rate_map(args,out,false);
         if (name=="air.map_physical_to_screen_coordinates.v2f32.p2i8.i32")

@@ -525,6 +525,31 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 }
             }
         }
+        // One object/mesh workgroup. Preserve the public MTLB function
+        // types, but bind the inter-stage data as internal compute SSBOs.
+        if (named_key=="air.mesh" || named_key=="air.object") {
+            bool mesh=named_key=="air.mesh";
+            bool valid=ep.outputs.empty();
+            for (auto &arg:ep.inputs) {
+                bool payload=arg.intersection_semantic=="air.payload";
+                bool result=arg.type_name=="mesh_grid_properties" || arg.type_name.rfind("mesh<",0)==0;
+                if (!payload && !result) {
+                    if (arg.kind==AirArgKind::Buffer &&
+                        (arg.location_index>=14 || arg.array_length>14-arg.location_index)) valid=false;
+                    continue;
+                }
+                if (payload && (!arg.type_size || arg.type_size>16384)) valid=false;
+                if (result && mesh && arg.type_name.find(", void, 3, 1, triangle>")==std::string::npos)
+                    valid=false;
+                arg.kind=AirArgKind::Buffer;
+                arg.address_space=1;
+                arg.access=payload && mesh ? 1u : 2u;
+                arg.location_index=payload ? 14u : 15u;
+                arg.has_location_index=true;
+                arg.buffer_size=0;
+            }
+            if (!valid) continue;
+        }
         mod.entries.push_back(std::move(ep));
     }
 }
@@ -649,6 +674,8 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     parse_entry_list(mod, "air.vertex", AirStage::Vertex);
     parse_entry_list(mod, "air.fragment", AirStage::Fragment);
     parse_entry_list(mod, "air.kernel", AirStage::Compute);
+    parse_entry_list(mod, "air.object", AirStage::Compute);
+    parse_entry_list(mod, "air.mesh", AirStage::Compute);
     parse_entry_list(mod, "air.visible", AirStage::Visible);
     parse_entry_list(mod, "air.intersection", AirStage::Visible);
 

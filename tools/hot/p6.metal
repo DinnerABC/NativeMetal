@@ -47,3 +47,17 @@ kernel void inverseRate(constant rasterization_rate_map_data &data [[buffer(0)]]
     rasterization_rate_map_decoder decoder(data);
     dst[i] = decoder.map_physical_to_screen_coordinates(src[i], 0);
 }
+struct V {float4 p [[position]];};
+struct Payload {float dx;};
+[[object]] void emitObject(object_data Payload &payload [[payload]],mesh_grid_properties grid,
+  uint g [[threadgroup_position_in_grid]], constant float *offsets [[buffer(0)]]) {
+ payload.dx=offsets[g]; grid.set_threadgroups_per_grid(uint3(1));
+}
+[[mesh]] void emitMesh(const object_data Payload &payload [[payload]],metal::mesh<V,void,3,1,topology::triangle> out) {
+  out.set_vertex(0,V{float4(payload.dx-1,-1,0,1)});
+  out.set_vertex(1,V{float4(payload.dx+1,-1,0,1)});
+  out.set_vertex(2,V{float4(payload.dx,1,0,1)});
+  out.set_index(0,0); out.set_index(1,1); out.set_index(2,2);
+  out.set_primitive_count(1);
+}
+fragment float4 meshSolid() { return float4(1,0,0,1); }

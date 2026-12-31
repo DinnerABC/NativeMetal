@@ -86,6 +86,84 @@ int main(int argc,char **argv) {
         if(got!=(i<192?i+1:0)) { printf("tile mismatch i=%u got=%u\n",i,got); return 1; }
     }
     puts("tile 4x3 groups x 16 threads + 64 guard words PASS");
+    auto meshLib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"mesh.metallib"] error:&error];
+    CHECK(meshLib);
+    auto function=[&](NSString *name) {
+        auto fn=[MTL4LibraryFunctionDescriptor new];
+        fn.library=meshLib;
+        fn.name=name;
+        return fn;
+    };
+    auto md=[MTL4MeshRenderPipelineDescriptor new];
+    md.objectFunctionDescriptor=function(@"emitObject");
+    md.meshFunctionDescriptor=function(@"emitMesh");
+    md.fragmentFunctionDescriptor=function(@"meshSolid");
+    md.payloadMemoryLength=16;
+    md.maxTotalThreadgroupsPerMeshGrid=1;
+    md.rasterizationEnabled=YES;
+    md.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    md.colorAttachments[0].writeMask=MTLColorWriteMaskAll;
+    auto meshPS=[compiler newRenderPipelineStateWithDescriptor:md dynamicLinkingDescriptor:nil
+                                      compilerTaskOptions:nil error:&error];
+    if (!meshPS) NSLog(@"mesh pipeline %@",error);
+    CHECK(meshPS);
+    auto rtDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                 width:64 height:64 mipmapped:NO];
+    rtDesc.usage=MTLTextureUsageRenderTarget;
+    rtDesc.storageMode=MTLStorageModePrivate;
+    auto rt=[d newTextureWithDescriptor:rtDesc];
+    auto buf=[d newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
+    auto q2=[d newCommandQueue];
+    CHECK(rt && buf && q2);
+    for (int direction : {-1,1}) {
+        float shift=direction*.5f;
+        auto offsets=[d newBufferWithBytes:&shift length:sizeof(shift) options:MTLResourceStorageModeShared];
+        auto args=[d newArgumentTableWithDescriptor:ad error:&error];
+        CHECK(offsets && args);
+        [args setAddress:offsets.gpuAddress atIndex:0];
+        auto resources=[d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+        [resources addAllocation:rt]; [resources addAllocation:offsets];
+        [resources commit]; [q addResidencySet:resources];
+        auto pass=[MTL4RenderPassDescriptor new];
+        pass.colorAttachments[0].texture=rt;
+        pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);
+        auto command=[d newCommandBuffer];
+        auto arena=[d newCommandAllocator];
+        [command beginCommandBufferWithAllocator:arena];
+        auto render=[command renderCommandEncoderWithDescriptor:pass];
+        [render setRenderPipelineState:meshPS];
+        [render setArgumentTable:args atStages:MTLRenderStageObject];
+        auto one=MTLSizeMake(1,1,1);
+        if (direction<0)
+            [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
+        else
+            [render drawMeshThreads:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
+        [render endEncoding]; [command endCommandBuffer];
+        failure=nil;
+        [q commit:&command count:1 options:opts];
+        CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
+        if (failure) NSLog(@"mesh dispatch %@",failure);
+        CHECK(!failure);
+        [q removeResidencySet:resources];
+        auto copy=[q2 commandBuffer]; auto blit=[copy blitCommandEncoder];
+        [blit copyFromTexture:rt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                sourceSize:MTLSizeMake(64,64,1) toBuffer:buf destinationOffset:0
+                destinationBytesPerRow:256 destinationBytesPerImage:16384];
+        [blit endEncoding]; [copy commit]; [copy waitUntilCompleted];
+        CHECK(copy.status==MTLCommandBufferStatusCompleted);
+        unsigned errors=0,red=0;
+        for (int y=0;y<64;y++) for (int x=0;x<64;x++) {
+            float dx=fabsf((x+.5f)/32.f-1.f-shift);
+            bool covered=dx<(y+.5f)/64.f;
+            auto pixel=((uint32_t *)buf.contents)[64*y+x];
+            red+=pixel==0xff0000ffu;
+            errors+=pixel!=(covered?0xff0000ffu:0xff000000u);
+        }
+        printf("object shift=%.1f mesh red=%u pixel_errors=%u/4096\n",shift,red,errors);
+        CHECK(errors==0);
+    }
     return 0;
   }
 }
