@@ -61,6 +61,34 @@ struct NMV2HtpDmaBuf {
     size_t cap = 0u;
 };
 
+enum NMV2MLOpKind : uint32_t {
+    NM_V2_ML_OP_UNKNOWN   = 0u,
+    NM_V2_ML_OP_MATMUL    = 1u,
+    NM_V2_ML_OP_ADD       = 2u,
+    NM_V2_ML_OP_MUL       = 3u,
+    NM_V2_ML_OP_RELU      = 4u,
+    NM_V2_ML_OP_GELU      = 5u,
+    NM_V2_ML_OP_SILU      = 6u,
+    NM_V2_ML_OP_TANH      = 7u,
+    NM_V2_ML_OP_SOFTMAX   = 8u,
+    NM_V2_ML_OP_LAYERNORM = 9u,
+    NM_V2_ML_OP_RMSNORM   = 10u,
+    NM_V2_ML_OP_SUB       = 11u,
+    NM_V2_ML_OP_DIV       = 12u,
+    NM_V2_ML_OP_SIGMOID   = 13u,
+    NM_V2_ML_OP_SDPA      = 14u,
+    NM_V2_ML_OP_CONV2D    = 15u,
+    NM_V2_ML_OP_CHAIN,
+    NM_V2_ML_OP_EMIT, // Control token, never a dispatch counter.
+    NM_V2_ML_OP_SOFTPLUS = 18u,
+    NM_V2_ML_OP_LOG_SOFTMAX,
+    NM_V2_ML_OP_ABS,
+    NM_V2_ML_OP_NEG,
+    NM_V2_ML_OP_SQUARE,
+    NM_V2_ML_OP_EXP,
+    NM_V2_ML_OP_COUNT,
+};
+
 struct NMV2HtpRuntime {
     using FnSessCtrl = int (*)(uint32_t, void *, uint32_t);
     using FnOpen64   = int (*)(const char *, uint64_t *);
@@ -98,9 +126,9 @@ struct NMV2HtpRuntime {
 
     enum Backend { GPU, HTP, CPU };
     // Row zero is the aggregate. Count accepted primary dispatches once.
-    std::atomic<uint64_t> counts[17][3]{};
+    std::atomic<uint64_t> counts[NM_V2_ML_OP_COUNT][3]{};
     void record(uint32_t kind, Backend backend) {
-        if (!kind || kind >= 17) return;
+        if (!kind || kind == NM_V2_ML_OP_EMIT || kind >= NM_V2_ML_OP_COUNT) return;
         counts[kind][backend].fetch_add(1, std::memory_order_relaxed);
         counts[0][backend].fetch_add(1, std::memory_order_relaxed);
         if (getenv("NM_MTL4_ML_LOG"))
@@ -449,29 +477,14 @@ static inline float nm_v2_f16_to_f32(uint16_t bits) {
 // MLLibrary parsed from .mtlpackage (pkgtype == "MLLibrary")
 // ---------------------------------------------------------------------------
 
-enum NMV2MLOpKind : uint32_t {
-    NM_V2_ML_OP_UNKNOWN   = 0u,
-    NM_V2_ML_OP_MATMUL    = 1u,
-    NM_V2_ML_OP_ADD       = 2u,
-    NM_V2_ML_OP_MUL       = 3u,
-    NM_V2_ML_OP_RELU      = 4u,
-    NM_V2_ML_OP_GELU      = 5u,
-    NM_V2_ML_OP_SILU      = 6u,
-    NM_V2_ML_OP_TANH      = 7u,
-    NM_V2_ML_OP_SOFTMAX   = 8u,
-    NM_V2_ML_OP_LAYERNORM = 9u,
-    NM_V2_ML_OP_RMSNORM   = 10u,
-    NM_V2_ML_OP_SUB       = 11u,
-    NM_V2_ML_OP_DIV       = 12u,
-    NM_V2_ML_OP_SIGMOID   = 13u,
-    NM_V2_ML_OP_SDPA      = 14u,
-    NM_V2_ML_OP_CONV2D    = 15u,
-    NM_V2_ML_OP_CHAIN,
-    NM_V2_ML_OP_EMIT,
-};
-
 static inline bool nm_v2_ml_is_unary_op(NMV2MLOpKind k) {
     switch (k) {
+        case NM_V2_ML_OP_SOFTPLUS:
+        case NM_V2_ML_OP_LOG_SOFTMAX:
+        case NM_V2_ML_OP_ABS:
+        case NM_V2_ML_OP_NEG:
+        case NM_V2_ML_OP_SQUARE:
+        case NM_V2_ML_OP_EXP:
         case NM_V2_ML_OP_RELU:
         case NM_V2_ML_OP_GELU:
         case NM_V2_ML_OP_SILU:
@@ -508,7 +521,7 @@ static bool nm_v2_ml_apply_unary_in_place(NMV2MLOpKind op,
 
     for (size_t r = 0; r < rows; ++r) {
         const size_t offset = r * cols;
-        if (op == NM_V2_ML_OP_SOFTMAX) {
+        if (op == NM_V2_ML_OP_SOFTMAX || op == NM_V2_ML_OP_LOG_SOFTMAX) {
             float maxVal = load(offset);
             double sum = 1.0;
             for (size_t c = 1; c < cols; ++c) {
@@ -519,6 +532,13 @@ static bool nm_v2_ml_apply_unary_in_place(NMV2MLOpKind op,
                 } else {
                     sum += static_cast<double>(expf(x - maxVal));
                 }
+            }
+            if (op == NM_V2_ML_OP_LOG_SOFTMAX) {
+                // Keep small probabilities in log space, even for FP16 output.
+                const double logSum = log(sum);
+                for (size_t c = 0; c < cols; ++c)
+                    store(offset + c, static_cast<float>((load(offset + c) - maxVal) - logSum));
+                continue;
             }
             for (size_t c = 0; c < cols; ++c) {
                 const size_t i = offset + c;
@@ -566,6 +586,11 @@ static bool nm_v2_ml_apply_unary_in_place(NMV2MLOpKind op,
                 case NM_V2_ML_OP_GELU:    y = 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f)); break;
                 case NM_V2_ML_OP_SILU:    y = x / (1.0f + expf(-x)); break;
                 case NM_V2_ML_OP_TANH:    y = tanhf(x); break;
+                case NM_V2_ML_OP_SOFTPLUS: y = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x))); break;
+                case NM_V2_ML_OP_ABS:     y = fabsf(x); break;
+                case NM_V2_ML_OP_NEG:     y = -x; break;
+                case NM_V2_ML_OP_SQUARE:  y = x * x; break;
+                case NM_V2_ML_OP_EXP:     y = expf(x); break;
                 case NM_V2_ML_OP_SIGMOID: y = 1.0f / (1.0f + expf(-x)); break;
                 default: return false;
             }
@@ -796,6 +821,12 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         };
         NMV2MLOpKind found = NM_V2_ML_OP_UNKNOWN;
         if (matches("matmul")) found = NM_V2_ML_OP_MATMUL;
+        else if (matches("softplus")) found = NM_V2_ML_OP_SOFTPLUS;
+        else if (matches("log_softmax")) found = NM_V2_ML_OP_LOG_SOFTMAX;
+        else if (matches("abs")) found = NM_V2_ML_OP_ABS;
+        else if (matches("neg")) found = NM_V2_ML_OP_NEG;
+        else if (matches("square")) found = NM_V2_ML_OP_SQUARE;
+        else if (matches("exp")) found = NM_V2_ML_OP_EXP;
         else if (matches("relu")) found = NM_V2_ML_OP_RELU;
         else if (matches("gelu")) found = NM_V2_ML_OP_GELU;
         else if (matches("silu")) found = NM_V2_ML_OP_SILU;
@@ -888,14 +919,7 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
         specs.push_back({n1, 1u, NO,  dt, 2u});
         specs.push_back({n2, 2u, NO,  dt, 2u});
         specs.push_back({n3, 3u, YES, dt, 2u});
-    } else if (opKind == NM_V2_ML_OP_RELU ||
-               opKind == NM_V2_ML_OP_GELU ||
-               opKind == NM_V2_ML_OP_SILU ||
-               opKind == NM_V2_ML_OP_TANH ||
-               opKind == NM_V2_ML_OP_SIGMOID ||
-               opKind == NM_V2_ML_OP_SOFTMAX ||
-               opKind == NM_V2_ML_OP_LAYERNORM ||
-               opKind == NM_V2_ML_OP_RMSNORM) {
+    } else if (nm_v2_ml_is_unary_op(opKind)) {
         std::string n0 = nm_v2_bytes_contains(modelData, "inputA") ? "inputA" : "input0";
         std::string n1 = nm_v2_bytes_contains(modelData, "output") ? "output" : "output0";
         specs.push_back({n0, 0u, NO,  dt, 2u});
@@ -1064,14 +1088,7 @@ struct NMV2MLConcreteBinding {
         out.dims[0] = v.dims[0];
         out.dims[1] = q.dims[1];
         _intermediatesHeapSize = std::max<NSUInteger>(4096u, (NSUInteger)(k.dims[1] * (NSInteger)sizeof(double)));
-    } else if ((_opKind == NM_V2_ML_OP_RELU ||
-                _opKind == NM_V2_ML_OP_GELU ||
-                _opKind == NM_V2_ML_OP_SILU ||
-                _opKind == NM_V2_ML_OP_TANH ||
-                _opKind == NM_V2_ML_OP_SIGMOID ||
-                _opKind == NM_V2_ML_OP_SOFTMAX ||
-                _opKind == NM_V2_ML_OP_LAYERNORM ||
-                _opKind == NM_V2_ML_OP_RMSNORM) &&
+    } else if (nm_v2_ml_is_unary_op(_opKind) &&
                _bindings.size() == 2u) {
         _bindings[1].dims[0] = _bindings[0].dims[0];
         _bindings[1].dims[1] = _bindings[0].dims[1];
@@ -1663,13 +1680,7 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
         }
         return true;
     }
-    if (pso->_opKind == NM_V2_ML_OP_GELU ||
-        pso->_opKind == NM_V2_ML_OP_SILU ||
-        pso->_opKind == NM_V2_ML_OP_TANH ||
-        pso->_opKind == NM_V2_ML_OP_SIGMOID ||
-        pso->_opKind == NM_V2_ML_OP_SOFTMAX ||
-        pso->_opKind == NM_V2_ML_OP_LAYERNORM ||
-        pso->_opKind == NM_V2_ML_OP_RMSNORM) {
+    if (nm_v2_ml_is_unary_op(pso->_opKind)) {
         if (d.tensors.size() < 2u || pso->_bindings[0].dims[0] <= 0 || pso->_bindings[0].dims[1] <= 0)
             return false;
         NMV2Tensor *tX = d.tensors[0];
@@ -1703,6 +1714,15 @@ static bool nm_v2_mtl4_execute_ml_dispatch_impl(const NMV2MTL4MLDispatch &d) {
 
         xBase += tX->_bufferOffset;
         yBase += tY->_bufferOffset;
+
+        if (pso->_opKind >= NM_V2_ML_OP_SOFTPLUS && pso->_opKind <= NM_V2_ML_OP_EXP) {
+            // These operations have no HTP ABI. Share the post-op implementation.
+            memmove(yBase, xBase, rows * cols * elemSize);
+            if (!nm_v2_ml_apply_unary_in_place(pso->_opKind, yBase, cols, rows, fp16))
+                return false;
+            htp.record(pso->_opKind, NMV2HtpRuntime::CPU);
+            return true;
+        }
 
         const auto loadX = [=](size_t i) -> float {
             if (fp16)
@@ -2388,7 +2408,7 @@ static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL u
 // Diagnostics / test helper for verifying Hexagon HTP vs CPU fallback execution
 static_assert(NM_V2_ML_OP_CHAIN == 16);
 extern "C" bool nm_v2_mtl4_ml_backend_counts(uint32_t kind, uint64_t out[3]) {
-    if (!out || kind > NM_V2_ML_OP_CHAIN) return false;
+    if (!out || kind == NM_V2_ML_OP_EMIT || kind >= NM_V2_ML_OP_COUNT) return false;
     auto &runtime = nm_v2_mtl4_htp_runtime();
     for (int i = 0; i < 3; ++i) out[i] = runtime.counts[kind][i].load(std::memory_order_relaxed);
     return true;

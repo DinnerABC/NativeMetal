@@ -13487,10 +13487,11 @@ static void test_metal4_ml_activation_and_norm_ops(id<MTLDevice> dev) {
         const NSUInteger cols = 4;
         const NSUInteger rows = 2;
         const NSUInteger count = cols * rows;
-        const float input[count] = {
+        const float ordinary[count] = {
             -2.0f, -0.5f, 0.5f, 2.0f,
              1.0f,  2.0f, 3.0f, 4.0f
         };
+        const float extreme[count] = {-1000.f, 0.f, 1000.f, 1000.f, -100.f, -100.f, -100.f, -100.f};
         const float eps = 1.0e-5f;
 
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -13511,6 +13512,7 @@ static void test_metal4_ml_activation_and_norm_ops(id<MTLDevice> dev) {
         };
 
         NSArray<NSString *> *ops = @[
+            @"softplus", @"log_softmax", @"abs", @"neg", @"square", @"exp",
             @"gelu", @"silu", @"tanh", @"softmax",
             @"layer_norm", @"rms_norm", @"layernorm", @"rmsnorm"
         ];
@@ -13542,6 +13544,9 @@ static void test_metal4_ml_activation_and_norm_ops(id<MTLDevice> dev) {
 
                 for (NSString *op in ops) {
                     @autoreleasepool {
+                        const bool logSoftmax = [op isEqualToString:@"log_softmax"];
+                        const bool softplus = [op isEqualToString:@"softplus"];
+                        const float *input = (logSoftmax || softplus) ? extreme : ordinary;
                         NSString *pkgName = [NSString stringWithFormat:
                             @"%@_%@.mtlpackage", op, fp16 ? @"fp16" : @"fp32"];
                         NSString *pkgPath = [tmpRoot stringByAppendingPathComponent:pkgName];
@@ -13703,13 +13708,20 @@ static void test_metal4_ml_activation_and_norm_ops(id<MTLDevice> dev) {
                                 const float x = input[i];
                                 const float actual = output[i];
                                 float expected = 0.0f;
-                                if (isGelu) expected = 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+                                if (softplus) expected = x > 100.f ? x : log1p(exp((double)x));
+                                else if (logSoftmax) expected = x - rowMax - log(expSum);
+                                else if ([op isEqualToString:@"abs"]) expected = fabsf(x);
+                                else if ([op isEqualToString:@"neg"]) expected = -x;
+                                else if ([op isEqualToString:@"square"]) expected = x * x;
+                                else if ([op isEqualToString:@"exp"]) expected = exp((double)x);
+                                else if (isGelu) expected = 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
                                 else if (isSilu) expected = x / (1.0f + expf(-x));
                                 else if (isTanh) expected = tanhf(x);
                                 else if (isSoftmax) expected = expf(x - rowMax) / expSum;
                                 else if (isLayerNorm) expected = (x - mean) / sqrtf(variance + eps);
                                 else if (isRmsNorm) expected = x / sqrtf(meanSq + eps);
                                 else assert(false);
+                                if (fp16 && (logSoftmax || [op isEqualToString:@"exp"])) expected = (float)(__fp16)expected;
                                 assert(fabsf(actual - expected) <= tol);
                                 outSum += actual;
                                 outSumSq += actual * actual;
@@ -13733,7 +13745,7 @@ static void test_metal4_ml_activation_and_norm_ops(id<MTLDevice> dev) {
             [fm removeItemAtPath:tmpRoot error:nil];
         }
 
-        printf("PASS: Metal 4 ML activation/norm ops (gelu/silu/tanh/softmax/layer_norm/rms_norm FP32+FP16)\n");
+        printf("PASS: Metal 4 ML activation/norm ops (softplus/log_softmax/abs/neg/square/exp/gelu/silu/tanh/softmax/layer_norm/rms_norm FP32+FP16)\n");
     }
 }
 
@@ -14542,7 +14554,9 @@ static void p9Run(id<MTLDevice> dev, int rc, unsigned version) {
     p9Calls=0;
     nm_v2_test_session(p9Invoke,version);
     uint64_t a[3], b[3], totals[3], end[3], alloc, reuse;
-    assert(!nm_v2_mtl4_ml_backend_counts(17,a));
+    assert(!nm_v2_mtl4_ml_backend_counts(17,a)); // emit is not a dispatch
+    for (unsigned k=18; k<=23; ++k) assert(nm_v2_mtl4_ml_backend_counts(k,a));
+    assert(!nm_v2_mtl4_ml_backend_counts(24,a));
     assert(nm_v2_mtl4_ml_backend_counts(0,totals));
     int runs=0;
     for (NSNumber *key in p9Ops()) {
