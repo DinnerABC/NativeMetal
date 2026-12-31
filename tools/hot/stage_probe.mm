@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "hot_device.h"
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <initializer_list>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL %d %s\n",__LINE__,#x); return 1; } } while (0)
 int main(int argc,char **argv) {
@@ -119,6 +120,38 @@ int main(int argc,char **argv) {
     auto buf=[d newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
     auto q2=[d newCommandQueue];
     CHECK(rt && buf && q2);
+    // Exercise the backing primitives independently of Metal sparse
+    // residency. Never bind or access the protected hole.
+    constexpr size_t page=16384;
+    auto pages=(uint8_t *)mmap(nullptr,3*page,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
+    CHECK(pages!=MAP_FAILED && !mprotect(pages,page,PROT_READ|PROT_WRITE) &&
+          !mprotect(pages+2*page,page,PROT_READ|PROT_WRITE));
+    for (unsigned round=0;round<2;round++) @autoreleasepool {
+        auto view=[&](unsigned slot) {
+            return [d newBufferWithBytesNoCopy:pages+slot*page length:page
+                                      options:MTLResourceStorageModeShared deallocator:nil];
+        };
+        auto a=view(0), b=view(2), alias=view(0);
+        CHECK(a && b && alias && a.gpuAddress && b.gpuAddress && a.gpuAddress!=b.gpuAddress);
+        auto cmd=[q2 commandBuffer];
+        auto blit=[cmd blitCommandEncoder];
+        [blit fillBuffer:a range:NSMakeRange(0,page) value:0x31+round];
+        [blit fillBuffer:b range:NSMakeRange(0,page) value:0x83+round];
+        [blit endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+        CHECK(cmd.status==MTLCommandBufferStatusCompleted);
+        auto read=[q2 commandBuffer];
+        auto copy=[read blitCommandEncoder];
+        [copy copyFromBuffer:alias sourceOffset:0 toBuffer:buf destinationOffset:0 size:page];
+        [copy endEncoding]; [read commit]; [read waitUntilCompleted];
+        CHECK(read.status==MTLCommandBufferStatusCompleted);
+        for (size_t k=0;k<page;k++)
+            CHECK(pages[k]==0x31+round && pages[2*page+k]==0x83+round &&
+                  ((uint8_t *)buf.contents)[k]==0x31+round);
+        printf("separate page imports round=%u alias_same_va=%d adjacent_va=%d PASS\n",
+               round,a.gpuAddress==alias.gpuAddress,a.gpuAddress+page==b.gpuAddress);
+    }
+    // Buffers can be retained by a completed queue. Keep the mapping
+    // alive until this short-lived test process exits.
     md.objectFunctionDescriptor=nil;
     md.payloadMemoryLength=0;
     md.meshFunctionDescriptor=function(@"standaloneMesh");
