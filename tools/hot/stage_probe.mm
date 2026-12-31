@@ -120,7 +120,7 @@ int main(int argc,char **argv) {
     CHECK(meshPS);
     auto rtDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                  width:64 height:64 mipmapped:NO];
-    rtDesc.usage=MTLTextureUsageRenderTarget;
+    rtDesc.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
     rtDesc.storageMode=MTLStorageModePrivate;
     auto rt=[d newTextureWithDescriptor:rtDesc];
     auto buf=[d newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
@@ -196,7 +196,23 @@ int main(int argc,char **argv) {
         if (!shapes[i]) NSLog(@"shape %u %@",i,error);
         CHECK(shapes[i]);
     }
-    for (int variant : {-1,1,2,3,4,5,6,7,8,9,10,11,12}) {
+    auto tileFn=[MTL4LibraryFunctionDescriptor new];
+    tileFn.library=lib; tileFn.name=@"tileAttachment";
+    auto tileDesc=[MTL4TileRenderPipelineDescriptor new];
+    tileDesc.tileFunctionDescriptor=tileFn;
+    tileDesc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    tileDesc.requiredThreadsPerThreadgroup=MTLSizeMake(16,16,1);
+    tileDesc.threadgroupSizeMatchesTileSize=YES;
+    auto attachment=[compiler newRenderPipelineStateWithDescriptor:tileDesc dynamicLinkingDescriptor:nil
+                                          compilerTaskOptions:nil error:&error];
+    if (!attachment) NSLog(@"tile attachment %@",error);
+    CHECK(attachment);
+    auto textures=[MTL4ArgumentTableDescriptor new];
+    textures.maxTextureBindCount=1;
+    auto shared=[d newArgumentTableWithDescriptor:textures error:&error];
+    CHECK(shared);
+    [shared setTexture:rt.gpuResourceID atIndex:0];
+    for (int variant : {-1,1,2,3,4,5,6,7,8,9,10,11,12,13}) {
         bool direct=variant>1;
         bool culled=variant==3;
         int direction=direct?0:variant;
@@ -214,6 +230,7 @@ int main(int argc,char **argv) {
         [resources addAllocation:rt]; [resources addAllocation:offsets];
         [resources commit]; [q addResidencySet:resources];
         auto pass=[MTL4RenderPassDescriptor new];
+        if (variant==13) { pass.tileWidth=16; pass.tileHeight=16; }
         pass.colorAttachments[0].texture=rt;
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;
         pass.colorAttachments[0].storeAction=MTLStoreActionStore;
@@ -221,16 +238,16 @@ int main(int argc,char **argv) {
         auto command=[d newCommandBuffer];
         auto arena=[d newCommandAllocator];
         [command beginCommandBufferWithAllocator:arena];
-        if (variant>=10) {
+        if (variant>=10 && variant<=12) {
             auto copy=[command computeCommandEncoder];
             [copy copyFromBuffer:source sourceOffset:0 toBuffer:indirect destinationOffset:4 size:12];
             [copy endEncoding];
         }
         auto render=[command renderCommandEncoderWithDescriptor:pass];
-        [render setRenderPipelineState:variant>=10?(variant==11?variable:gridDirect):variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
+        [render setRenderPipelineState:variant==13?shapes[0]:variant>=10?(variant==11?variable:gridDirect):variant>=7?shapes[variant-7]:variant==6?variable:variant==5?gridPS:variant==4?gridDirect:direct?standalone:meshPS];
         [render setArgumentTable:args atStages:direct?MTLRenderStageMesh:MTLRenderStageObject];
         auto one=MTLSizeMake(1,1,1);
-        if (variant>=10) {
+        if (variant>=10 && variant<=12) {
             [render drawMeshThreadgroupsWithIndirectBuffer:indirect.gpuAddress+4 threadsPerObjectThreadgroup:one
                               threadsPerMeshThreadgroup:variant==11?MTLSizeMake(4,1,1):one];
         } else if (variant>=7) {
@@ -253,6 +270,13 @@ int main(int argc,char **argv) {
             [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
         else
             [render drawMeshThreads:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
+        if (variant==13) {
+            [render setRenderPipelineState:attachment];
+            [render setArgumentTable:shared atStages:MTLRenderStageTile];
+            [render dispatchThreadsPerTile:MTLSizeMake(16,16,1)];
+            [render setRenderPipelineState:shapes[1]];
+            [render drawMeshThreadgroups:one threadsPerObjectThreadgroup:one threadsPerMeshThreadgroup:one];
+        }
         [render endEncoding]; [command endCommandBuffer];
         failure=nil;
         // The framework consumes the feedback dispatch when it runs.
@@ -286,6 +310,10 @@ int main(int argc,char **argv) {
                 (y==16?0xff0000ffu:0xff00ff00u):0xff000000u;
             if (variant==9) ref=y==16 && (x==16 || x==48)?
                 (x==16?0xff0000ffu:0xff00ff00u):0xff000000u;
+            if (variant==13) {
+                ref=x+y<63?0xffff0000u:0xff0000ffu;
+                if (x>=8 && x<56 && (y==16 || y==48)) ref=y==16?0xff0000ffu:0xff00ff00u;
+            }
             if (pixel!=ref && errors++<3) printf("variant=%d (%d,%d) got=%08x ref=%08x\n",variant,x,y,pixel,ref);
         }
         printf("variant=%d object=%d shift=%.1f culled=%d mesh red=%u pixel_errors=%u/4096\n",variant,!direct || variant==5 || variant==6 || variant==11,shift,culled,red,errors);

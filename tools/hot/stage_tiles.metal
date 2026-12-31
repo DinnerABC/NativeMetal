@@ -24,3 +24,11 @@ kernel void tileImage(imageblock<TileSample,imageblock_layout_explicit> ib,
     uint2 data=ib.data(ushort2(15-t,15))->pair;
     out[base+t]=data.y==0x5a ? data.x : 0;
 }
+
+// The same color texture is stored by the previous fragment stage,
+// transformed here, then loaded by a subsequent draw.
+kernel void tileAttachment(texture2d<float,access::read_write> color [[texture(0)]],
+                           uint2 xy [[thread_position_in_grid]]) {
+    float4 c=color.read(xy);
+    color.write(float4(c.g,0,c.r,1),xy);
+}
