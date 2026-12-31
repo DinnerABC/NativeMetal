@@ -132,6 +132,12 @@ struct P9Case {
                     case 10: z=x/sqrt(sq/n+1e-5); break;
                     case 14: for (int k=0;k<n;++k) z+=scores[k]*v[k*n+c]/denom; break;
                     case 15: for (int k=0;k<9;++k) z+=double(a[(r+k/3)*n+c+k%3])*b[k]; break;
+                    case 18: z=log1p(exp(x)); break;
+                    case 19: z=x-log(denom); break;
+                    case 20: z=fabs(x); break;
+                    case 21: z=-x; break;
+                    case 22: z=x*x; break;
+                    case 23: z=exp(x); break;
                     default: z=NAN;
                 }
                 y[i]=z;
