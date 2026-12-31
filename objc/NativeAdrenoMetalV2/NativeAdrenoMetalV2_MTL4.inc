@@ -4162,16 +4162,38 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
                          heap:(nullable id<MTLHeap>)heap
                    operations:(const MTL4UpdateSparseTextureMappingOperation *)operations
                         count:(NSUInteger)count {
-    (void)texture; (void)heap; (void)operations; (void)count;
-    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: updateTextureMappings: (sparse textures not implemented)");
+    if (!count || !operations || ![texture isKindOfClass:NMV2Texture.class] || !texture.isSparse ||
+        !((NMV2Texture *)texture)->_desc.placementSparsePageSize) return;
+    std::vector<MTL4UpdateSparseBufferMappingOperation> batch;
+    for (NSUInteger i = 0; i < count; ++i) {
+        const auto &op = operations[i];
+        auto r = op.textureRegion;
+        if (op.textureLevel || op.textureSlice || r.origin.x || r.origin.z ||
+            r.size.width != 1 || r.size.depth != 1) return;
+        batch.push_back({op.mode, {r.origin.y,r.size.height}, op.heapOffset});
+    }
+    [self updateBufferMappings:texture.buffer heap:heap operations:batch.data() count:count];
 }
 
 - (void)copyTextureMappingsFromTexture:(id<MTLTexture>)sourceTexture
                              toTexture:(id<MTLTexture>)destinationTexture
                             operations:(const MTL4CopySparseTextureMappingOperation *)operations
                                  count:(NSUInteger)count {
-    (void)sourceTexture; (void)destinationTexture; (void)operations; (void)count;
-    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: copyTextureMappingsFromTexture: (sparse textures not implemented)");
+    if (!count || !operations || ![sourceTexture isKindOfClass:NMV2Texture.class] ||
+        ![destinationTexture isKindOfClass:NMV2Texture.class] ||
+        !((NMV2Texture *)sourceTexture)->_desc.placementSparsePageSize ||
+        !((NMV2Texture *)destinationTexture)->_desc.placementSparsePageSize) return;
+    std::vector<MTL4CopySparseBufferMappingOperation> batch;
+    for (NSUInteger i = 0; i < count; ++i) {
+        const auto &op = operations[i];
+        auto r = op.sourceRegion;
+        if (op.sourceLevel || op.sourceSlice || op.destinationLevel || op.destinationSlice ||
+            r.origin.x || r.origin.z || r.size.width != 1 || r.size.depth != 1 ||
+            op.destinationOrigin.x || op.destinationOrigin.z) return;
+        batch.push_back({{r.origin.y,r.size.height}, op.destinationOrigin.y});
+    }
+    [self copyBufferMappingsFromBuffer:sourceTexture.buffer toBuffer:destinationTexture.buffer
+                            operations:batch.data() count:count];
 }
 
 // Synchronous experimental path. Serialize the barrier with submissions;

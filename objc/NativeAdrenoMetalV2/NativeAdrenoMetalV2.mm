@@ -18028,7 +18028,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (BOOL)isShareable { return (_iosurface != nullptr); }
 - (BOOL)allowGPUOptimizedContents { return YES; }
 - (BOOL)isCompressed { return NO; }
-- (BOOL)isSparse { return NO; }
+- (BOOL)isSparse { return _parentBuffer && _parentBuffer->_placementBytes; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (NSInteger)compressionFeedback { return 0; }
 - (NSUInteger)compressionFootprint { return 0; }
@@ -18037,7 +18037,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     return (_desc && (_desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray))
         ? 6 : 1;
 }
-- (NSUInteger)firstMipmapInTail { return 0; }
+- (NSUInteger)firstMipmapInTail { return self.isSparse ? 1 : 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
@@ -18292,6 +18292,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
 }
 - (NSUInteger)resourceIndex { return 0; }
 - (NSUInteger)allocatedSize {
+    if (self.isSparse) return _parentBuffer.allocatedSize;
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0u : (NSUInteger)_res.size_bytes; }
 }
 - (MTLCPUCacheMode)cpuCacheMode { return _desc ? _desc.cpuCacheMode : MTLCPUCacheModeDefaultCache; }
@@ -46298,7 +46299,9 @@ static inline Class nm_v2_device_superclass(void) {
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount
                           sparsePageSize:(MTLSparsePageSize)sparsePageSize {
-    (void)textureType; (void)pixelFormat; (void)sampleCount; (void)sparsePageSize;
+    // One tile spans the linear row. Do not expose tiled or mip-tail layouts.
+    if (nm_placement_enabled() && textureType == MTLTextureType2D && pixelFormat == MTLPixelFormatRGBA8Unorm &&
+        sampleCount == 1 && sparsePageSize == MTLSparsePageSize16) return MTLSizeMake(256,16,1);
     return MTLSizeMake(0, 0, 0);
 }
 - (BOOL)supportPriorityBand { return NO; }
@@ -47513,6 +47516,18 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
         return nil;
+    }
+    if (desc.placementSparsePageSize) {
+        MTLSize tile = [self sparseTileSizeWithTextureType:desc.textureType pixelFormat:desc.pixelFormat
+            sampleCount:desc.sampleCount sparsePageSize:desc.placementSparsePageSize];
+        if (!tile.width || desc.width != tile.width || desc.height % tile.height || desc.height > 16384 ||
+            desc.mipmapLevelCount != 1 || desc.depth != 1 || desc.arrayLength != 1 ||
+            desc.storageMode != MTLStorageModePrivate ||
+            (desc.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) return nil;
+        NSUInteger pitch = desc.width * 4;
+        id<MTLBuffer> storage = [self newBufferWithLength:pitch * desc.height options:desc.resourceOptions
+                                  placementSparsePageSize:desc.placementSparsePageSize];
+        return [storage newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
     }
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {

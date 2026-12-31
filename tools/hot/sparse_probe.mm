@@ -109,5 +109,53 @@ int main(int argc,char **argv) {
       CHECK(!a.allocatedSize);
       printf("heap=%ld sparse cross-page compute, bidirectional alias, unmap and rebind PASS\n",(long)type);
     }
+    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                              width:256 height:64 mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate;
+    td.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
+    td.placementSparsePageSize=MTLSparsePageSize16;
+    auto src=[d newTextureWithDescriptor:td], dst=[d newTextureWithDescriptor:td];
+    auto hd=[MTLHeapDescriptor new];
+    hd.type=MTLHeapTypePlacement; hd.storageMode=MTLStorageModePrivate;
+    hd.size=4*page; hd.maxCompatiblePlacementSparsePageSize=MTLSparsePageSize16;
+    auto h=[d newHeapWithDescriptor:hd];
+    CHECK(h && src && dst && src.isSparse && dst.isSparse && !src.allocatedSize && !dst.allocatedSize);
+    MTL4UpdateSparseTextureMappingOperation op{};
+    op.mode=MTLSparseTextureMappingModeMap;
+    op.textureRegion=MTLRegionMake2D(0,1,1,1);
+    op.heapOffset=3;
+    [q updateTextureMappings:src heap:h operations:&op count:1];
+    CHECK(src.allocatedSize==page && h.usedSize==page);
+    auto cq=[d newCommandQueue];
+    auto out=[d newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    CHECK(cq && out);
+    for(int pass=0;pass<2;++pass) {
+        if(pass) {
+            MTL4CopySparseTextureMappingOperation copy{};
+            copy.sourceRegion=op.textureRegion;
+            copy.destinationOrigin=MTLOriginMake(0,2,0);
+            [q copyTextureMappingsFromTexture:src toTexture:dst operations:&copy count:1];
+            CHECK(dst.allocatedSize==page);
+            op.mode=MTLSparseTextureMappingModeUnmap;
+            [q updateTextureMappings:src heap:nil operations:&op count:1];
+            CHECK(!src.allocatedSize && dst.allocatedSize==page);
+        }
+        auto fn=[lib newFunctionWithName:pass?@"readTile":@"writeTile"];
+        auto pipe=[d newComputePipelineStateWithFunction:fn error:&err];
+        CHECK(pipe);
+        auto cb=[cq commandBuffer];
+        auto enc=[cb computeCommandEncoder];
+        [enc setComputePipelineState:pipe];
+        [enc setTexture:pass?dst:src atIndex:0];
+        if(pass) [enc setBuffer:out offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        CHECK(cb.status==MTLCommandBufferStatusCompleted);
+    }
+    for(unsigned i=0;i<32;++i) CHECK(((uint32_t *)out.contents)[i]==i+1);
+    op.textureRegion.origin.y=2;
+    [q updateTextureMappings:dst heap:nil operations:&op count:1];
+    CHECK(!dst.allocatedSize);
+    puts("RGBA8 sparse texture write, copy, source unmap, read, destination unmap PASS");
   }
 }
