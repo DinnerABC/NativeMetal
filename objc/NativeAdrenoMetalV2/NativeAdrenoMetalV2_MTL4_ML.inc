@@ -318,7 +318,30 @@ struct NMV2HtpRuntime {
     }
 };
 
+#ifdef NM_V2_HOST_TEST
+// Host-only transport injection. Keep the real FastRPC session untouched.
+static NMV2HtpRuntime testSession;
+using TestInvoke = int (*)(uint32_t, const void *, const void *, const void *, void *, size_t, size_t, size_t);
+static TestInvoke testInvoke;
+extern "C" void nm_v2_test_session(TestInvoke fn, uint32_t version) {
+    testSession.release();
+    testInvoke = fn;
+    testSession.live = fn != nullptr;
+    uint32_t caps[] = {version,73,128,1,262144,0,8192,64};
+    memcpy(testSession.caps, caps, sizeof(caps));
+    testSession.rpcAlloc = [](int, uint32_t, int n) { return malloc(n); };
+    testSession.rpcFree = [](void *p) { free(p); };
+    testSession.invoke64 = [](uint64_t, uint32_t sc, NMV2HtpRemoteArg *args) {
+        if (args[0].buf.nLen != 56) return -1;
+        return testInvoke(sc, args[0].buf.pv, args[1].buf.pv, args[2].buf.pv, args[3].buf.pv,
+                          args[1].buf.nLen, args[2].buf.nLen, args[3].buf.nLen);
+    };
+}
+#endif
 static NMV2HtpRuntime &nm_v2_mtl4_htp_runtime(void) {
+#ifdef NM_V2_HOST_TEST
+    if (testInvoke) return testSession;
+#endif
     static NMV2HtpRuntime sRuntime;
     static std::once_flag sOnce;
     std::call_once(sOnce, []() {
