@@ -15139,6 +15139,16 @@ static bool nm_breadcrumb_enabled() {
     return enabled;
 }
 
+// Metal command buffer synchronization callback ABI. Kind 2 is the
+// pre-commit notification; it has no resource list or event payload.
+struct _MTLCommandBufferSynchronizationInfo {
+    int kind;
+    uint64_t count;
+    id __unsafe_unretained *resources;
+    uint64_t value;
+};
+using NMSyncNotification = bool (^)(id<MTLCommandBuffer>,const _MTLCommandBufferSynchronizationInfo *);
+
 @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
 @public
     NMV2Lock _lock;
@@ -15158,6 +15168,8 @@ static bool nm_breadcrumb_enabled() {
     MTLCommandBufferStatus _status;
     NSError *_error;
     NSMutableDictionary *_userDictionary;
+    NSMutableArray<NMSyncNotification> *_syncNotifications;
+    BOOL _syncNotificationsSealed;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     // Keep the common one-handler case inline. Any overflow belongs to
     // the same batch and must precede reentrant additions to the next batch.
@@ -28884,6 +28896,8 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
     // R7: Lazy-allocate rarely-used per-CB ObjC collections on first insert (nil-safe on all readers),
     // saving 7 heap alloc + 7 dealloc pairs on every command buffer (~500+ CBs/s).
     cb->_userDictionary = nil;
+    cb->_syncNotifications = nil;
+    cb->_syncNotificationsSealed = NO;
     cb->_scheduledHandlers = nil;
     cb->_presentedDrawables = nil;
     cb->_pendingEventWaits = nil;
@@ -30169,6 +30183,20 @@ static id<MTLResourceStateCommandEncoder> nm_resource_encoder(NMV2CommandBuffer 
     _commitRegState = 1u;
     [_waitCond unlock];
 
+    // The Apple device calls these synchronously before the buffer is
+    // committed. Other engines may enqueue work that signals our first wait.
+    // Keep the callbacks outside the queue and command buffer locks.
+    NSArray<NMSyncNotification> *notifications;
+    NMV2_LOCK(self) {
+        _syncNotificationsSealed = YES;
+        notifications = _syncNotifications;
+        _syncNotifications = nil;
+    }
+    if (notifications) {
+        const _MTLCommandBufferSynchronizationInfo info{2,0,nullptr,0};
+        for (NMSyncNotification notify in notifications) (void)notify(self,&info);
+    }
+
     [self _emitPendingGpuRotPresents];
     [self _runCommitTimeUboCopies];
     NSArray<NMV2ResidencySet *> *queueSets = nil;
@@ -30724,36 +30752,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     return YES;
 }
-// MetalFX can enqueue work on a second engine and wait for its event in the
-// same command buffer. Deliver its notification at this point in the stream,
-// before processing any later wait and outside all command-buffer locks.
-- (void)addSynchronizationNotification:(id)notification {
-    if (!notification || !_batch) return;
-    using Signature = const char *(*)(const void *);
-    static auto signature = (Signature)dlsym(RTLD_DEFAULT, "_Block_signature");
-    const char *types = signature ? signature((__bridge const void *)notification) : nullptr;
-    NSMethodSignature *sig = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
-    BOOL noArgs = sig && sig.numberOfArguments == 1 && sig.methodReturnType[0] == 'v';
-    BOOL withCB = sig && sig.numberOfArguments == 2 && sig.methodReturnType[0] == 'v' &&
-                  [sig getArgumentTypeAtIndex:1][0] == '@';
-    if (getenv("NM_LOG_SYNC_BLOCK")) fprintf(stderr,"sync notification signature %s\n",types ?: "unknown");
-    if (!noArgs && !withCB) {
-        NMV2_LOCK(self) {
-            if (!_error) _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported synchronization notification signature");
-        }
-        return;
-    }
-    id copied = [notification copy];
-    __weak NMV2CommandBuffer *weakCB = self;
-    BOOL queued = [self _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **) {
-        if (noArgs) ((void (^)(void))copied)();
-        else ((MTLCommandBufferHandler)copied)(weakCB);
-        return YES;
-    }];
-    if (!queued) {
-        NMV2_LOCK(self) {
-            if (!_error) _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"cannot enqueue synchronization notification");
-        }
+- (void)addSynchronizationNotification:(NMSyncNotification)notification {
+    if (!notification) return;
+    NMV2_LOCK(self) {
+        if (_status >= MTLCommandBufferStatusCommitted || _syncNotificationsSealed) return;
+        if (!_syncNotifications) _syncNotifications = [NSMutableArray new];
+        [_syncNotifications addObject:[notification copy]];
     }
 }
 
