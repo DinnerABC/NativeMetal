@@ -653,7 +653,23 @@ public:
         in_static_init_ = false;
 
         scan_entry_uses_sgm(*entry_fn);
-        if (func_uses_sgm_) {
+        // Give reduction-only compute kernels a coherent 32-lane logical width.
+        // Keep scans, shuffles, votes and cross-function calls on the native path.
+        if (!func_uses_sgm_ && entry_.stage==AirStage::Compute) {
+            bool sid=false, reduce=false, compatible=true;
+            for (const auto &arg:entry_.inputs)
+                sid |= arg.kind==AirArgKind::SimdgroupIndexInThreadgroup;
+            if (sid) for (const auto &bb:entry_fn->blocks) for (const auto &ins:bb.insts) {
+                if (ins.kind!=InstKind::Call) continue;
+                auto fn=cur_mod_->lookup_function(ins.callee_val_id);
+                if (!fn || !fn->is_declaration) { compatible=false; continue; }
+                if (starts_with(fn->name,"air.simd_sum.")) reduce=true;
+                else if (fn->name.find("simd")!=std::string::npos || fn->name.find("sub_group")!=std::string::npos)
+                    compatible=false;
+            }
+            clustered_reduction_=sid && reduce && compatible;
+        }
+        if (func_uses_sgm_ || clustered_reduction_) {
             meta_.uses_subgroups = true;
             meta_.uses_simdgroup_matrix = true;
         }
@@ -741,6 +757,7 @@ private:
     uint32_t dynamic_cf_depth_ = 0;
     bool in_static_init_ = false;
     bool func_uses_sgm_ = false;
+    bool clustered_reduction_ = false;
     struct LocalPtrSlot {
         nir_variable *base_id_var = nullptr;
         nir_variable *offset_var = nullptr;
@@ -3979,27 +3996,27 @@ private:
             case AirArgKind::ThreadIndexInSimdgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
+                    (func_uses_sgm_ || clustered_reduction_) ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
                                    : nir_load_subgroup_invocation(&b_),
                     tid);
                 break;
             case AirArgKind::SimdgroupIndexInThreadgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
+                    (func_uses_sgm_ || clustered_reduction_) ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
                                    : nir_load_subgroup_id(&b_),
                     tid);
                 break;
             case AirArgKind::ThreadsPerSimdgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_imm_int(&b_, 32)
+                    (func_uses_sgm_ || clustered_reduction_) ? nir_imm_int(&b_, 32)
                                    : nir_load_subgroup_size(&b_),
                     tid);
                 break;
             case AirArgKind::SimdgroupsPerThreadgroup:
                 meta_.uses_subgroups = true;
-                if (func_uses_sgm_) {
+                if ((func_uses_sgm_ || clustered_reduction_)) {
                     nir_def *wgs = nir_load_workgroup_size(&b_);
                     nir_def *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
                                             nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
@@ -10709,7 +10726,7 @@ private:
             }
             struct _nir_reduce_indices ridx{};
             ridx.reduction_op = static_cast<unsigned>(rop);
-            ridx.cluster_size = is_quad ? 4u : 0u;
+            ridx.cluster_size = is_quad ? 4u : (clustered_reduction_ ? 32u : 0u);
             out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
             return true;
         }
