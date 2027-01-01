@@ -3431,6 +3431,13 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     }
 }
 
+// Explicit opt-in adapter for system MetalFX encoders that require a classic command buffer.
+// MetalFX owns the history and pipeline. No substitution of the framework's feature queries.
+@protocol NMClassicFXEncoder <NSObject>
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+- (id<MTLTexture>)outputTexture;
+@end
+
 @interface NMV2MTL4CommandBuffer : NMV2Object <MTL4CommandBuffer> {
 @public
     __strong id<MTLDevice> _device;
@@ -3596,6 +3603,21 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator
                                 options:(MTL4CommandBufferOptions *)options {
     [self _beginWithAllocator:allocator options:options];
+}
+
+- (BOOL)nm_encodeClassicFX:(id<NMClassicFXEncoder>)effect {
+    if (!_underlyingCB || _ended || _committed.load(std::memory_order_acquire) ||
+        (_parallelFlags & MTL4RenderEncoderOptionSuspending) ||
+        ![effect respondsToSelector:@selector(encodeToCommandBuffer:)] ||
+        ![effect respondsToSelector:@selector(outputTexture)] ||
+        effect.outputTexture.device != _device) return NO;
+    auto *cb = (NMV2CommandBuffer *)_underlyingCB;
+    if (cb->_activeEncoderTotalAtomic.load(std::memory_order_acquire)) return NO;
+    _hasEncoder = YES;
+    _lastStage = MTLStageDispatch;
+    nm_v2_cb_retain_fast(cb, effect);
+    [effect encodeToCommandBuffer:_underlyingCB];
+    return _underlyingCB.error == nil;
 }
 
 - (void)endCommandBuffer {

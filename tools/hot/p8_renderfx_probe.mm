@@ -216,7 +216,10 @@ static bool mapped(id<MTLDevice> d,id<MTLLibrary> lib,bool inherited) {
     return !bad;
 }
 
-static bool fx(id<MTLDevice> d,bool temporal,unsigned w,unsigned h) {
+@protocol NMFXBridge
+- (BOOL)nm_encodeClassicFX:(id)effect;
+@end
+static bool fx(id<MTLDevice> d,bool temporal,unsigned w,unsigned h,bool bridge=false,bool shortRun=false) {
     auto q=[d newCommandQueue];
     auto s=[MTLFXSpatialScalerDescriptor new];
     auto t=[MTLFXTemporalScalerDescriptor new];
@@ -289,24 +292,28 @@ static bool fx(id<MTLDevice> d,bool temporal,unsigned w,unsigned h) {
         rp.depthAttachment.clearDepth=.5;
         [[init renderCommandEncoderWithDescriptor:rp] endEncoding];
         ts.colorTexture=color; ts.outputTexture=output;
-    } else {
+    }
+    if (!temporal || bridge) {
         q4=[d newMTL4CommandQueue]; ev=[d newSharedEvent]; alloc=[d newCommandAllocator];
         rs=[d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
         CHECK(q4 && rs && ev && alloc);
         [rs addAllocation:color]; [rs addAllocation:output]; [rs commit];
+        if (bridge) { [rs addAllocation:ts.depthTexture]; [rs addAllocation:ts.motionTexture]; [rs commit]; }
         [q4 addResidencySet:rs];
         sp.colorTexture=color; sp.outputTexture=output;
     }
     CHECK(finish(init));
     std::vector<double> ms;
     auto now=[](){return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);};
-    for (unsigned i=0;i<36;i++) @autoreleasepool {
+    for (unsigned i=0;i<(shortRun?4u:36u);i++) @autoreleasepool {
         uint64_t start;
         if (temporal) {
-            auto cb=[q commandBuffer];
             ts.reset=i==0;
             ts.jitterOffsetX=i&1?.25f:-.25f;
             ts.jitterOffsetY=i&2?.25f:-.25f;
+        }
+        if (temporal && !bridge) {
+            auto cb=[q commandBuffer];
             [ts encodeToCommandBuffer:cb];
             start=now();
             CHECK(finish(cb));
@@ -315,7 +322,8 @@ static bool fx(id<MTLDevice> d,bool temporal,unsigned w,unsigned h) {
             auto cmd=[d newCommandBuffer];
             CHECK(cmd);
             [cmd beginCommandBufferWithAllocator:alloc];
-            [sp encodeToCommandBuffer:cmd];
+            if (bridge) { CHECK([(id<NMFXBridge>)cmd nm_encodeClassicFX:ts]); }
+            else [sp encodeToCommandBuffer:cmd];
             [cmd endCommandBuffer];
             start=now();
             [q4 commit:&cmd count:1];
@@ -332,8 +340,8 @@ static bool fx(id<MTLDevice> d,bool temporal,unsigned w,unsigned h) {
     unsigned bad=0;
     for (unsigned i=0;i<1920*1080*4;i++) bad+=!std::isfinite(float(p[i]));
     char name[80];
-    snprintf(name,sizeof(name),"%s-%u",temporal?"temporal":"spatial4",h);
-    printf("fx=%s n=32 p50=%.5f p95=%.5f nonfinite=%u\n",name,ms[15],ms[30],bad);
+    snprintf(name,sizeof(name),"%s-%u",bridge?"bridged":temporal?"temporal":"spatial4",h);
+    if (!shortRun) printf("fx=%s n=32 p50=%.5f p95=%.5f nonfinite=%u\n",name,ms[15],ms[30],bad);
     CHECK(!bad);
     // Reject a constant frame, swapped axes or a stale viewport.
     for (unsigned y : {270u,540u,810u}) for (unsigned x : {480u,960u,1440u}) {
@@ -356,7 +364,7 @@ static int compare(const char *ref,const char *candidate) {
         sum+=diff; peak=std::max(peak,diff); wrong+=diff!=0;
     }
     printf("%.10g %.10g %u\n",sum/(a.length/2),peak,wrong);
-    return 0;
+    return getenv("NM_COMPARE_TEMPORAL") && peak>1e-3 ? 6 : 0;
 }
 
 int main(int argc,char **argv) {
@@ -368,6 +376,10 @@ int main(int argc,char **argv) {
     void *dl=nullptr;
     auto d=create_device(argc>1?argv[1]:nullptr,&dl);
     if (!d) { puts("FAIL no Metal device"); return 2; }
+    if (getenv("NM_COMPARE_TEMPORAL")) {
+        if (!fx(d,true,1280,720,false,true) || !fx(d,true,1280,720,true,true)) return 5;
+        return compare("temporal-720.rgba16f","bridged-720.rgba16f");
+    }
     if (argc>1) {
         Dl_info info{};
         auto imp=class_getMethodImplementation(object_getClass(d),@selector(newCommandQueue));
