@@ -2236,6 +2236,7 @@ static bool nm4_gpu_unary(id<MTLDevice> device, id<MTLCommandBuffer> cb, const N
     uint32_t chain = 0, shift = 0;
     for (auto next : d.pso->_postOps) {
         if (next != NM_V2_ML_OP_RELU && next != NM_V2_ML_OP_SILU &&
+            next != NM_V2_ML_OP_TANH && next != NM_V2_ML_OP_SOFTPLUS &&
             next != NM_V2_ML_OP_SIGMOID && (next < NM_V2_ML_OP_ABS || next > NM_V2_ML_OP_EXP))
             return false;
         chain |= uint32_t(next) << shift;
@@ -2273,6 +2274,8 @@ inline half nm4_post(float v, uint chain) {
         uint next=ops & 255u;
         if (next==4u) v=max(v,0.f);
         else if (next==6u) v=v/(1.f+exp(-v));
+        else if (next==7u) v=tanh(v);
+        else if (next==18u) v=max(v,0.f)+log(1.f+exp(-abs(v)));
         else if (next==13u) v=1.f/(1.f+exp(-v));
         else if (next==20u) v=abs(v);
         else if (next==21u) v=-v;

@@ -26,15 +26,16 @@ static int run(id<MTLDevice> dev, void *dl, const char *mode) {
     for (NSNumber *key in [ops.allKeys sortedArrayUsingSelector:@selector(compare:)]) @autoreleasepool {
         unsigned op=key.unsignedIntValue;
         if (!strcmp(mode,"gpu") && op!=1) continue;
-        if (fused && op!=19 && op!=20 && op!=21) continue;
+        if (fused && op!=19 && op!=20 && op!=21 && op!=22) continue;
         NSString *program=ops[key];
-        if (fused) program=op==19 ? @"log_softmax exp" : op==20 ? @"abs square neg" : @"neg relu silu sigmoid";
+        if (fused) program=op==19 ? @"log_softmax exp" : op==20 ? @"abs square neg" : op==22 ? @"square tanh softplus" : @"neg relu silu sigmoid";
         P9Case t{};
         REQUIRE(t.init(dev,op,program));
         auto ref=t.reference();
         if (fused) for (auto &v : ref) {
             if (op==19) v=exp(double((__fp16)v));
             else if (op==20) v=-v*v;
+            else if (op==22) v=log1p(exp(double((__fp16)tanh(double((__fp16)v)))));
             else {
                 v=std::max(0.,v);
                 v=double((__fp16)(v/(1+exp(-v))));
