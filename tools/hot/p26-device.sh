@@ -5,7 +5,7 @@ boot=$(sysctl -n kern.bootsessionuuid)
 echo "boot=$boot"
 verify(){
   test "$boot" = "$(sysctl -n kern.bootsessionuuid)"
-  echo '9b2b8c30bcf0e870b5a5081009ba61e0b87b43f0e98a5c9e124b50d97d4966c6  /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
+  echo 'bf520ba28830b602cf437586c232515a5ff7919c7a9d6aa4102280467dad1c4b  /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
   shasum -a 256 -c checks >/dev/null
 }
 verify

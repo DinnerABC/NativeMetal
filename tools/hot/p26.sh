@@ -14,15 +14,15 @@ case "$suite" in
   *) echo 'usage: bash tools/hot/p26.sh [all|focus|perf|graphics|sparse|link|rate|ml|rt|regression|steady|report DIR [SUITE]]'; exit 2;;
 esac
 cd "$driver"
-test "$driver" = "$root/.worktrees/metal4-p46"
-test "$(git branch --show-current)" = feat/metal4-p46-p55
+test "$driver" = "$root/.worktrees/metal4-p56"
+test "$(git branch --show-current)" = feat/metal4-p56-p70
 test -z "$(git status --porcelain)"
-git merge-base --is-ancestor 76001086f911eb0c904698126c7299985edb3049 HEAD
+git merge-base --is-ancestor 6049d4804327b0216d2450e5153a92432014c0ef HEAD
 rev=$(git rev-parse HEAD)
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH" CARGO_NET_OFFLINE=true PIP_NO_INDEX=1 PYTHONDONTWRITEBYTECODE=1
-mkdir -p "$logs/sheng-metal4-p26" "$logs/sheng-metal4-p55"
-out=$(mktemp -d "$logs/sheng-metal4-p55/run.XXXXXXXX")
+mkdir -p "$logs/sheng-metal4-p26" "$logs/sheng-metal4-p70"
+out=$(mktemp -d "$logs/sheng-metal4-p70/run.XXXXXXXX")
 echo "output=$out"
 echo "$rev" >"$out/head"
 echo "$suite" >"$out/suite"
