@@ -147,6 +147,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         ++i;
         if (key == "air.origin" || key == "air.direction" || key == "air.distance" ||
             key == "air.payload" || key == "air.primitive_id" || key == "air.curve_parameter" ||
+            key == "air.min_distance" || key == "air.max_distance" || key == "air.geometry_id" ||
             key == "air.barycentric_coord") arg.intersection_semantic = key;
         if (key == "air.buffer" || key == "air.tensor") {
             arg.kind = AirArgKind::Buffer;

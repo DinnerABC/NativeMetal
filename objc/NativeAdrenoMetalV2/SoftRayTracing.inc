@@ -230,6 +230,31 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
         as->_blas = nm::rt::Blas{};
         bool sawMotion = false, sawCurve = false;
         NSArray<MTLAccelerationStructureGeometryDescriptor *> *geoms = pdesc.geometryDescriptors;
+        if ([geoms.firstObject isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class]) {
+            std::vector<uint8_t> bytes(32,0);
+            for (NSUInteger gi=0;gi<geoms.count;++gi) {
+                if (![geoms[gi] isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class]) return false;
+                auto g=(MTLAccelerationStructureBoundingBoxGeometryDescriptor *)geoms[gi];
+                auto *data=(const uint8_t *)nm_rt_mapping(g.boundingBoxBuffer);
+                NSUInteger stride=g.boundingBoxStride ?: 24, off=g.boundingBoxBufferOffset;
+                if (!data || stride<24 || off>g.boundingBoxBuffer.length ||
+                    g.intersectionFunctionTableOffset>UINT32_MAX) return false;
+                auto left=g.boundingBoxBuffer.length-off;
+                if (g.boundingBoxCount && (left<24 || g.boundingBoxCount-1>(left-24)/stride ||
+                    g.boundingBoxCount>(UINT32_MAX-bytes.size())/48)) return false;
+                for (NSUInteger i=0;i<g.boundingBoxCount;++i) {
+                    size_t base=bytes.size();
+                    bytes.resize(base+48,0);
+                    memcpy(bytes.data()+base,data+off+i*stride,12);
+                    memcpy(bytes.data()+base+16,data+off+i*stride+12,12);
+                    uint32_t ids[]={uint32_t(i),uint32_t(gi),uint32_t(g.intersectionFunctionTableOffset)};
+                    memcpy(bytes.data()+base+32,ids,sizeof(ids));
+                }
+            }
+            uint32_t header[]={0x584f4241u,uint32_t((bytes.size()-32)/48)};
+            memcpy(bytes.data(),header,sizeof(header));
+            return nm_rt_store(as,bytes);
+        }
         for (NSUInteger gi = 0; gi < geoms.count; ++gi) {
             MTLAccelerationStructureGeometryDescriptor *gd = geoms[gi];
             if ([gd isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
@@ -430,7 +455,9 @@ static MTLAccelerationStructureSizes nm_rt_compute_sizes(MTLAccelerationStructur
     if ([descriptor isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
         auto *pd = (MTLPrimitiveAccelerationStructureDescriptor *)descriptor;
         for (MTLAccelerationStructureGeometryDescriptor *gd in pd.geometryDescriptors) {
-            if ([gd isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]])
+            if ([gd isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class])
+                prims += ((MTLAccelerationStructureBoundingBoxGeometryDescriptor *)gd).boundingBoxCount;
+            else if ([gd isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]])
                 prims += ((MTLAccelerationStructureTriangleGeometryDescriptor *)gd).triangleCount;
             else if ([gd isKindOfClass:[MTLAccelerationStructureMotionTriangleGeometryDescriptor class]])
                 prims += ((MTLAccelerationStructureMotionTriangleGeometryDescriptor *)gd).triangleCount * 2u;

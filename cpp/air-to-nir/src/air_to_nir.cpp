@@ -9299,6 +9299,7 @@ private:
             nir_push_if(&b_, nir_ine_imm(&b_, tlasVa, 0));
             if (primitiveAS) {
                 traceBlas(tlasVa, rayOrig, rayDir, rayInvDir, nir_imm_int(&b_, 0), nullptr);
+#include "intersection_boxes.inc"
             } else {
                 nir_def *th0 = load_u4(tlasVa);
                 nir_def *th1 = load_u4(nir_iadd_imm(&b_, tlasVa, 16));
