@@ -2245,6 +2245,16 @@ static bool nm4_gpu_unary(id<MTLDevice> device, id<MTLCommandBuffer> cb, const N
     static const char source[] = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
+// Pre-round finite normal half values to nearest-even. Some targets
+// truncate float-to-half stores, losing almost one ULP on log_softmax.
+inline half nm4_store_half(float v) {
+    if (abs(v) >= 0x1p-14f && abs(v) < 65520.0f) {
+        uint b = as_type<uint>(v);
+        b = (b + 0xfffu + ((b >> 13) & 1u)) & ~0x1fffu;
+        v = as_type<float>(b);
+    }
+    return half(v);
+}
 kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffer(1)]],
                       constant uint4 &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.x) return;
@@ -2255,7 +2265,7 @@ kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffe
         float sum=0;
         for (uint j=0; j<p.y; ++j) sum+=exp(float(x[start+j])-peak);
         float scale=log(sum);
-        for (uint j=0; j<p.y; ++j) y[start+j]=half((float(x[start+j])-peak)-scale);
+        for (uint j=0; j<p.y; ++j) y[start+j]=nm4_store_half((float(x[start+j])-peak)-scale);
         return;
     }
     float v=float(x[i]);
@@ -2264,7 +2274,7 @@ kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffe
     else if (p.z == 21) v=-v;
     else if (p.z == 22) v=v*v;
     else v=exp(v);
-    y[i]=half(v);
+    y[i]=nm4_store_half(v);
 }
 )MSL";
     static char key;
