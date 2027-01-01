@@ -27943,7 +27943,7 @@ static NSDictionary *nm_classic_tables(NSArray *archives, id device, bool strict
 @implementation NMV2BinaryArchive
 - (BOOL)capture:(id)d compute:(BOOL)compute error:(NSError **)error {
     NMArchiveScope scope(true);
-    if (compute ? ![_device newComputePipelineStateWithDescriptor:d error:error]
+    if (compute ? ![_device newComputePipelineStateWithDescriptor:d options:0 reflection:nil error:error]
                 : ![_device newRenderPipelineStateWithDescriptor:d error:error]) return NO;
     if (scope.overflow || !scope.pipeline || !scope.records.count) {
         if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"No relocatable shader snapshot");
@@ -35874,7 +35874,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 static void nm_classic_sample(id,id,NSUInteger);
 @implementation NMV2BlitCommandEncoder
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)i withBarrier:(BOOL)barrier {
-    if (!_ended && _cmdBuf) nm_classic_sample(_cmdBuf,sampleBuffer,i);
+    if (_cmdBuf) nm_classic_sample(_cmdBuf,sampleBuffer,i);
 }
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBlitCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
