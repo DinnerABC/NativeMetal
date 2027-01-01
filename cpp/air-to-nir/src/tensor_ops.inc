@@ -130,7 +130,7 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         struct _nir_load_global_indices load{}; load.align_mul=2;
         auto *u=_nir_build_load_global(&b_,1,16,address(A,k,y),load);
         auto *v=_nir_build_load_global(&b_,1,16,address(B,x,k),load);
-        nir_store_var(&b_,acc,nir_ffma(&b_,nir_f2f32(&b_,u),nir_f2f32(&b_,v),nir_load_var(&b_,acc)),1);
+        nir_store_var(&b_,acc,nir_fadd(&b_,nir_fmul(&b_,nir_f2f32(&b_,u),nir_f2f32(&b_,v)),nir_load_var(&b_,acc)),1);
         nir_store_var(&b_,inner,nir_iadd_imm(&b_,k,1),1);
         nir_pop_loop(&b_,dot);
         struct _nir_store_global_indices wr{}; wr.align_mul=4; wr.write_mask=1;

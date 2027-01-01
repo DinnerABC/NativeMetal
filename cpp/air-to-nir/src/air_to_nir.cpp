@@ -3800,12 +3800,22 @@ private:
             case AirArgKind::Barycentric: {
                 if (entry_.stage != AirStage::Fragment)
                     return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,"barycentric coordinates require fragments");
-                struct _nir_load_barycentric_pixel_indices bi{};
-                bi.interp_mode = arg.interp == AirInterpMode::NoPerspective ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
-                auto *ij=_nir_build_load_barycentric_pixel(&b_,32,bi);
+                auto mode=arg.interp==AirInterpMode::NoPerspective ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
+                nir_def *ij=nullptr;
+                if (arg.sample_interp) {
+                    struct _nir_load_barycentric_sample_indices bi{}; bi.interp_mode=mode;
+                    ij=_nir_build_load_barycentric_sample(&b_,32,bi);
+                } else if (arg.centroid_interp) {
+                    struct _nir_load_barycentric_centroid_indices bi{}; bi.interp_mode=mode;
+                    ij=_nir_build_load_barycentric_centroid(&b_,32,bi);
+                } else {
+                    struct _nir_load_barycentric_pixel_indices bi{}; bi.interp_mode=mode;
+                    ij=_nir_build_load_barycentric_pixel(&b_,32,bi);
+                }
                 auto *i=nir_channel(&b_,ij,0), *j=nir_channel(&b_,ij,1);
                 auto *k=nir_fsub(&b_,nir_imm_float(&b_,1.0f),nir_fadd(&b_,i,j));
-                av.ssa=nir_vec3(&b_,i,j,k);
+                // IR3 IJ are the weights of vertices 1 and 2.
+                av.ssa=nir_vec3(&b_,k,i,j);
                 break;
             }
             case AirArgKind::FrontFacing:
