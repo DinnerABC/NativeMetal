@@ -13907,6 +13907,7 @@ struct NMV2FastSpecEntry {
     uint32_t _wgsizeConstid;
     uint32_t _wgoffsetConstid;
     uint32_t _maxWaves;
+    BOOL _persistent;
     BOOL _hasBarrier;
     BOOL _usesSubgroups;
     int32_t _constsUboIdx;
@@ -27062,6 +27063,18 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 @end
 
 @implementation NMV2ComputePipelineState
+- (NSUInteger)recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:(MTLSize)size {
+    NSUInteger cap=self.maxTotalThreadsPerThreadgroup;
+    if (!_persistent || !size.width || !size.height || !size.depth ||
+        size.width>cap || size.height>cap/size.width || size.depth>cap/size.width/size.height) return 0;
+    NSUInteger threads=size.width*size.height*size.depth;
+    NSUInteger width=_threadsizeMode ? 128u:64u;
+    NSUInteger waves=(threads+width-1)/width;
+    // Conservative single-SP occupancy estimate, without forward-progress guarantees.
+    NSUInteger groups=MAX(1u,_maxWaves/waves);
+    if (_sharedSizeBytes) groups=MIN(groups,MAX(1u,32768u/_sharedSizeBytes));
+    return groups;
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup {

@@ -5012,7 +5012,7 @@ static void nm_mesh_or_tile_dispatch(NMV2RenderCommandEncoder *e, MTLSize grid, 
 #if defined(__MAC_27_0) || defined(__IPHONE_27_0)
     if (@available(macOS 27.0, iOS 27.0, *)) {
         if (descriptor.forwardProgressUsage != MTLForwardProgressUsageAutomatic ||
-            descriptor.contentionRelief != MTLContentionReliefAutomatic || descriptor.optimizeForPersistentKernel) {
+            descriptor.contentionRelief != MTLContentionReliefAutomatic) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Explicit scheduling or persistent compute unavailable");
             return nil;
         }
@@ -5045,9 +5045,14 @@ static void nm_mesh_or_tile_dispatch(NMV2RenderCommandEncoder *e, MTLSize grid, 
         cpd.maxCallStackDepth = dynamicLinkingDescriptor.maxCallStackDepth;
     if (nmArchive && (cpd.linkedFunctions.binaryFunctions.count || cpd.preloadedLibraries.count))
         nmArchive->linkage = nm_stage_script(dynamicLinkingDescriptor);
-    NM4PrivateStateScope privateState(descriptor.supportBinaryLinking);
+    BOOL persistent=NO;
+#if defined(__MAC_27_0) || defined(__IPHONE_27_0)
+    if (@available(macOS 27.0,iOS 27.0,*)) persistent=descriptor.optimizeForPersistentKernel;
+#endif
+    NM4PrivateStateScope privateState(descriptor.supportBinaryLinking || persistent);
     auto built = [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
-    if (built && nm4PrivateState) {
+    if (built && persistent) ((NMV2ComputePipelineState *)built)->_persistent=YES;
+    if (built && descriptor.supportBinaryLinking) {
         id link = [dynamicLinkingDescriptor copy] ?: [MTL4PipelineStageDynamicLinkingDescriptor new];
         objc_setAssociatedObject(built, &nm4LinkRecipeKey, @[[descriptor copy], link], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }

@@ -11811,7 +11811,12 @@ static void test_metal4_dynamic_archive(id<MTLDevice> dev) {
     if (@available(macOS 27.0, *)) {
         cp.optimizeForPersistentKernel = YES;
         e = nil;
+        auto persistent=[plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e];
+        assert(persistent && [persistent recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:MTLSizeMake(64,1,1)]>0);
+        assert(![persistent recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:MTLSizeMake(0,1,1)]);
+        cp.forwardProgressUsage=MTLForwardProgressUsageWeak;
         assert(![plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e] && e);
+        cp.forwardProgressUsage=MTLForwardProgressUsageAutomatic;
         cp.optimizeForPersistentKernel = NO;
     }
 #endif
