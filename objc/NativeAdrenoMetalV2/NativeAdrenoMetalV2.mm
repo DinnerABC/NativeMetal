@@ -21146,9 +21146,23 @@ static char nmSparseLease;
     if (!dev || length == 0 || _res.token_id == 0) return nil;
     const uint64_t alignedSize = ((uint64_t)length + 63ULL) & ~63ULL;
     uint64_t off = 0;
-    if (![self _allocateOffset:&off size:alignedSize align:256ULL
-                explicitOffset:explicitOff hasExplicitOffset:hasExplicit]) {
-        return nil;
+    // MPSGraph creates placement views while a preceding submit still pins
+    // their storage. Let the fence retire outside the heap lock. Never recycle
+    // memory on an unverified wait, including a quarantined range.
+    if (length > UINT64_MAX - 63ULL) return nil;
+    uint64_t deadline = 0;
+    while (![self _allocateOffset:&off size:alignedSize align:256ULL
+                  explicitOffset:explicitOff hasExplicitOffset:hasExplicit]) {
+        if (!hasExplicit || _desc.type != MTLHeapTypePlacement || _placementBytes ||
+            (explicitOff & 255u) || explicitOff > _res.size_bytes ||
+            alignedSize > _res.size_bytes - explicitOff) return nil;
+        if (!deadline) deadline = nm_v2_uptime_ns() + 100000000ULL;
+        if (nm_v2_uptime_ns() >= deadline) {
+            nm_v2_oslog_err("placement buffer pin wait expired offset=%lu bytes=%lu",
+                            (unsigned long)explicitOff, (unsigned long)length);
+            return nil;
+        }
+        usleep(100);
     }
     NmV2ResourceInfo info{};
     if (nm_v2_resource_alloc_in_heap(
