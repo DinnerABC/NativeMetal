@@ -9363,6 +9363,23 @@ static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) 
 
     [t2 setAddress:buf0.gpuAddress + 64 atIndex:0];
 
+    // Descriptor mutation cannot enlarge an existing table. Out-of-range
+    // bindings must not reach the encoder or change the masks below.
+    atd.maxBufferBindCount = 5;
+    atd.maxTextureBindCount = 5;
+    atd.maxSamplerStateBindCount = 5;
+    [t1 setAddress:buf1.gpuAddress atIndex:4];
+    [t1 setTexture:tex.gpuResourceID atIndex:4];
+    [t1 setSamplerState:smp.gpuResourceID atIndex:4];
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        MTL4ArgumentTableDescriptor *bad = [MTL4ArgumentTableDescriptor new];
+        if (kind == 0) bad.maxBufferBindCount = 33;
+        if (kind == 1) bad.maxTextureBindCount = 129;
+        if (kind == 2) bad.maxSamplerStateBindCount = 17;
+        NSError *failure = nil;
+        assert(![dev newArgumentTableWithDescriptor:bad error:&failure] && failure);
+    }
+
     // 1. Render encoder: bind t1, reset stride 24->0, clear slot, switch to t2, then clear to nil.
     MTL4RenderPassDescriptor *rp4 = [[MTL4RenderPassDescriptor alloc] init];
     rp4.colorAttachments[0].texture = tex;
