@@ -10,10 +10,14 @@ test "$(git -C "$bench" rev-parse HEAD)" = be4ddc73a9337a5725e59f9b51775963124fe
 test -z "$(git -C "$bench" status --porcelain)"
 cd "$1"
 mkdir -p stage
+suite=${2:-all}
+want() { [[ $suite == all || $suite == "$1" ]]; }
+if want graphics; then
 for item in p11 p12-apple; do
     if ! test -d "$item"; then bash "$src/build-$item.sh" "$apple" "$item"; fi
     cp "$item"/*-arm64e "$item"/*.metallib stage/
 done
+fi
 cd stage
 build() {
     xcrun clang++ -std=c++20 -fobjc-arc -O2 -arch arm64e -mmacosx-version-min=27 -I"$bench" \
@@ -24,22 +28,33 @@ shader() {
     xcrun metal -fmodules-cache-path="$PWD/../modules" -std=metal4.0 -c "$2" -o "../$1.air"
     xcrun metallib "../$1.air" -o "$1.metallib"
 }
+if want perf; then
 sed -n '/^const char \*kShaderSource = R"MSL($/,/^)MSL";$/ { /^const char/d; /^)/d; p; }' "$bench/nm_gpubench.mm" > ../paired.metal
 xcrun metal -fmodules-cache-path="$PWD/../modules" -std=metal4.0 -fno-fast-math -c ../paired.metal -o ../paired.air
 xcrun metallib ../paired.air -o paired.metallib
 build bench p19_bench
-for name in p3 p5a p6 p7 p8 access q1; do shader "$name" "$src/$name.metal"; done
-shader stage "$src/stage_tiles.metal"
-cp p6.metallib mesh.metallib
-cp "$root/inputs/logs/sheng-panels/p7/rt_gpu_parity.metallib" .
-build inverse rate_inverse_probe
-build p5a p5a_archive_probe
-build access access_probe
-build p9 p9_ml_htp_probe
-build stage stage_probe
-build p3 p3_semantics_probe
-build p6 p6_shader_probe
-build p7 p7_gpudriven_probe
-build p8 p8_renderfx_probe -framework MetalFX
-build q1 q1_diag_probe
-build rt rt_gpu_parity
+fi
+if want graphics; then
+    shader stage "$src/stage_tiles.metal"
+    shader mesh "$src/p6.metal"
+    build stage stage_probe
+fi
+if want rate || want regression; then
+    if [[ -f mesh.metallib ]]; then cp mesh.metallib p6.metallib; else shader p6 "$src/p6.metal"; fi
+fi
+if want rate; then build inverse rate_inverse_probe; fi
+if want sparse; then shader access "$src/access.metal"; build access access_probe; fi
+if want link; then shader p5a "$src/p5a.metal"; build p5a p5a_archive_probe; fi
+if want ml; then build p9 p9_ml_htp_probe; fi
+if want rt; then
+    cp "$root/inputs/logs/sheng-panels/p7/rt_gpu_parity.metallib" .
+    build rt rt_gpu_parity
+fi
+if want regression; then
+    for name in p3 p7 p8; do shader "$name" "$src/$name.metal"; done
+    build p3 p3_semantics_probe
+    build p6 p6_shader_probe
+    build p7 p7_gpudriven_probe
+    build p8 p8_renderfx_probe -framework MetalFX
+fi
+if want regression || want steady; then shader q1 "$src/q1.metal"; build q1 q1_diag_probe; fi

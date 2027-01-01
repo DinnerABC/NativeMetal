@@ -8,10 +8,13 @@ cd "$1"
 test ! -e remote
 base="$root/inputs/logs/sheng-metal4-p17/fix1"
 cd stage
-cp -R "$base/NativeAdrenoMetal.bundle" Base.bundle
 cp -R ../NativeAdrenoMetal.bundle .
 cp "$src/p26-device.sh" run.sh
+if [[ $suite == all || $suite == perf ]]; then
+cp -R "$base/NativeAdrenoMetal.bundle" Base.bundle
 echo '48c33305e3fc814e0e7be3be29082e1e2cbb718158e265d0bf6a9166dabd2774  Base.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
+fi
+shopt -s nullglob
 shasum -a 256 *-arm64e *.metallib *.bundle/Contents/MacOS/NativeAdrenoMetal run.sh >checks
 cd ..
 host="${SHENG_SSH_TARGET:?Set SHENG_SSH_TARGET to user@host}"

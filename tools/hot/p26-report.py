@@ -37,6 +37,7 @@ if suite in ('all','perf'):
                     assert len(samples)==300 and all(math.isfinite(t) and t>=0 for t in samples)
                     times.setdefault((row['name'],metric,lane),[]).append(1000*statistics.median(samples))
     report['performance']={}
+    report['slower_vs_base']=[]
     print('microseconds P18 / new / classic, paired change vs P18 / classic')
     for name in draws:
         report['performance'][name]={}
@@ -45,6 +46,8 @@ if suite in ('all','perf'):
             means=list(map(statistics.median,series))
             changes=[100*statistics.median(n/b-1 for n,b in zip(series[1],ref)) for ref in [series[0],series[2]]]
             wins=sum(n<b for n,b in zip(series[1],series[0]))
+            if metric=='wall_ms' and changes[0]>0:
+                report['slower_vs_base'].append(name)
             print(name,metric,*[round(t,2) for t in means+changes],f'{wins}/6')
             report['performance'][name][metric]={'rounds_us':dict(zip(lanes,series)),'change_pct':changes,'wins':wins}
 if suite in ('all','rt') and status.get('rt')=='0':
@@ -66,5 +69,6 @@ if suite in ('all','regression','steady') and status.get('steady')=='0':
                       for k in ['phys_footprint','rss','currentAllocatedSize']}
     print('18 frames, late bytes per round', report['slopes'])
 (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
-print('Failed or missing:',issues)
+print('Functional or evidence failures:',issues)
+if 'performance' in report: print('Higher paired wall time vs P18:',report['slower_vs_base'])
 sys.exit(bool(issues))
