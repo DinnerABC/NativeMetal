@@ -9287,7 +9287,7 @@ private:
 
                                                                         nir_store_var(&b_, vPrevPt, eval_curve_pt(cp0, cp1, cp2, cp3, cBasis, nir_imm_float(&b_, 0.f)), 0xF);
                                                                         nir_store_var(&b_, vSubI, nir_imm_int(&b_, 1), 1);
-                                                                        constexpr uint32_t kSubdivs = 64u;
+                                                                        const uint32_t kSubdivs = std::getenv("NM_RT_FINE_CURVES") && !std::strcmp(std::getenv("NM_RT_FINE_CURVES"), "1") ? 128u : 64u;
                                                                         auto test_curve_sphere = [&](nir_def *spCenter, nir_def *spRadius, nir_def *spParam) {
                                                                             nir_def *so = nir_fsub(&b_, objOrig, spCenter);
                                                                             nir_def *sb = dot3(so, objDir);

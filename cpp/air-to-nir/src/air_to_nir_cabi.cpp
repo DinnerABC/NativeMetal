@@ -624,6 +624,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
         if (env_off("NM_IR3_HOIST_MUL")) tag += "-nohoistmul";
         if (env_off("NM_IR3_SIMPLIFY_CONST_MUL")) tag += "-nosimpcmul";
+        if (const char *fine = std::getenv("NM_RT_FINE_CURVES"); fine && !std::strcmp(fine,"1")) tag += "-curve128";
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
