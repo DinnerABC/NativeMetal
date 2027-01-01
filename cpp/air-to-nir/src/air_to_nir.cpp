@@ -4565,6 +4565,21 @@ private:
     AirVal materialize_constant(const AirFunction &fn, const AirConstant &c) {
         AirVal av;
         av.type_id = c.type_id;
+        // Matrix kernels frequently initialize dozens of 8x8 accumulators.
+        // Uniform constants need only the two elements resident in this lane.
+        if (func_uses_sgm_ && is_simdgroup_matrix_type(c.type_id)) {
+            auto elem = cur_mod_->types[c.type_id].elem_type;
+            const unsigned bs = nir_bit_size_for_scalar(cur_mod_->types[elem]);
+            if (c.kind == ValueKind::ConstNull) av.ssa = nir_imm_zero(&b_,2,bs);
+            else if (c.kind == ValueKind::ConstUndef || c.kind == ValueKind::ConstPoison)
+                av.ssa = nir_undef(&b_,2,bs);
+            else if (c.kind == ValueKind::ConstDataSeq && c.data.size()==64 &&
+                     std::all_of(c.data.begin(),c.data.end(),[&](auto x){ return x==c.data[0]; })) {
+                auto *val=make_scalar_const_float(elem,c.data[0]);
+                if (val) av.ssa=nir_vec2(&b_,val,val);
+            }
+            if (av.ssa) return av;
+        }
         if (c.kind == ValueKind::ConstNull) {
             AirVal zv = make_zero_val(c.type_id);
             if (zv.is_ptr) zv.ptr.is_null_or_dead_const = true;

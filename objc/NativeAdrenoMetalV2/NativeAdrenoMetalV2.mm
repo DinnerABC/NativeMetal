@@ -13096,6 +13096,7 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
 // A surviving heap needs its free list protected, but retaining it here
 // would keep its backend box alive through the fence.
 struct NMV2HeapPin {
+    bool quarantined = false;
     uint64_t start, end;
     std::vector<std::pair<uint64_t, uint64_t>> deferred;
 };
@@ -13152,7 +13153,7 @@ struct NMV2QuarantinedHeapPins {
                    size:(uint64_t)size
                   align:(uint64_t)align
          explicitOffset:(NSUInteger)explicitOff
-      hasExplicitOffset:(BOOL)hasExplicit;
+      hasExplicitOffset:(BOOL)hasExplicit allowView:(BOOL)allowView;
 - (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size;
 - (void)_releaseFencePin:(NMV2HeapPin *)pin;
 @end
@@ -20961,6 +20962,11 @@ static void nm_v2_heap_reserve_locked(NMV2Heap *heap, uint64_t start, uint64_t e
 }
 
 @implementation NMV2HeapRangeLease
+- (void)markQuarantined {
+    NMV2Heap *heap = _heap;
+    if (!heap) return;
+    NMV2_LOCK(heap) { _pin.quarantined = true; }
+}
 - (instancetype)initWithHeap:(NMV2Heap *)heap offset:(uint64_t)offset size:(uint64_t)size {
     self = [super init];
     if (!self) return nil;
@@ -21046,7 +21052,8 @@ static char nmSparseLease;
                    size:(uint64_t)size
                   align:(uint64_t)align
          explicitOffset:(NSUInteger)explicitOff
-      hasExplicitOffset:(BOOL)hasExplicit {
+      hasExplicitOffset:(BOOL)hasExplicit
+              allowView:(BOOL)allowView {
     if (_placementBytes || !outOffset || size == 0 || align == 0 || (align & (align - 1ULL)) != 0ULL) return NO;
     NMV2_LOCK(self) {
         if (_backingPurged || _res.token_id == 0) return NO;
@@ -21056,10 +21063,14 @@ static char nmSparseLease;
                 return NO;
             }
             const uint64_t end = off + size;
-            // Explicit placement may alias live resources, but cannot
-            // override a reservation for an unretired GPU access.
+            // A private placement view may name live bytes in the same BO.
+            // It neither frees the original allocation nor maps it to the CPU.
+            // Never take a deferred free or alias a quarantined submission.
             for (const auto *pin : _fencePins) {
-                if (off < pin->end && pin->start < end) return NO;
+                if (off >= pin->end || pin->start >= end) continue;
+                if (!allowView || pin->quarantined) return NO;
+                for (const auto &range : pin->deferred)
+                    if (off < range.second && range.first < end) return NO;
             }
             nm_v2_heap_reserve_locked(self, off, end, nullptr);
             *outOffset = off;
@@ -21146,23 +21157,17 @@ static char nmSparseLease;
     if (!dev || length == 0 || _res.token_id == 0) return nil;
     const uint64_t alignedSize = ((uint64_t)length + 63ULL) & ~63ULL;
     uint64_t off = 0;
-    // MPSGraph creates placement views while a preceding submit still pins
-    // their storage. Let the fence retire outside the heap lock. Never recycle
-    // memory on an unverified wait, including a quarantined range.
     if (length > UINT64_MAX - 63ULL) return nil;
-    uint64_t deadline = 0;
-    while (![self _allocateOffset:&off size:alignedSize align:256ULL
-                  explicitOffset:explicitOff hasExplicitOffset:hasExplicit]) {
-        if (!hasExplicit || _desc.type != MTLHeapTypePlacement || _placementBytes ||
-            (explicitOff & 255u) || explicitOff > _res.size_bytes ||
-            alignedSize > _res.size_bytes - explicitOff) return nil;
-        if (!deadline) deadline = nm_v2_uptime_ns() + 100000000ULL;
-        if (nm_v2_uptime_ns() >= deadline) {
-            nm_v2_oslog_err("placement buffer pin wait expired offset=%lu bytes=%lu",
-                            (unsigned long)explicitOff, (unsigned long)length);
-            return nil;
-        }
-        usleep(100);
+    const BOOL view = hasExplicit && _desc.type == MTLHeapTypePlacement &&
+        _desc.storageMode == MTLStorageModePrivate &&
+        (options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate;
+    if (![self _allocateOffset:&off size:alignedSize align:256ULL
+                explicitOffset:explicitOff hasExplicitOffset:hasExplicit allowView:view]) {
+        if (getenv("NM_HEAP_DIAG")) fprintf(stderr,
+            "heap reject size=%llu offset=%lu requested=%lu type=%lu mode=%lu options=%lu view=%d\n",
+            (unsigned long long)_res.size_bytes,(unsigned long)explicitOff,(unsigned long)length,
+            (unsigned long)_desc.type,(unsigned long)_desc.storageMode,(unsigned long)options,view);
+        return nil;
     }
     NmV2ResourceInfo info{};
     if (nm_v2_resource_alloc_in_heap(
@@ -21868,7 +21873,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
 
     uint64_t off = 0;
     if (![self _allocateOffset:&off size:totalBytes align:align
-                explicitOffset:explicitOff hasExplicitOffset:hasExplicit]) {
+                explicitOffset:explicitOff hasExplicitOffset:hasExplicit allowView:NO]) {
         if (nm_v2_diag_sky_enabled()) {
             nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (allocOffset) type=%lu fmt=%u %lux%lux%lu mips=%lu sz=%llu heapSz=%llu",
                             (unsigned long)desc.textureType, (unsigned)fmt,
@@ -30881,6 +30886,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         snapshot = _retainedObjects;
         _retainedObjects = nil;
         memset(_retainedRecent, 0, sizeof(_retainedRecent));
+        for (NMV2HeapRangeLease *lease in _heapLeases) [lease markQuarantined];
         if (waitPending && _heapLeases) {
             // Share only the pin release with the outstanding wait. All other
             // leases and wrappers keep their normal backend lifetime.
