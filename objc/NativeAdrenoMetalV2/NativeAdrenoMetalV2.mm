@@ -42999,19 +42999,24 @@ static inline __attribute__((always_inline)) void nm4_set_scissor(
                     NmSparseBindings sparse;
                 } vaTable = {};
                 static_assert(offsetof(decltype(vaTable), sparse)==400);
-                const uint32_t tableBytes = nm_placement_enabled() ? sizeof(vaTable) : 384u;
-                if (nm_placement_enabled()) {
+                const bool placement = nm_placement_enabled();
+                const uint32_t tableBytes = placement ? sizeof(vaTable) : 384u;
+                if (placement) {
                     auto *st = nm_v2_cb_device_state(_cmdBuf);
                     auto *map = nm_sparse_directory(st);
                     if (!map) return NO;
                     vaTable.sparse.base = st->_sparseBase;
                     vaTable.sparse.directory = map->_res.gpu_va;
-                    for (unsigned i=0; i<16; ++i)
-                        if (activeSampMask & (1u<<i))
-                            vaTable.sparse.sampler(i, (samps && samps[i]) ? samps[i] : (fallbackSamps ? fallbackSamps[i] : nil));
-                    for (unsigned t=0;t<128;t++)
-                        if (((t<64 ? activeTexMaskLo : activeTexMaskHi) >> (t&63)) & 1)
+                    for (unsigned mask=activeSampMask & 0xffffu; mask; mask &= mask-1) {
+                        unsigned i=__builtin_ctz(mask);
+                        vaTable.sparse.sampler(i, (samps && samps[i]) ? samps[i] : (fallbackSamps ? fallbackSamps[i] : nil));
+                    }
+                    for (unsigned half=0; half<2; ++half) {
+                        for (uint64_t mask=half ? activeTexMaskHi : activeTexMaskLo; mask; mask &= mask-1) {
+                            unsigned t=half*64+__builtin_ctzll(mask);
                             vaTable.sparse.texture(t, (texs && texs[t]) ? texs[t] : (fallbackTexs ? fallbackTexs[t] : nil));
+                        }
+                    }
                     pushRef(map->_res, 0u);
                     nm_v2_cb_retain_fast(_cmdBuf, map);
                 }
