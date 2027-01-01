@@ -46975,7 +46975,7 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
 - (BOOL)supportsRaytracing { return nm_soft_rt_enabled() ? YES : NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (BOOL)supportsFunctionPointers { return YES; }
-- (BOOL)supportsFunctionPointersFromRender { return NO; }
+- (BOOL)supportsFunctionPointersFromRender { return YES; }
 - (BOOL)supportsPrimitiveMotionBlur { return nm_soft_rt_enabled() ? YES : NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)isFloat32FilteringSupported { return YES; }
