@@ -40,6 +40,8 @@ if suite in ('all','rate','focus') and not legacy:
     new=set((r/'new.keys').read_text().splitlines())
     warm=(r/'warm.log').read_text().count('NM writable AIR hit ')
     print('AIR prior files, added files, warm hits',len(old),len(new-old),warm)
+    if 'NM persistent PSO hit' not in (r/'warm.log').read_text():
+        issues.append('missing warm PSO hit')
     if not old or not old<new or warm<6: issues.append('cache migration')
 if suite in ('all','perf','focus'):
     lanes=['base','new','classic']

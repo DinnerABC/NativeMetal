@@ -62,9 +62,9 @@ if [[ $suite == all || $suite == link ]]; then
   run link env NM_P15_APPEND=1 ./p5a-arm64e write append.archive "$driver"
 fi
 if [[ $suite == all || $suite == rate || $suite == focus ]]; then
-  mkdir air
+  mkdir air pso
   cache=(env NATIVE_METAL_DISABLE_DISK_CACHE=0 NATIVE_METAL_DISABLE_SEED_CACHE=1
-         NATIVE_METAL_DISABLE_PSO_DISK_CACHE=1 NATIVE_METAL_CACHE_DIR="$PWD/air" NATIVE_METAL_LOG_CACHE=1)
+         NATIVE_METAL_DISABLE_PSO_DISK_CACHE=0 NATIVE_METAL_PSO_CACHE_DIR="$PWD/pso" NATIVE_METAL_CACHE_DIR="$PWD/air" NATIVE_METAL_LOG_CACHE=1)
   run oldrate "${cache[@]}" ./old-arm64e "$base"
   find air -type f -print | sort >result/old.keys
   run rate "${cache[@]}" ./inverse-arm64e "$driver"

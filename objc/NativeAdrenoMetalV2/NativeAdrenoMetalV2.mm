@@ -55652,6 +55652,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // and emit rate-limited diagnostics matching `nmv2-air-cache`.
     if (havePsoDiskKey) {
         if (psoDiskHit && (sDisableSds || sdsWritten == 0u || binFromCache)) {
+            if (nm_v2_log_cache_enabled()) fprintf(stderr,"NM persistent PSO hit\n");
             sPsoCacheHits.fetch_add(1u, std::memory_order_relaxed);
         } else {
             sPsoCacheMisses.fetch_add(1u, std::memory_order_relaxed);
