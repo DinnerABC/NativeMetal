@@ -4312,9 +4312,10 @@ static bool nm_sparse_region(id<MTLTexture> tex, MTLRegion r) {
     auto *flags = nm_sparse_flags(b);
     int rc = nm_v2_placement_update(dev, &b->_res, source,
         reinterpret_cast<const uint64_t (*)[4]>(batch.data()), batch.size(), flags, b->_length / 16384);
+    if (rc) { nm_v2_oslog_err("placement transaction failed rc=%d", rc); return; }
     auto &r = map->_res;
     nm_v2_resource_mark_cpu_written(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags);
-    if (rc) nm_v2_oslog_err("placement transaction failed rc=%d", rc);
+
 }
 
 - (void)updateBufferMappings:(id<MTLBuffer>)buffer

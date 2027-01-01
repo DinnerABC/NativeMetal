@@ -117,7 +117,11 @@ int main(int argc,char **argv) {
     auto src=[d newBufferWithLength:2*page options:MTLResourceStorageModeShared];
     CHECK(src && src.contents);
     memset(src.contents,0x93,2*page);
-    for (unsigned target : {1u,0u}) {
+    auto mapper=[d newMTL4CommandQueue];
+    auto event=[d newSharedEvent];
+    CHECK(mapper && event);
+    uint64_t epoch=0;
+    for (bool cross : {false,true}) for (unsigned target : {1u,0u}) {
         auto cmd=[d newCommandBuffer];
         [cmd beginCommandBufferWithAllocator:[d newCommandAllocator]];
         auto e=[cmd computeCommandEncoder];
@@ -128,7 +132,13 @@ int main(int argc,char **argv) {
         MTL4UpdateSparseBufferMappingOperation swap[]={
             {MTLSparseTextureMappingModeUnmap,{1-target,1},0},
             {MTLSparseTextureMappingModeMap,{target,1},target}};
-        [q updateBufferMappings:buf heap:heap operations:swap count:2];
+        if (cross) {
+            [q signalEvent:event value:++epoch];
+            [mapper waitForEvent:event value:epoch];
+            [mapper updateBufferMappings:buf heap:heap operations:swap count:2];
+            [mapper signalEvent:event value:++epoch];
+            [q waitForEvent:event value:epoch];
+        } else [q updateBufferMappings:buf heap:heap operations:swap count:2];
         CHECK(buf.allocatedSize==page);
         auto done=dispatch_semaphore_create(0);
         auto opt=[MTL4CommitOptions new];
@@ -145,7 +155,7 @@ int main(int argc,char **argv) {
                 return 1;
             }
         }
-        printf("MTL4 post-encoding sparse remap target=%u 32768 bytes PASS\n",target);
+        printf("MTL4 post-encoding sparse remap target=%u 32768 bytes PASS cross=%d\n",target,cross);
     }
     auto readback=[&](){
       auto cb=[cq commandBuffer]; auto enc=[cb blitCommandEncoder];
