@@ -199,6 +199,8 @@ static bool classic(id<MTLCommandQueue> q,id<MTLLibrary> lib,bool trace) {
     if(trace){
         CHECK([cb respondsToSelector:@selector(nmBreadcrumbSnapshot)]);
         NSDictionary *s=[(NSObject*)cb nmBreadcrumbSnapshot];
+        // Reading a completed CB must not touch its retired device state.
+        CHECK([s isEqual:[(NSObject*)cb nmBreadcrumbSnapshot]]);
         NSLog(@"GPU breadcrumb %@",s);
         auto stats=[(NSObject*)d nmTelemetrySnapshot];
         bool sys=getenv("NATIVE_METAL_FORCE_SYSMEM") && !strcmp(getenv("NATIVE_METAL_FORCE_SYSMEM"),"1");

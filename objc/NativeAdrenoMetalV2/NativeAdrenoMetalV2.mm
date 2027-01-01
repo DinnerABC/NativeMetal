@@ -15108,6 +15108,7 @@ static bool nm_breadcrumb_enabled() {
     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
     uint64_t _fenceValue;
 
+    NSDictionary *_completedBreadcrumb;
     NMV2Buffer *_breadcrumbSlot;
     NSMutableArray<NSString *> *_breadcrumbNames;
     MTLCommandBufferStatus _status;
@@ -28948,13 +28949,18 @@ static int32_t nm_instrument(NMV2CommandBuffer *cb, NmV2CommandBatch *batch) {
 static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_roots_one(id res);
 
 @implementation NMV2CommandBuffer
-// Query only after completion. No CPU-side prediction of GPU progress.
+// Completion drops _deviceState. Publish only immutable data to observers.
 - (NSDictionary *)nmBreadcrumbSnapshot {
-    if (!_breadcrumbSlot) return @{};
+    NMV2_LOCK(self) { return _completedBreadcrumb ?: @{}; }
+}
+
+- (NSDictionary *)_readBreadcrumbBeforeCompletion:(NMV2DeviceState *)state {
     auto &r = _breadcrumbSlot->_res;
-    int32_t rc = nm_v2_resource_prepare_cpu_read(_deviceState->_dev, r.token_id,
-        r.token_generation, r.token_kind, r.token_flags);
-    uint32_t last = *(volatile uint32_t *)r.cpu_ptr;
+    int32_t rc = state && state->_dev && r.cpu_ptr
+        ? nm_v2_resource_prepare_cpu_read(state->_dev, r.token_id,
+            r.token_generation, r.token_kind, r.token_flags)
+        : NM_V2_ERR_BACKEND;
+    uint32_t last = rc == NM_V2_OK ? *(volatile uint32_t *)r.cpu_ptr : 0;
     NSUInteger total = _breadcrumbNames.count;
     return @{@"last":@(last), @"total":@(total), @"read_status":@(rc),
              @"stage":last && last <= total ? _breadcrumbNames[last-1] : @"unknown",
@@ -30634,7 +30640,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
         _profDispatches.clear();
     }
-    if (wrc != NM_V2_OK && _breadcrumbSlot) {
+    if (_breadcrumbSlot) {
+        NSDictionary *result = [self _readBreadcrumbBeforeCompletion:capturedState ?: _deviceState];
+        NMV2_LOCK(self) { _completedBreadcrumb = result; }
+        _breadcrumbSlot = nil;
+        _breadcrumbNames = nil;
+    }
+    if (wrc != NM_V2_OK && _completedBreadcrumb) {
         NSDictionary *diag = [self nmBreadcrumbSnapshot];
         nm_v2_oslog_err("GPU breadcrumb last=%u total=%u read=%d %s next=%s",
             [diag[@"last"] unsignedIntValue], [diag[@"total"] unsignedIntValue],
