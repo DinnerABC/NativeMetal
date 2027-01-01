@@ -20947,7 +20947,13 @@ static void nm_v2_heap_reserve_locked(NMV2Heap *heap, uint64_t start, uint64_t e
 }
 @end
 
+// A retained object cannot own a heap before the first heap initialization.
+static std::atomic<bool> nmHasCreatedHeap{false};
 @implementation NMV2Heap
+- (instancetype)init {
+    if ((self=[super init])) nmHasCreatedHeap.store(true,std::memory_order_release);
+    return self;
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalHeap"; }
 - (id<MTLDevice>)device { return _device; }
 - (MTLHeapType)type { return _desc ? _desc.type : MTLHeapTypeAutomatic; }
@@ -31144,20 +31150,27 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [box _reapTimedOutRetainedOnIdle:NO];
     [box _reapDeferredNoCopy];
     [box _endWork];
-    BOOL deferUntilSchedFinishes = NO;
+    // Decide and reserve the drainer while checking scheduled delivery,
+    // so another thread cannot interpose between two lock acquisitions.
     dispatch_queue_t cbQ = nil;
+    BOOL launch=NO, empty=NO;
     NMV2_LOCK(self) {
         cbQ = _resolvedCallbackQueue;
         if (_schedDispatchInFlight) {
             _completePendingAfterSched = YES;
-            deferUntilSchedFinishes = YES;
+        } else if (!_firstCompletedHandler) {
+            _compHandlersSealed=YES;
+            empty=YES;
+        } else if (!_compDrainerActive) {
+            _compDrainerActive=YES;
+            launch=YES;
         }
     }
-    if (!deferUntilSchedFinishes) {
-        [self _startCompletedDeliveryOnQueue:cbQ];
-    }
+    if (empty) [self _markCompletedHandlersDone];
+    else if (launch) [self _runCompletedDrainerOnQueue:cbQ];
 }
 - (void)_reserveHeapRanges {
+    if (!nmHasCreatedHeap.load(std::memory_order_acquire)) return;
     // Snapshot under the CB lock, then take heap locks after releasing it.
     NSArray *objects;
     NMV2_LOCK(self) { objects = [_retainedObjects copy]; }

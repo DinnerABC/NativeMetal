@@ -1246,16 +1246,16 @@ static inline void nm_v2_mtl4_defer_or_apply(NMV2MTL4RenderCommandEncoder *self,
 
 static inline __attribute__((always_inline)) void
 nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder *self) {
-    if (__builtin_expect(self->_enc && self->_vCache.current(self->_vt) &&
-                         self->_fCache.current(self->_ft), 1)) return;
     if (!self->_enc && !nm_v2_mtl4_ensure_render_enc(self)) return;
+    const bool vertexCurrent=self->_vCache.current(self->_vt);
+    if (vertexCurrent && self->_fCache.current(self->_ft)) return;
     // A streaming fragment constant changes address every draw. The
     // bound slot owns the resource, so these offset updates need no ARC.
     __unsafe_unretained NMV2RenderCommandEncoder *re = self->_rawEnc;
     auto *cache = &self->_fCache;
     __unsafe_unretained NMV2MTL4ArgumentTable *ft = self->_ft;
     if (re && !re->_ended && re->_slots && cache->bufMask == 1 &&
-        cache->offsetsOnly(ft) && self->_vCache.current(self->_vt)) {
+        vertexCurrent && cache->offsetsOnly(ft)) {
         const auto &b = ft->_buffers[0];
         auto *slots = re->_slots;
         if (b.cachedBuf && !b.tensor && slots->fragmentBuffers[0] == b.cachedBuf &&
