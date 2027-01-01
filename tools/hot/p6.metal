@@ -47,6 +47,13 @@ kernel void inverseRate(constant rasterization_rate_map_data &data [[buffer(0)]]
     rasterization_rate_map_decoder decoder(data);
     dst[i] = decoder.map_physical_to_screen_coordinates(src[i], 0);
 }
+kernel void forwardRate(constant rasterization_rate_map_data &data [[buffer(0)]],
+                        device const float2 *src [[buffer(1)]],
+                        device float2 *dst [[buffer(2)]],
+                        uint i [[thread_position_in_grid]]) {
+    rasterization_rate_map_decoder decoder(data);
+    dst[i] = decoder.map_screen_to_physical_coordinates(src[i], 0);
+}
 struct V {float4 p [[position]];};
 struct Payload {float dx;};
 [[object]] void emitObject(object_data Payload &payload [[payload]],mesh_grid_properties grid,

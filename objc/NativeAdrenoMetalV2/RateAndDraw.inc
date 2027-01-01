@@ -6,7 +6,7 @@ static bool nm_partial_encoders_enabled() {
 }
 #include "RateClip.h"
 @interface NMRateMap : NSObject <MTLRasterizationRateMap> {
-    @public float _axes[2][259];
+    @public float _axes[2][515];
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRasterizationRateMapDescriptor *)desc;
 @end
@@ -32,7 +32,7 @@ static bool nm_partial_encoders_enabled() {
         float *axis=_axes[i];
         unsigned pos=0,tiles=0;
         while(pos<extent) {
-            if(tiles>=256) return nil;
+            if(tiles>=512) return nil;
             unsigned step=32;
             while(step<128) {
                 // Evaluate the two outermost pixel centers and any interior peak.

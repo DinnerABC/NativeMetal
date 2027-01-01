@@ -1,5 +1,5 @@
 // One layer, two axes. Each axis holds tile count, physical width and
-// 257 logical boundaries in physical order.
+// 513 logical boundaries in physical order.
 bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
     uint64_t layer=1;
     if(a.size()!=3 || !a[0].ssa || !a[1].is_ptr || !a[2].ssa ||
@@ -12,7 +12,7 @@ bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
     for(int axis=0;axis<2;++axis) {
         auto read=[&](int word,nir_def *index,nir_def *&v) {
             PointerRef p=a[1].ptr;
-            auto *off=nir_imm_int(&b_,4*(axis*259+word));
+            auto *off=nir_imm_int(&b_,4*(axis*515+word));
             if(index) off=nir_iadd(&b_,off,nir_imul_imm(&b_,index,4));
             p.byte_offset=p.byte_offset?nir_iadd(&b_,p.byte_offset,off):off;
             AirVal val{};
@@ -29,7 +29,7 @@ bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
             x=nir_fmin(&b_,x,width);
             auto *last=nir_fmax(&b_,nir_fsub(&b_,tiles,nir_imm_float(&b_,1)),nir_imm_float(&b_,0));
             auto *tile=nir_fmin(&b_,nir_fmul_imm(&b_,x,1.f/32.f),last);
-            auto *idx=nir_f2u32(&b_,nir_fmin(&b_,tile,nir_imm_float(&b_,255)));
+            auto *idx=nir_f2u32(&b_,nir_fmin(&b_,tile,nir_imm_float(&b_,511)));
             if(!read(2,idx,lo)||!read(3,idx,hi)) return false;
             auto *origin=nir_fmul_imm(&b_,nir_u2f32(&b_,idx),32);
             auto *len=nir_fmin(&b_,nir_fsub(&b_,width,origin),nir_imm_float(&b_,32));
@@ -38,7 +38,7 @@ bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
             continue;
         }
         auto *idx=nir_imm_int(&b_,0);
-        for(int step=128;step;step/=2) {
+        for(int step=256;step;step/=2) {
             auto *trial=nir_iadd_imm(&b_,idx,step);
             nir_def *edge;
             if(!read(2,trial,edge)) return false;

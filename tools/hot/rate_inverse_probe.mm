@@ -20,18 +20,20 @@ int main(int argc,char **argv) {
         NSError *err=nil;
         auto lib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"p6.metallib"] error:&err];
         CHECK(lib);
-        auto ps=[d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"inverseRate"] error:&err];
+        for (bool inverse : {true,false}) {
+        auto ps=[d newComputePipelineStateWithFunction:[lib newFunctionWithName:inverse?@"inverseRate":@"forwardRate"] error:&err];
         if (!ps) NSLog(@"%@",err);
         CHECK(ps);
         auto q=[d newCommandQueue];
         const float rates[]={.3f,.55f,1.f,.8f,.4f};
-        for (unsigned width : {17u,512u,1024u,1920u,8192u}) {
+        for (unsigned width : {17u,512u,1024u,1920u,8192u,16384u}) {
             auto layer=[[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(5,5,1)
                                               horizontal:rates vertical:rates];
             auto map=[d newRasterizationRateMapWithDescriptor:[MTLRasterizationRateMapDescriptor
                 rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(width,width/2+7,1) layer:layer]];
             CHECK(map);
             auto size=[map physicalSizeForLayer:0];
+            if (!inverse) size=map.screenSize;
             auto params=[d newBufferWithLength:map.parameterBufferSizeAndAlign.size options:MTLResourceStorageModeShared];
             CHECK(params);
             [map copyParameterDataToBuffer:params offset:0];
@@ -55,13 +57,14 @@ int main(int argc,char **argv) {
             CHECK(cb.status==MTLCommandBufferStatusCompleted);
             float worst=0;
             for (size_t i=0;i<points.size();++i) {
-                auto ref=[map mapPhysicalToScreenCoordinates:points[i] forLayer:0];
+                auto ref=inverse?[map mapPhysicalToScreenCoordinates:points[i] forLayer:0]:[map mapScreenToPhysicalCoordinates:points[i] forLayer:0];
                 auto got=((MTLCoordinate2D*)dst.contents)[i];
                 CHECK(std::isfinite(got.x) && std::isfinite(got.y));
                 worst=fmaxf(worst,fmaxf(fabsf(ref.x-got.x),fabsf(ref.y-got.y)));
             }
-            printf("inverse width=%u points=%zu max_error=%g\n",width,points.size(),worst);
+            printf("%s width=%u points=%zu max_error=%g\n",inverse?"inverse":"forward",width,points.size(),worst);
             CHECK(worst<.001f);
+        }
         }
     }
     return 0;
