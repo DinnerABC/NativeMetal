@@ -11376,8 +11376,27 @@ private:
             return lower_store(offset_ptr_bytes(args[1].ptr, d0), v0, elem_bytes) &&
                    lower_store(offset_ptr_bytes(args[1].ptr, d1), v1, elem_bytes);
         }
-        if (starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.") && args.size() >= 3 &&
-            a0() && a1() && a2()) {
+        if (starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.") && args.size() >= 3) {
+            // MPS also passes literal <64 x float> accumulators, which the generic
+            // constant loader represents as aggregates. Project using the same lane
+            // mapping as matrix_load, without reinterpreting ordinary wide vectors.
+            nir_def *mat[] = {a0(),a1(),a2()};
+            for (unsigned i=0; i<3; ++i) {
+                if (mat[i]) continue;
+                const auto &arg=args[i];
+                if (!arg.is_agg || arg.agg.size()!=64 || !is_simdgroup_matrix_type(arg.type_id))
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid matrix operand " + std::to_string(i) +
+                        " components=" + std::to_string(arg.agg.size()));
+                nir_def *lane, *row, *col, *next;
+                sgm_coords(lane,row,col,next);
+                auto *base=nir_iadd(&b_,nir_ishl_imm(&b_,row,3),col);
+                for (unsigned k=0;k<64;k+=2) {
+                    if (!arg.agg[k].ssa || !arg.agg[k+1].ssa)
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid matrix constant");
+                    auto *pair=nir_vec2(&b_,arg.agg[k].ssa,arg.agg[k+1].ssa);
+                    mat[i]=k?nir_bcsel(&b_,nir_ieq_imm(&b_,base,k),pair,mat[i]):pair;
+                }
+            }
             func_uses_sgm_ = true;
             meta_.uses_subgroups = true;
             meta_.uses_simdgroup_matrix = true;
@@ -11397,18 +11416,18 @@ private:
             const bool b_bf16 = bf16_lowering_enabled() && is_bf16_type(args[1].type_id);
             const bool c_bf16 = bf16_lowering_enabled() && is_bf16_type(args[2].type_id);
             const bool d_bf16 = bf16_lowering_enabled() && is_bf16_type(inst.type_id);
-            if (!is_simdgroup_matrix_type(inst.type_id) || a0()->num_components != 2 ||
-                a1()->num_components != 2 || a2()->num_components != 2)
+            if (!is_simdgroup_matrix_type(inst.type_id) || mat[0]->num_components != 2 ||
+                mat[1]->num_components != 2 || mat[2]->num_components != 2)
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid 8x8 matrix lane layout");
             const bool d_is_f32 = (cur_mod_->types[cur_mod_->types[inst.type_id].elem_type].kind == TypeKind::Float);
             const bool acc_f32 = d_is_f32 || d_bf16 || c_bf16 || a_bf16 || b_bf16 ||
-                                 (a0()->bit_size == 32) || (a1()->bit_size == 32) || (a2()->bit_size == 32) ||
+                                 (mat[0]->bit_size == 32) || (mat[1]->bit_size == 32) || (mat[2]->bit_size == 32) ||
                                  !opts_.allow_fp16;
 
             // Gather A[my_r, 0..7] using 3 constant-mask shuffle_xor ops per 32b slot.
             nir_def *a_vals[8]{};
-            if (a0()->bit_size == 16) {
-                nir_def *ap = nir_pack_32_2x16(&b_, a0());
+            if (mat[0]->bit_size == 16) {
+                nir_def *ap = nir_pack_32_2x16(&b_, mat[0]);
                 nir_def *ap_x8 = shfl_x(ap, 8u);
                 nir_def *alo = nir_bcsel(&b_, b3, ap_x8, ap);
                 nir_def *ahi = nir_bcsel(&b_, b3, ap, ap_x8);
@@ -11426,7 +11445,7 @@ private:
                 }
             } else {
                 for (int comp = 0; comp < 2; ++comp) {
-                    nir_def *ac = nir_channel(&b_, a0(), comp);
+                    nir_def *ac = nir_channel(&b_, mat[0], comp);
                     nir_def *ac_x8 = shfl_x(ac, 8u);
                     nir_def *alo = nir_bcsel(&b_, b3, ac_x8, ac);
                     nir_def *ahi = nir_bcsel(&b_, b3, ac, ac_x8);
@@ -11441,8 +11460,8 @@ private:
 
             // Gather B[0..7, my_c0..c1] using 7 constant-mask shuffle_xor ops per 32b slot.
             nir_def *b_x[8]{}, *b_y[8]{};
-            if (a1()->bit_size == 16) {
-                nir_def *bp = nir_pack_32_2x16(&b_, a1());
+            if (mat[1]->bit_size == 16) {
+                nir_def *bp = nir_pack_32_2x16(&b_, mat[1]);
                 nir_def *bp_x2 = shfl_x(bp, 2u);
                 nir_def *bx0 = nir_bcsel(&b_, b1, bp_x2, bp);
                 nir_def *bx1 = nir_bcsel(&b_, b1, bp, bp_x2);
@@ -11465,7 +11484,7 @@ private:
                 }
             } else {
                 for (int comp = 0; comp < 2; ++comp) {
-                    nir_def *bc = nir_channel(&b_, a1(), comp);
+                    nir_def *bc = nir_channel(&b_, mat[1], comp);
                     nir_def *bc_x2 = shfl_x(bc, 2u);
                     nir_def *bx0 = nir_bcsel(&b_, b1, bc_x2, bc);
                     nir_def *bx1 = nir_bcsel(&b_, b1, bc, bc_x2);
@@ -11492,8 +11511,8 @@ private:
                 if (!acc_f32 && v->bit_size == 32) return nir_f2f16(&b_, v);
                 return v;
             };
-            nir_def *acc_x = to_acc(nir_channel(&b_, a2(), 0), c_bf16);
-            nir_def *acc_y = to_acc(nir_channel(&b_, a2(), 1), c_bf16);
+            nir_def *acc_x = to_acc(nir_channel(&b_, mat[2], 0), c_bf16);
+            nir_def *acc_y = to_acc(nir_channel(&b_, mat[2], 1), c_bf16);
             for (int m = 0; m < 8; ++m) {
                 nir_def *am = to_acc(a_vals[m], a_bf16);
                 nir_def *bx = to_acc(b_x[m], b_bf16);
