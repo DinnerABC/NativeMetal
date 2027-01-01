@@ -6,7 +6,7 @@
     NSMutableDictionary<NSNumber *,id<MTLTexture>> *_slots;
 }
 @property(nonatomic,strong) id<MTLDevice> device;
-@property(nonatomic,copy) NSString *label;
+@property(nonatomic,strong) NSString *label;
 @property(nonatomic) NSUInteger resourceViewCount;
 @end
 @implementation NMTextureViewPool

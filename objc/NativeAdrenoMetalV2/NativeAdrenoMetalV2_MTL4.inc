@@ -5450,7 +5450,7 @@ static void nm_mesh_or_tile_dispatch(NMV2RenderCommandEncoder *e, MTLSize grid, 
     NMTextureViewPool *pool=[NMTextureViewPool new];
     pool.device=(id<MTLDevice>)self;
     pool.resourceViewCount=d.resourceViewCount;
-    pool.label=d.label;
+    pool.label=[d.label copy];
     pool->_slots=[NSMutableDictionary new];
     return pool;
 }
