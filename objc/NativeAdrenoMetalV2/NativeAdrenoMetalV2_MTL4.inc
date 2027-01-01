@@ -743,8 +743,8 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder>,
     __strong NMV2MTL4ArgumentTable *_tt;
     NSUInteger _tileMemory, _objectMemory[kNMV2MaxComputeBufferSlots];
     BOOL _tileDispatched;
-    std::shared_ptr<NMV2MTL4StageCache> _vCache;
-    std::shared_ptr<NMV2MTL4StageCache> _fCache;
+    NMV2MTL4StageCache _vCache;
+    NMV2MTL4StageCache _fCache;
     uint64_t _lastIdxEpoch;
     uint64_t _lastIdxBaseVa;
     uint64_t _lastIdxEndVa;
@@ -1210,6 +1210,11 @@ static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4R
     }
     if (!self->_hasSplitSubpass && (self->_savedState.validMask & NMV2MTL4RenderSavedState::kPso))
         [enc setRenderPipelineState:self->_savedPso];
+    if (!self->_hasSplitSubpass && self->_savedState.scissorCount) {
+        const auto &st = self->_savedState;
+        if (st.scissorCount == 1) [enc setScissorRect:st.scissors[0]];
+        else [enc setScissorRects:st.scissors count:st.scissorCount];
+    }
     if (self->_pendingState && self->_pendingState.count > 0u) {
         for (void (^block)(id<MTLRenderCommandEncoder>) in self->_pendingState) {
             block(enc);
@@ -1234,16 +1239,16 @@ static inline void nm_v2_mtl4_defer_or_apply(NMV2MTL4RenderCommandEncoder *self,
 
 static inline __attribute__((always_inline)) void
 nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder *self) {
-    if (__builtin_expect(self->_enc && self->_vCache->current(self->_vt) &&
-                         (self->_fCache ? self->_fCache->current(self->_ft) : !self->_ft), 1)) return;
+    if (__builtin_expect(self->_enc && self->_vCache.current(self->_vt) &&
+                         self->_fCache.current(self->_ft), 1)) return;
     if (!self->_enc && !nm_v2_mtl4_ensure_render_enc(self)) return;
     // A streaming fragment constant changes address every draw. The
     // bound slot owns the resource, so these offset updates need no ARC.
     __unsafe_unretained NMV2RenderCommandEncoder *re = self->_rawEnc;
-    auto *cache = self->_fCache.get();
+    auto *cache = &self->_fCache;
     __unsafe_unretained NMV2MTL4ArgumentTable *ft = self->_ft;
-    if (re && !re->_ended && re->_slots && cache && cache->bufMask == 1 &&
-        cache->offsetsOnly(ft) && self->_vCache->current(self->_vt)) {
+    if (re && !re->_ended && re->_slots && cache->bufMask == 1 &&
+        cache->offsetsOnly(ft) && self->_vCache.current(self->_vt)) {
         const auto &b = ft->_buffers[0];
         auto *slots = re->_slots;
         if (b.cachedBuf && !b.tensor && slots->fragmentBuffers[0] == b.cachedBuf &&
@@ -1260,17 +1265,11 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
             return;
         }
     }
-    if (self->_vt || self->_vCache->table) {
-        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, self->_vCache.get(), NO);
+    if (self->_vt || self->_vCache.table) {
+        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, &self->_vCache, NO);
     }
-    // Vertex-only passes never need the large fragment binding snapshot.
-    if (self->_ft && !self->_fCache) {
-        auto *owner = self->_cmdBuf;
-        self->_fCache = owner ? nm4_arena(owner).make<NMV2MTL4StageCache>()
-                              : std::make_shared<NMV2MTL4StageCache>();
-    }
-    if (self->_ft || (self->_fCache && self->_fCache->table)) {
-        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, self->_fCache.get(), YES);
+    if (self->_ft || self->_fCache.table) {
+        nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, &self->_fCache, YES);
     }
 }
 
@@ -1309,6 +1308,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         _logicalToPhysical[i] = (uint8_t)i;
         _physicalToLogical[i] = (uint8_t)i;
     }
+    _inheritMap = NO;
     _colorMapIdentity = YES;
     _hasSplitSubpass = NO;
     _label = nil;
@@ -1321,7 +1321,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     // A recycled wrapper targets fresh slots. Even a different table can
     // share addresses with the last pass and hit the per-slot delta checks.
     _fCache.reset();
-    _vCache = nm4_arena(cmdBuf).make<NMV2MTL4StageCache>();
+    _vCache.reset();
     _lastIdxEpoch = 0ULL;
     _lastIdxBaseVa = 0ULL;
     _lastIdxEndVa = 0ULL;
@@ -1405,8 +1405,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         [_segmentQueries removeAllIndexes];
         _origRpd.visibilityResultType = MTLVisibilityResultTypeAccumulate;
     }
-    _vCache->reset();
-    if (_fCache) _fCache->reset();
+    _vCache.reset();
+    _fCache.reset();
     _hasSplitSubpass = YES;
 }
 
@@ -1573,20 +1573,18 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         [_enc setScissorRect:rect];
         return;
     }
-    nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
-        [e setScissorRect:rect];
-    });
+    // First encoder creation replays the last saved scissors without a heap block.
 }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
-    if (!scissorRects || count == 0u) return;
-    const uint32_t saveN = (uint32_t)(count < 16u ? count : 16u);
-    std::memcpy(_savedState.scissors, scissorRects, saveN * sizeof(MTLScissorRect));
-    _savedState.scissorCount = saveN;
+    if (_ended || !scissorRects || !count) return;
+    if (count > 16) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Too many scissors");
+        return;
+    }
+    std::memcpy(_savedState.scissors, scissorRects, count * sizeof(MTLScissorRect));
+    _savedState.scissorCount = (uint32_t)count;
     _savedState.validMask |= NMV2MTL4RenderSavedState::kScissors;
-    NSData *data = [NSData dataWithBytes:scissorRects length:count * sizeof(MTLScissorRect)];
-    nm_v2_mtl4_defer_or_apply(self, ^(id<MTLRenderCommandEncoder> e) {
-        [e setScissorRects:(const MTLScissorRect *)data.bytes count:count];
-    });
+    if (_enc) [_enc setScissorRects:scissorRects count:count];
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode {
     _savedState.fillMode = fillMode;
@@ -1960,7 +1958,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     [_enc setRenderPipelineState:p->_raster];
     [_enc setVertexBuffer:record offset:0 atIndex:0];
     [_enc drawPrimitives:p->_topology vertexStart:0 vertexCount:records*p->_indices];
-    _vCache->reset();
+    _vCache.reset();
 }
 - (void)drawMeshThreads:(MTLSize)threads
 threadsPerObjectThreadgroup:(MTLSize)os
@@ -2141,6 +2139,8 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
     id<MTLRenderCommandEncoder> enc = nm_v2_mtl4_ensure_render_enc(self);
     _ended = YES;
     _rawEnc = nil;
+    _vCache.reset();
+    _fCache.reset();
     _origRpd = nil;
     _underlyingCB = nil;
     if (_pendingState) [_pendingState removeAllObjects];
