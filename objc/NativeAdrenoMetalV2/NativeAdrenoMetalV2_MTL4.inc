@@ -2504,8 +2504,13 @@ struct NMV2MTL4PendingWait {
                     fb->_error = earlier.error;
                 }
                 if (!fb->_error) fb->_error = cb.error;
-                fb->_gpuStartTime = startT;
-                fb->_gpuEndTime = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
+                // Native timestamps exclude the queue's pre-submit waits and
+                // feedback delivery latency. Preserve the full accepted batch.
+                id<MTLCommandBuffer> beginCB = prior.firstObject ?: cb;
+                CFTimeInterval begin = beginCB.GPUStartTime;
+                CFTimeInterval end = cb.GPUEndTime;
+                fb->_gpuStartTime = begin > 0.0 ? begin : startT;
+                fb->_gpuEndTime = MAX(fb->_gpuStartTime, end);
                 if (fbq) {
                     dispatch_async(fbq, ^{
                         ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
@@ -3211,6 +3216,10 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj) {
     if (![fenceObj isKindOfClass:[NMV2Fence class]]) return 0u;
     return ((NMV2Fence *)fenceObj)->_lastSignalStages.load(std::memory_order_acquire);
+}
+
+extern "C" id<MTLCommandBuffer> nm_v2_test_mtl4_recording(id cb4) {
+    return ((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
 }
 
 extern "C" uint32_t nm_v2_test_mtl4_op_count(id cb4) {
