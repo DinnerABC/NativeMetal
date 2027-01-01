@@ -303,8 +303,8 @@ static void nm_v2_tensor_strided_copy_bytes(uint8_t *dstBase,
             return nil;
         }
         words[2+i] = (uint32_t)(strides[i] * elemSize);
-        // Rank-two matrix operands need bounds for K and partial edge tiles.
-        if (rank == 2) words[10+i] = (uint32_t)dims[i];
+        // Matrix and convolution operands carry extent bounds after the eight strides.
+        if (rank == 2 || rank == 4) words[10+i] = (uint32_t)dims[i];
     }
     _gpuRid = _airDescriptor.gpuAddress;
     nmTensors.bind(_gpuRid, self);
