@@ -4874,6 +4874,22 @@ private:
 
     std::unordered_map<uint32_t, AirVal> empty_map_;
 
+    // MPS constant vectors are represented as aggregates. Project the two
+    // elements owned by the current logical lane for arithmetic and MMA alike.
+    nir_def *matrix_pair(const AirVal &arg) {
+        if (!arg.is_agg || arg.agg.size()!=64 || !is_simdgroup_matrix_type(arg.type_id))
+            return nullptr;
+        nir_def *lane, *row, *col, *next, *result=nullptr;
+        sgm_coords(lane,row,col,next);
+        auto *base=nir_iadd(&b_,nir_ishl_imm(&b_,row,3),col);
+        for (unsigned k=0;k<64;k+=2) {
+            if (!arg.agg[k].ssa || !arg.agg[k+1].ssa) return nullptr;
+            auto *pair=nir_vec2(&b_,arg.agg[k].ssa,arg.agg[k+1].ssa);
+            result=k?nir_bcsel(&b_,nir_ieq_imm(&b_,base,k),pair,result):pair;
+        }
+        return result;
+    }
+
     AirVal get_val(const AirFunction &fn,
                    const std::unordered_map<uint32_t, AirVal> &vals,
                    uint32_t val_id) {
@@ -4881,7 +4897,15 @@ private:
             return it->second;
         }
         if (const AirConstant *c = cur_mod_->lookup_constant(&fn, val_id)) {
-            return materialize_constant(fn, *c);
+            auto v=materialize_constant(fn, *c);
+            if (func_uses_sgm_ && v.is_agg && is_simdgroup_matrix_type(v.type_id)) {
+                if (auto *pair=matrix_pair(v)) {
+                    v.ssa=pair;
+                    v.is_agg=false;
+                    v.agg.clear();
+                }
+            }
+            return v;
         }
         if (const AirGlobalVar *gv = cur_mod_->lookup_global(val_id)) {
             AirVal av;
@@ -11377,26 +11401,10 @@ private:
                    lower_store(offset_ptr_bytes(args[1].ptr, d1), v1, elem_bytes);
         }
         if (starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.") && args.size() >= 3) {
-            // MPS also passes literal <64 x float> accumulators, which the generic
-            // constant loader represents as aggregates. Project using the same lane
-            // mapping as matrix_load, without reinterpreting ordinary wide vectors.
             nir_def *mat[] = {a0(),a1(),a2()};
-            for (unsigned i=0; i<3; ++i) {
-                if (mat[i]) continue;
-                const auto &arg=args[i];
-                if (!arg.is_agg || arg.agg.size()!=64 || !is_simdgroup_matrix_type(arg.type_id))
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid matrix operand " + std::to_string(i) +
-                        " components=" + std::to_string(arg.agg.size()));
-                nir_def *lane, *row, *col, *next;
-                sgm_coords(lane,row,col,next);
-                auto *base=nir_iadd(&b_,nir_ishl_imm(&b_,row,3),col);
-                for (unsigned k=0;k<64;k+=2) {
-                    if (!arg.agg[k].ssa || !arg.agg[k+1].ssa)
-                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid matrix constant");
-                    auto *pair=nir_vec2(&b_,arg.agg[k].ssa,arg.agg[k+1].ssa);
-                    mat[i]=k?nir_bcsel(&b_,nir_ieq_imm(&b_,base,k),pair,mat[i]):pair;
-                }
-            }
+            for (unsigned i=0; i<3; ++i)
+                if (!mat[i] && !(mat[i]=matrix_pair(args[i])))
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid matrix operand " + std::to_string(i));
             func_uses_sgm_ = true;
             meta_.uses_subgroups = true;
             meta_.uses_simdgroup_matrix = true;
@@ -11807,7 +11815,12 @@ private:
             case InstKind::BinOp: {
                 AirVal lv = get_val(fn, vals, inst.operands[0]);
                 AirVal rv = get_val(fn, vals, inst.operands[1]);
-                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BinOp missing SSA operand");
+                if (func_uses_sgm_ && is_simdgroup_matrix_type(inst.type_id)) {
+                    if (!lv.ssa) lv.ssa=matrix_pair(lv);
+                    if (!rv.ssa) rv.ssa=matrix_pair(rv);
+                }
+                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BinOp missing SSA operand, aggregate sizes " +
+                    std::to_string(lv.agg.size()) + "/" + std::to_string(rv.agg.size()));
                 nir_def *a = lv.ssa, *c = rv.ssa;
                 const bool bf16 = bf16_lowering_enabled() && is_bf16_type(inst.type_id);
                 const bool fp = is_fp_type(inst.type_id) || bf16;
