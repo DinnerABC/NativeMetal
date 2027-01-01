@@ -2040,9 +2040,10 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
         const auto rw=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
         if (!_colorMapIdentity || !tex || tex.textureType!=MTLTextureType2D ||
             tex.pixelFormat!=p->_implicitColor || (tex.usage && (tex.usage&rw)!=rw) ||
-            color.level || color.slice || color.depthPlane || w%tw || h%th ||
+            color.level || color.slice || color.depthPlane ||
+            ((w%tw || h%th) && (w!=tex.width || h!=tex.height)) ||
             t.width!=tw || t.height!=th) {
-            fail(@"Implicit color(0) requires full read/write 2D tiles");
+            fail(@"Implicit color(0) requires writable 2D tiles with a bounded edge");
             return;
         }
     }

@@ -8231,13 +8231,41 @@ private:
                 !zero(first) || !zero(first+2) || !zero(first+3) ||
                 !args[first+1].ssa || args[first+1].ssa->num_components!=2)
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported implicit tile slice or attachment");
-            // Encoder requires one thread per pixel, full tiles, level 0.
-            auto origin=nir_imul(&b_,nir_load_workgroup_id(&b_),nir_load_workgroup_size(&b_));
-            AirVal coord=args[first+1];
-            coord.ssa=nir_iadd(&b_,resize_vec(origin,2),nir_u2u32(&b_,coord.ssa));
-            if (store)
-                return lower_texture_call("air.write_texture_2d.v4f32",inst,{implicit_color_,coord,args[0]},out);
-            return lower_texture_call("air.read_texture_2d.v4f32",inst,{implicit_color_,coord},out);
+            // A partial tile still executes every lane (the shader may use
+            // barriers). Predicate only the image access, never the workgroup.
+            auto origin = nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_));
+            AirVal coord = args[first+1];
+            coord.ssa = nir_iadd(&b_, resize_vec(origin,2), nir_u2u32(&b_,coord.ssa));
+            auto *size = nir_tex_instr_create(b_.shader, opts_.bindless ? 2u : 1u);
+            size->op = nir_texop_txs;
+            size->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            size->dest_type = nir_type_uint32;
+            unsigned si = 0;
+            if (opts_.bindless) {
+                size->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
+                                                        make_tex_bindless_handle(implicit_color_.ptr));
+            } else {
+                size->texture_index = implicit_color_.ptr.metal_index;
+            }
+            size->src[si] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+            nir_def_init(&size->instr, &size->def, 2, 32);
+            nir_builder_instr_insert(&b_, &size->instr);
+            auto *inside = nir_ult(&b_, coord.ssa, &size->def);
+            auto *guard = nir_push_if(&b_, nir_iand(&b_, nir_channel(&b_, inside, 0),
+                                                     nir_channel(&b_, inside, 1)));
+            if (store) {
+                if (!lower_texture_call("air.write_texture_2d.v4f32", inst, {implicit_color_,coord,args[0]}, out))
+                    return false;
+                nir_pop_if(&b_, guard);
+            } else {
+                if (!lower_texture_call("air.read_texture_2d.v4f32", inst, {implicit_color_,coord}, out))
+                    return false;
+                nir_push_else(&b_, guard);
+                auto *zero = nir_imm_zero(&b_, out.ssa->num_components, out.ssa->bit_size);
+                nir_pop_if(&b_, guard);
+                out.ssa = nir_if_phi(&b_, out.ssa, zero);
+            }
+            return true;
         }
         const bool primitive=starts_with(name,"air.set_primitive_data_mesh.");
         const bool pointSize=name=="air.set_point_size_mesh";

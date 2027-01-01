@@ -213,6 +213,53 @@ int main(int argc,char **argv) {
                                          compilerTaskOptions:nil error:&error];
     if (!implicit) NSLog(@"implicit tile %@",error);
     CHECK(implicit);
+    // Exercise partial right and bottom tiles, including one valid
+    // pixel in the final workgroup. Padding must survive the readback.
+    for (auto dims : {MTLSizeMake(61,39,1), MTLSizeMake(17,17,1)}) {
+        rtDesc.width=dims.width;
+        rtDesc.height=dims.height;
+        auto edge=[d newTextureWithDescriptor:rtDesc];
+        CHECK(edge);
+        auto pass=[MTL4RenderPassDescriptor new];
+        pass.tileWidth=pass.tileHeight=16;
+        pass.colorAttachments[0].texture=edge;
+        pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(1,0,0,1);
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        auto cb=[d newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:[d newCommandAllocator]];
+        auto re=[cb renderCommandEncoderWithDescriptor:pass];
+        CHECK(re);
+        [re setRenderPipelineState:implicit];
+        [re dispatchThreadsPerTile:MTLSizeMake(16,16,1)];
+        [re endEncoding]; [cb endCommandBuffer];
+        auto options=[MTL4CommitOptions new];
+        failure=nil;
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            failure=f.error; dispatch_semaphore_signal(done);
+        }];
+        [q commit:&cb count:1 options:options];
+        CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
+        if (failure) NSLog(@"edge %@",failure);
+        CHECK(!failure);
+        auto dst=[d newBufferWithLength:256*64 options:MTLResourceStorageModeShared];
+        CHECK(dst && dst.contents);
+        memset(dst.contents,0x5a,dst.length);
+        auto copy=[q2 commandBuffer]; auto blit=[copy blitCommandEncoder];
+        [blit copyFromTexture:edge sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                sourceSize:dims toBuffer:dst destinationOffset:0 destinationBytesPerRow:256
+                destinationBytesPerImage:256*dims.height];
+        [blit endEncoding]; [copy commit]; [copy waitUntilCompleted];
+        CHECK(copy.status==MTLCommandBufferStatusCompleted);
+        for (NSUInteger i=0;i<4096;++i) {
+            uint32_t expected=i%64<dims.width && i/64<dims.height ? 0xffff0000 : 0x5a5a5a5a;
+            if (((uint32_t*)dst.contents)[i]!=expected) {
+                printf("edge mismatch at %lu got=%08x expected=%08x\n",i,((uint32_t*)dst.contents)[i],expected);
+                return 1;
+            }
+        }
+        printf("implicit edge %lux%lu with readback padding PASS\n",dims.width,dims.height);
+    }
     auto textures=[MTL4ArgumentTableDescriptor new];
     textures.maxTextureBindCount=1;
     auto shared=[d newArgumentTableWithDescriptor:textures error:&error];
