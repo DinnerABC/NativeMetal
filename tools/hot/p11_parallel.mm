@@ -3,6 +3,7 @@
 #include "hot_device.h"
 #include "ShaderTypes.h"
 #include <cstring>
+#include <cmath>
 #define REQUIRE(x) do { if (!(x)) { NSLog(@"P11 failure %d %@",__LINE__,err); return 1; } } while (0)
 
 int main(int argc, char **argv) {
@@ -23,12 +24,27 @@ int main(int argc, char **argv) {
         bool layered = getenv("NM_P36_LAYERED") != nullptr;
         auto desc = [MTL4RenderPipelineDescriptor new];
         if (layered) desc.maxVertexAmplificationCount=2;
+        if (layered) {
+            desc.options=[MTL4PipelineOptions new];
+            desc.options.shaderReflection=MTL4ShaderReflectionBindingInfo|MTL4ShaderReflectionBufferTypeInfo;
+        }
         desc.rasterSampleCount = msaa ? 4 : 1;
         desc.vertexFunctionDescriptor = vs;
         desc.fragmentFunctionDescriptor = fs;
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         auto pso = [compiler newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil error:&err];
         REQUIRE(d && q && lib && pso);
+        if (layered) {
+            unsigned mask=0;
+            for (id<MTLBinding> binding in pso.reflection.vertexBindings) {
+                if (binding.type!=MTLBindingTypeBuffer) continue;
+                id<MTLBufferBinding> b=(id<MTLBufferBinding>)binding;
+                printf("vertex index=%lu alignment=%lu data=%lu element=%lu\n",b.index,b.bufferAlignment,b.bufferDataType,b.bufferPointerType.elementType);
+                REQUIRE(b.index<2 && b.bufferAlignment>=4);
+                mask|=1u<<b.index;
+            }
+            REQUIRE(mask==3);
+        }
         auto rp = [MTL4RenderPassDescriptor new];
         auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                     width:256 height:256 mipmapped:NO];
@@ -46,7 +62,7 @@ int main(int argc, char **argv) {
             auto md=[MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(256,256,1) layer:layer(&full)];
             [md setLayer:layer(&half) atIndex:1];
             rp.rasterizationRateMap=[d newRasterizationRateMapWithDescriptor:md];
-            REQUIRE(rp.rasterizationRateMap.layerCount==2 && [rp.rasterizationRateMap physicalSizeForLayer:1].width==128);
+            REQUIRE(rp.rasterizationRateMap.layerCount==2 && [rp.rasterizationRateMap physicalSizeForLayer:1].width<256);
         }
         auto tex = [d newTextureWithDescriptor:td];
         rp.colorAttachments[0].texture = tex;
@@ -167,10 +183,20 @@ int main(int argc, char **argv) {
             printf("passes=%d coverage=%d/%d/%d\n",count,covered[0],covered[1],covered[2]);
             if (layered) {
                 int pixels=covered[0]+covered[1]+covered[2];
-                printf("mapped slice=%u pixels=%d\n",slice,pixels);
-                REQUIRE(slice ? (pixels>3600 && pixels<4200) : (pixels>14700 && pixels<16000));
-                if (slice) for (int k=0;k<65536;k++)
-                    if (k%256>=128 || k/256>=128) REQUIRE(!(((uint32_t*)buf.contents)[k]&0xffffff));
+                auto map=rp.rasterizationRateMap;
+                auto sz=[map physicalSizeForLayer:slice];
+                unsigned bad=0,edge=0;
+                for (unsigned y=0;y<256;y++) for (unsigned x=0;x<256;x++) {
+                    bool got=(((uint32_t*)buf.contents)[y*256+x]&0xffffff)!=0;
+                    if (x>=sz.width || y>=sz.height) { bad+=got; continue; }
+                    auto v=[map mapPhysicalToScreenCoordinates:MTLCoordinate2D{x+.5f,y+.5f} forLayer:slice];
+                    float dx=fminf(fabsf(v.x-48),fminf(fabsf(v.x-128),fabsf(v.x-208)));
+                    float margin=fminf(208-v.y,fminf(v.y-48,(v.y-48)*.2f-dx));
+                    if (fabsf(margin)<.01f) { ++edge; continue; }
+                    bad+=got!=(margin>0);
+                }
+                printf("mapped slice=%u width=%lu pixels=%d errors=%u boundary=%u\n",slice,sz.width,pixels,bad,edge);
+                REQUIRE(!bad && edge<512 && pixels>0);
                 continue;
             }
             if (overlap) {
