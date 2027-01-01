@@ -112,6 +112,41 @@ int main(int argc,char **argv) {
     MTL4UpdateSparseBufferMappingOperation map={MTLSparseTextureMappingModeMap,{0,1},0};
     [q updateBufferMappings:buf heap:heap operations:&map count:1];
     CHECK(buf.allocatedSize==page);
+    // Record against one resident page, swap the mappings before
+    // submission, then verify all bytes (including two unaligned edges).
+    auto src=[d newBufferWithLength:2*page options:MTLResourceStorageModeShared];
+    CHECK(src && src.contents);
+    memset(src.contents,0x93,2*page);
+    for (unsigned target : {1u,0u}) {
+        auto cmd=[d newCommandBuffer];
+        [cmd beginCommandBufferWithAllocator:[d newCommandAllocator]];
+        auto e=[cmd computeCommandEncoder];
+        [e fillBuffer:buf range:NSMakeRange(0,2*page) value:0x31];
+        [e copyFromBuffer:src sourceOffset:3 toBuffer:buf destinationOffset:page-7 size:19];
+        [e copyFromBuffer:buf sourceOffset:0 toBuffer:out destinationOffset:0 size:2*page];
+        [e endEncoding]; [cmd endCommandBuffer];
+        MTL4UpdateSparseBufferMappingOperation swap[]={
+            {MTLSparseTextureMappingModeUnmap,{1-target,1},0},
+            {MTLSparseTextureMappingModeMap,{target,1},target}};
+        [q updateBufferMappings:buf heap:heap operations:swap count:2];
+        CHECK(buf.allocatedSize==page);
+        auto done=dispatch_semaphore_create(0);
+        auto opt=[MTL4CommitOptions new];
+        __block NSError *failure=nil;
+        [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb){failure=fb.error;dispatch_semaphore_signal(done);}];
+        [q commit:&cmd count:1 options:opt];
+        CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
+        if(failure) NSLog(@"remap %@",failure);
+        CHECK(!failure);
+        for (unsigned i=0;i<2*page;i++) {
+            unsigned expected=i/page!=target?0:i>=page-7 && i<page+12?0x93:0x31;
+            if (((uint8_t*)out.contents)[i]!=expected) {
+                printf("remap target=%u byte=%u got=%u expected=%u\n",target,i,((uint8_t*)out.contents)[i],expected);
+                return 1;
+            }
+        }
+        printf("MTL4 post-encoding sparse remap target=%u 32768 bytes PASS\n",target);
+    }
     auto readback=[&](){
       auto cb=[cq commandBuffer]; auto enc=[cb blitCommandEncoder];
       [enc copyFromBuffer:buf sourceOffset:0 toBuffer:out destinationOffset:0 size:2*page];

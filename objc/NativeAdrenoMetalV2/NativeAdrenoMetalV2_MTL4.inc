@@ -2161,6 +2161,7 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
     __strong id<MTLComputeCommandEncoder> _computeEnc;
     __unsafe_unretained NMV2ComputeCommandEncoder *_rawComputeEnc;
     __strong id<MTLBlitCommandEncoder> _blitEnc;
+    id<MTLComputePipelineState> _sparseTransfer;
     __strong id<MTLComputePipelineState> _pso;
     __strong NMV2MTL4ArgumentTable *_argTable;
     NSString *_label;
@@ -2787,11 +2788,82 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                 options:options];
 }
 
+// Placement pages can change between recording and submission. Use the
+// existing guarded AIR load/store path so residency is read on the GPU.
+- (void)_transferSparse:(id<MTLBuffer>)src from:(NSUInteger)from
+                     to:(id<MTLBuffer>)dst offset:(NSUInteger)offset
+                   size:(NSUInteger)size value:(uint8_t)value {
+    if (_ended || !size) return;
+    if (!dst || dst.device != _device || offset > dst.length || size > dst.length-offset ||
+        (src && (src.device != _device || from > src.length || size > src.length-from ||
+                 (src == dst && from < offset+size && offset < from+size)))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid sparse transfer range");
+        return;
+    }
+    if (!_sparseTransfer) {
+        static const char source[] = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void nm4_sparse_transfer(device const uchar *src [[buffer(0)]],
+                                device uchar *dst [[buffer(1)]],
+                                constant uint4 &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.z) return;
+    uchar v = uchar(p.w);
+    if (p.w == 256) v = src[p.x+i];
+    dst[p.y+i] = v;
+}
+)MSL";
+        NSError *error = nil;
+        auto lib = [_device newLibraryWithSource:@(source) options:nil error:&error];
+        auto fn = [lib newFunctionWithName:@"nm4_sparse_transfer"];
+        if (fn) _sparseTransfer = [_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!_sparseTransfer) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                                       error.localizedDescription ?: @"Sparse transfer kernel unavailable");
+            return;
+        }
+    }
+    [_computeEnc endEncoding];
+    _computeEnc = nil;
+    _rawComputeEnc = nil;
+    [_blitEnc endEncoding];
+    _blitEnc = nil;
+    auto ce = [_underlyingCB computeCommandEncoder];
+    if (!ce) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_BACKEND, @"Sparse transfer encoder unavailable");
+        return;
+    }
+    [ce setComputePipelineState:_sparseTransfer];
+    // Align binding offsets and keep the residual byte offsets in constants.
+    for (NSUInteger done=0; done<size;) {
+        const NSUInteger n = std::min<NSUInteger>(size-done, 65535u*128u);
+        const uint32_t params[] = {uint32_t((from+done)&255), uint32_t((offset+done)&255),
+                                   uint32_t(n), src ? 256u : uint32_t(value)};
+        if (src) [ce setBuffer:src offset:(from+done)&~NSUInteger(255) atIndex:0];
+        else [ce setBytes:params length:sizeof(params) atIndex:0];
+        [ce setBuffer:dst offset:(offset+done)&~NSUInteger(255) atIndex:1];
+        [ce setBytes:params length:sizeof(params) atIndex:2];
+        [ce dispatchThreadgroups:MTLSizeMake((n+127)/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        done += n;
+    }
+    [ce endEncoding];
+}
+
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
               toBuffer:(id<MTLBuffer>)destinationBuffer
      destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size {
+    if (nm_placement_enabled() &&
+        (([sourceBuffer isKindOfClass:NMV2Buffer.class] && ((NMV2Buffer *)sourceBuffer)->_placementMap) ||
+         ([destinationBuffer isKindOfClass:NMV2Buffer.class] && ((NMV2Buffer *)destinationBuffer)->_placementMap))) {
+        if (!sourceBuffer) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Missing sparse copy source");
+            return;
+        }
+        [self _transferSparse:sourceBuffer from:sourceOffset to:destinationBuffer offset:destinationOffset size:size value:0];
+        return;
+    }
     [[self _ensureBlit] copyFromBuffer:sourceBuffer
                           sourceOffset:sourceOffset
                               toBuffer:destinationBuffer
@@ -2870,6 +2942,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+    if (nm_placement_enabled() && [buffer isKindOfClass:NMV2Buffer.class] && ((NMV2Buffer *)buffer)->_placementMap) {
+        [self _transferSparse:nil from:0 to:buffer offset:range.location size:range.length value:value];
+        return;
+    }
     [[self _ensureBlit] fillBuffer:buffer range:range value:value];
 }
 
