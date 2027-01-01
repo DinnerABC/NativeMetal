@@ -10,6 +10,7 @@
 #include "ml_order.mm"
 #undef main
 
+#include <sys/stat.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -65,6 +66,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "device=%s supportsRaytracing=%d supportsPrimitiveMotionBlur=%d\n",
                 dev.name.UTF8String, (int)dev.supportsRaytracing, (int)dev.supportsPrimitiveMotionBlur);
         if (!dev.supportsRaytracing) return 3;
+        if (pluginPath) {
+            Dl_info symbol{};
+            struct stat expected{}, actual{};
+            auto imp = class_getMethodImplementation(object_getClass(dev), @selector(newCommandQueue));
+            if (!imp || !dladdr((const void *)imp, &symbol) || !symbol.dli_fname ||
+                stat(pluginPath, &expected) || stat(symbol.dli_fname, &actual) ||
+                expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino) return 17;
+        }
 
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:libPath]] error:&err];
