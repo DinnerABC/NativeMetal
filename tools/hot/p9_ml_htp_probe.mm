@@ -18,16 +18,19 @@ static int run(id<MTLDevice> dev, void *dl, const char *mode) {
     uint64_t total[3]{};
     int errors=0;
     bool gpuUnary=!strcmp(mode,"gpu-unary");
-    bool unary=gpuUnary || !strcmp(mode,"unary");
+    bool automatic=!strcmp(mode,"auto-unary"), fused=!strcmp(mode,"fused-unary");
+    bool unary=automatic || fused || gpuUnary || !strcmp(mode,"unary");
     if (unary) REQUIRE(counts);
     auto ops=unary ? @{@18:@"softplus", @19:@"log_softmax", @20:@"abs",
                        @21:@"neg", @22:@"square", @23:@"exp"} : p9Ops();
     for (NSNumber *key in [ops.allKeys sortedArrayUsingSelector:@selector(compare:)]) @autoreleasepool {
         unsigned op=key.unsignedIntValue;
         if (!strcmp(mode,"gpu") && op!=1) continue;
+        if (fused && op!=20) continue;
         P9Case t{};
-        REQUIRE(t.init(dev,op,ops[key]));
+        REQUIRE(t.init(dev,op,fused ? @"abs square neg" : ops[key]));
         auto ref=t.reference();
+        if (fused) for (auto &v : ref) v=-v*v;
         double worst=0;
         std::vector<double> us;
         uint64_t hits[3]{};
@@ -76,7 +79,7 @@ static int run(id<MTLDevice> dev, void *dl, const char *mode) {
         std::sort(us.begin(),us.end());
         const char *backend=hits[0]==11 ? "gpu" : hits[1]==11 ? "htp" : hits[2]==11 ? "cpu" : "mixed";
         bool ok=worst<=(op==1 ? 0.03125 : 0.003) && (strcmp(mode,"cpu") || hits[2]==11);
-        if (unary) ok=ok && hits[gpuUnary?0:2]==11;
+        if (unary) ok=ok && hits[(gpuUnary || fused || (automatic && op==18))?0:2]==11;
         errors+=!ok;
         printf("mode=%s op=%s backend=%s source=%s max_abs_err=%.9g p50_us=%.3f "
                "hits=%llu/%llu/%llu gpu_dispatches=%llu htp_dispatches=%llu fallback_dispatches=%llu ok=%d\n",

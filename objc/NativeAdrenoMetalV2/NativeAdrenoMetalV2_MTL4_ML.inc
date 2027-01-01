@@ -2229,13 +2229,23 @@ kernel void nm_ml_gemm_f32_k32(
 static bool nm4_gpu_unary(id<MTLDevice> device, id<MTLCommandBuffer> cb, const NMV2MTL4MLDispatch &d) {
     auto op = d.pso->_opKind;
     if (op < NM_V2_ML_OP_SOFTPLUS || op > NM_V2_ML_OP_EXP ||
-        !d.pso->_postOps.empty() || d.tensors.size() != 2) return false;
+        d.pso->_postOps.size() > 4 || d.tensors.size() != 2) return false;
     const char *flag = getenv("NM_MTL4_ML_GPU_UNARY");
-    if (!flag || strcmp(flag,"1")) return false;
+    bool automatic = flag && !strcmp(flag,"auto");
+    if (!automatic && (!flag || strcmp(flag,"1"))) return false;
+    uint32_t chain = 0, shift = 0;
+    for (auto next : d.pso->_postOps) {
+        if (op == NM_V2_ML_OP_LOG_SOFTMAX || next < NM_V2_ML_OP_ABS || next > NM_V2_ML_OP_SQUARE)
+            return false;
+        chain |= uint32_t(next) << shift;
+        shift += 8;
+    }
     auto x = d.tensors[0], y = d.tensors[1];
     if (!x || !y || x->_backingBuffer == y->_backingBuffer) return false;
     NSInteger cols = x->_dims[0], rows = x->_dims[1];
     if (cols < 1 || rows < 1 || cols > 4096 || rows > 65535 || cols*rows > 65535*128) return false;
+    // Conservative opt-in policy based on the 128x128 paired workload.
+    if (automatic && (cols*rows < 16384 || (!chain && op != NM_V2_ML_OP_SOFTPLUS))) return false;
     for (auto t : d.tensors) {
         if (!t->_backingBuffer || t->_rank != 2 || t->_dataType != MTLTensorDataTypeFloat16 ||
             t->_dims[0] != cols || t->_dims[1] != rows || t->_strides[0] != 1 || t->_strides[1] != cols ||
@@ -2274,6 +2284,12 @@ kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffe
     else if (p.z == 21) v=-v;
     else if (p.z == 22) v=v*v;
     else v=exp(v);
+    // Match FP16 materialization at each boundary without intermediate buffers.
+    for (uint ops=p.w; ops; ops >>= 8) {
+        v=float(nm4_store_half(v));
+        uint next=ops & 255u;
+        v=next==20u ? abs(v) : next==21u ? -v : v*v;
+    }
     y[i]=nm4_store_half(v);
 }
 )MSL";
@@ -2293,7 +2309,7 @@ kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffe
     auto enc = [cb computeCommandEncoder];
     if (!enc) return false;
     uint32_t count = uint32_t(op == NM_V2_ML_OP_LOG_SOFTMAX ? rows : rows*cols);
-    uint32_t params[4] = {count,uint32_t(cols),uint32_t(op),0};
+    uint32_t params[4] = {count,uint32_t(cols),uint32_t(op),chain};
     [enc setComputePipelineState:kernel];
     [enc setBuffer:x->_backingBuffer offset:x->_bufferOffset atIndex:0];
     [enc setBuffer:y->_backingBuffer offset:y->_bufferOffset atIndex:1];
