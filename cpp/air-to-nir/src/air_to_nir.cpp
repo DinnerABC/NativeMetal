@@ -12512,7 +12512,8 @@ private:
                         return true;
                     }
                     if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.") ||
-                        starts_with(callee->name, "__tensorops_impl_matmul2d_op_")) {
+                        starts_with(callee->name, "__tensorops_impl_matmul2d_op_") ||
+                        callee->name=="__tensorops_impl_convolution2d_op_run_dv_f16_dv_f16_dv_f32") {
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
                         return true;
