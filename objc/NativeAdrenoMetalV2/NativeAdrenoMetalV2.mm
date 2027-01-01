@@ -35552,6 +35552,28 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     rp.render_width = derivedWidth;
     rp.render_height = derivedHeight;
     rp.sample_count = passSampleCount ? passSampleCount : 1u;
+    const NSUInteger posCount = [desc getSamplePositions:nullptr count:0];
+    if (posCount) {
+        MTLSamplePosition pts[4];
+        bool valid = posCount <= 4 && posCount == rp.sample_count &&
+                     [desc getSamplePositions:pts count:4] == posCount;
+        for (NSUInteger i = 0; valid && i < posCount; ++i) {
+            float x = pts[i].x, y = pts[i].y;
+            valid = x >= 0 && x <= 1 && y >= 0 && y <= 1;
+            if (!valid) break;
+            uint32_t xy = std::min(15u, (uint32_t)(x * 16)) |
+                         (std::min(15u, (uint32_t)(y * 16)) << 4);
+            rp.sample_locations |= xy << (8*i);
+        }
+        if (!valid) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid sample positions or sample count");
+            }
+            return nil;
+        }
+        rp.custom_locations = 1;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    }
 
     NMV2Buffer *visBuf = nil;
     NmV2VisibilityPassDesc visDesc{};
@@ -46956,7 +46978,7 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
 - (NSUInteger)maxVertexAmplificationCount { return 1; }
 - (NSUInteger)maxVertexAmplificationFactor { return 1; }
 - (NSUInteger)maxTessellationFactor { return 0; }
-- (NSUInteger)maxCustomSamplePositions { return 0; }
+- (NSUInteger)maxCustomSamplePositions { return 4; }
 - (float)maxLineWidth { return 1.0f; }
 - (float)maxPointSize { return 511.0f; }
 - (NSUInteger)commandQueueLimit { return 64; }
@@ -47067,7 +47089,7 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
 - (BOOL)supportsSparseHeaps { return NO; }
 - (BOOL)supportsPlacementSparse { return NO; }
 - (BOOL)supportsRasterOrderGroups { return NO; }
-- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)areProgrammableSamplePositionsSupported { return YES; }
 - (BOOL)supportsVariableRateRasterization { return NO; }
 - (BOOL)areWritableHeapsEnabled { return NO; }
 - (BOOL)areGPUAssertionsEnabled { return NO; }

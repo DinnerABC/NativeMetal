@@ -1549,9 +1549,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const auto rb_dst_msaa = A6XX_RB_DEST_MSAA_CNTL(.samples = hw_samples, .msaa_disable = msaa_disable);
     const auto tpl_ras_msaa = A6XX_TPL1_RAS_MSAA_CNTL(.samples = hw_samples);
     const auto tpl_dst_msaa = A6XX_TPL1_DEST_MSAA_CNTL(.samples = hw_samples, .msaa_disable = msaa_disable);
-    const auto gras_spos = GRAS_SC_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = false);
-    const auto rb_spos = A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = false);
-    const auto tpl_spos = TPL1_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = false);
+    const auto gras_spos = GRAS_SC_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = pl.custom_locations != 0);
+    const auto rb_spos = A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = pl.custom_locations != 0);
+    const auto tpl_spos = TPL1_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = pl.custom_locations != 0);
     const auto rb_sfreq = A6XX_RB_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false);
     const auto gras_sfreq = A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false);
 
@@ -1954,7 +1954,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
 
     // Emit strictly CRB-proven renderpass MSAA/dither/MRT-buffer regs via CP_CONTEXT_REG_BUNCH (stack buffer, zero heap alloc).
-    std::pair<uint32_t, uint32_t> bunch[100];
+    std::pair<uint32_t, uint32_t> bunch[106];
     size_t bunch_n = 0;
     auto push_bunch = [&](uint32_t reg, uint32_t val) { bunch[bunch_n++] = {reg, val}; };
     push_bunch(gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value));
@@ -1966,6 +1966,15 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     push_bunch(gras_spos.reg, static_cast<uint32_t>(gras_spos.value));
     push_bunch(rb_spos.reg, static_cast<uint32_t>(rb_spos.value));
     push_bunch(tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value));
+    if (pl.custom_locations) {
+        // A740 accepts four packed 4.4 positions in POS_0. Keep all three units in sync.
+        push_bunch(GRAS_SC_PROGRAMMABLE_MSAA_POS_0(A7XX, .dword = 0).reg, pl.sample_locations);
+        push_bunch(GRAS_SC_PROGRAMMABLE_MSAA_POS_1(A7XX, .dword = 0).reg, 0);
+        push_bunch(A6XX_RB_PROGRAMMABLE_MSAA_POS_0(.dword = 0).reg, pl.sample_locations);
+        push_bunch(A6XX_RB_PROGRAMMABLE_MSAA_POS_1(.dword = 0).reg, 0);
+        push_bunch(TPL1_PROGRAMMABLE_MSAA_POS_0(A7XX, .dword = 0).reg, pl.sample_locations);
+        push_bunch(TPL1_PROGRAMMABLE_MSAA_POS_1(A7XX, .dword = 0).reg, 0);
+    }
     push_bunch(rb_dither_sys.reg, static_cast<uint32_t>(rb_dither_sys.value));
     push_bunch(sp_dither_sys.reg, static_cast<uint32_t>(sp_dither_sys.value));
     push_bunch(cl_arr_sys.reg, static_cast<uint32_t>(cl_arr_sys.value));

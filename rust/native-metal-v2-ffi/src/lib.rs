@@ -6745,6 +6745,8 @@ pub struct NmV2RenderPassDesc {
     pub render_mode: u32,
     pub stencil_clear_value: u32,
     pub stencil_flags: u32,
+    pub sample_locations: u32,
+    pub custom_locations: u32,
 }
 
 #[repr(C)]
@@ -7252,6 +7254,7 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
                 d.stencil_flags,
                 true,
                 render_array_length,
+                (d.custom_locations != 0).then_some(d.sample_locations),
                 Some((vis_tok, vis_type)),
             ) {
                 Ok(_) => match p.set_oq_scratch(scratch_tok, scratch_va, scratch_bytes) {
@@ -7279,6 +7282,7 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
                 d.stencil_flags,
                 true,
                 render_array_length,
+                (d.custom_locations != 0).then_some(d.sample_locations),
                 None,
             ) {
                 Ok(_) => NM_V2_OK,

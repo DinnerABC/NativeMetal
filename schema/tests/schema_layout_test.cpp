@@ -233,7 +233,7 @@ static void test_rpc_frame_validation() {
 
 static void test_abi_v1_1_3d_layouts() {
     static_assert(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc == 64B");
-    static_assert(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload == 608B");
+    static_assert(sizeof(NmRenderPassBeginPayload) == 616, "NmRenderPassBeginPayload == 616B");
     static_assert(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload == 192B");
     static_assert(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload == 64B");
     static_assert(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding == 24B");

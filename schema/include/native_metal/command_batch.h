@@ -380,6 +380,8 @@ typedef struct NmRenderPassBeginPayload {
     uint32_t reserved;
     NmRenderPassAttachmentDesc colors[8];
     NmRenderPassAttachmentDesc depth_stencil;
+    uint32_t sample_locations; /* Four X4Y4 subpixel offsets, low sample first. */
+    uint32_t custom_locations;
 } NmRenderPassBeginPayload;
 
 typedef struct NmRenderPipelinePayload {
@@ -649,7 +651,7 @@ typedef struct NmBufferTextureCopyPayload {
 } NmBufferTextureCopyPayload;
 
 NM_STATIC_ASSERT(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
-NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
+NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 616, "NmRenderPassBeginPayload must be 616 bytes");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
 NM_STATIC_ASSERT(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload must be 64 bytes");
 NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");

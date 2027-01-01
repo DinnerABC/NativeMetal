@@ -442,6 +442,8 @@ pub struct NmRenderPassBeginPayload {
     pub reserved: u32,
     pub colors: [NmRenderPassAttachmentDesc; 8],
     pub depth_stencil: NmRenderPassAttachmentDesc,
+    pub sample_locations: u32,
+    pub custom_locations: u32,
 }
 
 #[repr(C)]
@@ -821,7 +823,7 @@ const _: () = {
     assert!(offset_of!(NmIbSegmentDesc, flags) == 28);
 
     assert!(size_of::<NmRenderPassAttachmentDesc>() == 64 && align_of::<NmRenderPassAttachmentDesc>() == 8);
-    assert!(size_of::<NmRenderPassBeginPayload>() == 608 && align_of::<NmRenderPassBeginPayload>() == 8);
+    assert!(size_of::<NmRenderPassBeginPayload>() == 616 && align_of::<NmRenderPassBeginPayload>() == 8);
     assert!(size_of::<NmRenderPipelinePayload>() == 192 && align_of::<NmRenderPipelinePayload>() == 8);
     assert!(size_of::<NmViewportScissorPayload>() == 64 && align_of::<NmViewportScissorPayload>() == 4);
     assert!(size_of::<NmVertexBufferBinding>() == 24 && align_of::<NmVertexBufferBinding>() == 8);

@@ -381,6 +381,7 @@ typedef struct NmV2RenderPassDesc {
     uint32_t render_mode;
     uint32_t stencil_clear_value;
     uint32_t stencil_flags;
+    uint32_t sample_locations, custom_locations;
 } NmV2RenderPassDesc;
 
 typedef struct NmV2RenderPipelineDesc {

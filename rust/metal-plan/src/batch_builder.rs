@@ -641,6 +641,7 @@ pub struct CommandPlan {
     pass_visibility: Vec<(u32, NmResourceToken, VisibilityResultType)>,
     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
+    pass_samples: Vec<(u32, u32)>,
     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
@@ -740,6 +741,7 @@ impl CommandPlan {
             explicit_leases: ResourceLeaseSet::with_capacity(64, 16),
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
+            pass_samples: Vec::new(),
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
@@ -772,6 +774,7 @@ impl CommandPlan {
             explicit_leases: ResourceLeaseSet::default(),
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
+            pass_samples: Vec::new(),
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
@@ -826,6 +829,7 @@ impl CommandPlan {
         self.explicit_leases.clear();
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
+        self.pass_samples.clear();
         self.pass_separate_stencil.clear();
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
@@ -968,6 +972,7 @@ impl CommandPlan {
             && self.next_pass_id == 1
             && self.pass_use_resources.is_empty()
             && self.pass_visibility.is_empty()
+            && self.pass_samples.is_empty()
             && self.pass_separate_stencil.is_empty()
             && self.ubo_patch_entries.is_empty()
             && self.arenas.pass_descs.is_empty()
@@ -1232,6 +1237,7 @@ impl CommandPlan {
                 self.pass_visibility.push((pid + pass_bias, tok, ty));
             }
         }
+        self.pass_samples.extend(other.pass_samples.drain(..).map(|(pid, xy)| (pid + pass_bias, xy)));
         if !other.pass_separate_stencil.is_empty() {
             self.pass_separate_stencil.reserve(other.pass_separate_stencil.len());
             for (pid, att) in other.pass_separate_stencil.drain(..) {
@@ -1484,6 +1490,7 @@ impl CommandPlan {
         stencil_flags: u32,
         unsplittable: bool,
         array_len: u32,
+        sample_locations: Option<u32>,
         visibility: Option<(NmResourceToken, VisibilityResultType)>,
     ) -> Result<u32, PlanError> {
         if let Some(st) = separate_stencil_attachment {
@@ -1518,6 +1525,9 @@ impl CommandPlan {
         if let Some(st) = separate_stencil_attachment {
             self.explicit_leases.add(st.texture, ACCESS_READ | ACCESS_WRITE);
             self.pass_separate_stencil.push((pid, st));
+        }
+        if let Some(xy) = sample_locations {
+            self.pass_samples.push((pid, xy));
         }
         Ok(pid)
     }
@@ -4648,6 +4658,7 @@ impl CommandPlan {
 
         let arenas = &self.arenas;
         let pass_visibility = &self.pass_visibility;
+        let pass_samples = &self.pass_samples;
         let pass_separate_stencil = &self.pass_separate_stencil;
         let mut cur_pass_vis_buf_size: u64 = 0;
         let mut large_2m_color_pass_count: u32 = 0;
@@ -4963,6 +4974,10 @@ impl CommandPlan {
                             reserved: array_len,
                             ..NmRenderPassBeginPayload::default()
                         };
+                        if let Some(&(_, xy)) = pass_samples.iter().find(|t| t.0 == pass_id) {
+                            pl.custom_locations = 1;
+                            pl.sample_locations = xy;
+                        }
                         gmem_checks.clear();
                         resolve_descs.clear();
                         resolve_atts.clear();

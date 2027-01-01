@@ -221,7 +221,7 @@
       ]
     },
     "NmRenderPassBeginPayload": {
-      "size": 608,
+      "size": 616,
       "align": 8,
       "fields": [
         {"name": "color_count", "type": "u32", "offset": 0},
@@ -233,7 +233,9 @@
         {"name": "stencil_clear_value", "type": "u32", "offset": 24},
         {"name": "reserved", "type": "u32", "offset": 28},
         {"name": "colors", "type": "[NmRenderPassAttachmentDesc; 8]", "offset": 32},
-        {"name": "depth_stencil", "type": "NmRenderPassAttachmentDesc", "offset": 544}
+        {"name": "depth_stencil", "type": "NmRenderPassAttachmentDesc", "offset": 544},
+        {"name": "sample_locations", "type": "u32", "offset": 608},
+        {"name": "custom_locations", "type": "u32", "offset": 612}
       ]
     },
     "NmRenderPipelinePayload": {
