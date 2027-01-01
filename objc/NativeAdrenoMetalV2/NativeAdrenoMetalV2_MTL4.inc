@@ -4622,6 +4622,39 @@ static id<MTLFunctionHandle> nm4_handle(id state, id value, MTLRenderStages stag
     return nil;
 }
 
+// Legacy visible functions can extend PSOs carrying a Metal 4 link recipe.
+// Keep device and stage checks in the same path as binary handles.
+static id nm4_extend_visible(id state, id request, NSError **error) {
+    id<MTLDevice> device = [state device];
+    auto wrap = [&](NSArray *list) -> NSArray * {
+        NSMutableArray *out = [NSMutableArray new];
+        for (id<MTLFunction> fn in list) {
+            if (![fn isKindOfClass:NMV2Function.class] || fn.device != device ||
+                fn.functionType != MTLFunctionTypeVisible) return nil;
+            [out addObject:[[NMV2MTL4BinaryFunction alloc] initWithDevice:device name:fn.name
+                function:fn options:MTL4BinaryFunctionOptionPipelineIndependent]];
+        }
+        return out;
+    };
+    if ([state isKindOfClass:NMV2ComputePipelineState.class] && [request isKindOfClass:NSArray.class]) {
+        NSArray *items = wrap(request);
+        if (items.count) return nm4_extend(state, items, error);
+    } else if ([state isKindOfClass:NMV2RenderPipelineState.class] &&
+               [request isKindOfClass:MTLRenderPipelineFunctionsDescriptor.class]) {
+        MTLRenderPipelineFunctionsDescriptor *desc = request;
+        auto vs = wrap(desc.vertexAdditionalBinaryFunctions);
+        auto fs = wrap(desc.fragmentAdditionalBinaryFunctions);
+        if (vs && fs && (vs.count || fs.count) && !desc.tileAdditionalBinaryFunctions.count) {
+            auto extra = [MTL4RenderPipelineBinaryFunctionsDescriptor new];
+            extra.vertexAdditionalBinaryFunctions = vs;
+            extra.fragmentAdditionalBinaryFunctions = fs;
+            return nm4_extend(state, extra, error);
+        }
+    }
+    if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Expected compatible visible functions");
+    return nil;
+}
+
 static id nm4_extend(id state, id request, NSError **error) {
     NSArray *recipe = objc_getAssociatedObject(state, &nm4LinkRecipeKey);
     auto unsupported = [&]() -> id {

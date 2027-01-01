@@ -121,6 +121,17 @@ int main(int argc, char **argv) {
         CHECK(![baseCS functionHandleWithBinaryFunction:binary]);
         CHECK(![baseRS functionHandleWithBinaryFunction:binary stage:MTLRenderStageFragment]);
         CHECK(!execute(dev,cs,rs));
+        auto visible = [lib newFunctionWithName:bd.name];
+        CHECK(visible);
+        auto legacy = [MTLRenderPipelineFunctionsDescriptor new];
+        legacy.fragmentAdditionalBinaryFunctions = @[visible];
+        auto cs2 = [baseCS newComputePipelineStateWithAdditionalBinaryFunctions:@[visible] error:&err];
+        auto rs2 = [baseRS newRenderPipelineStateWithAdditionalBinaryFunctions:legacy error:&err];
+        CHECK(cs2 && rs2 && [cs2 functionHandleWithFunction:visible] &&
+              [rs2 functionHandleWithFunction:visible stage:MTLRenderStageFragment]);
+        CHECK(!execute(dev,cs2,rs2));
+        CHECK(![baseCS newComputePipelineStateWithAdditionalBinaryFunctions:@[[lib newFunctionWithName:@"p5aCompute"]] error:&err] && err);
+        puts("PASS legacy visible functions on Metal 4 recipes and invalid stage rejection");
         puts("PASS Metal 4 additional binary functions and original PSO isolation");
         return 0;
     }

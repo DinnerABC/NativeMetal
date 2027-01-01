@@ -13976,6 +13976,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
 static thread_local bool nm4PrivateState = false;
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
 static id nm4_extend(id state, id request, NSError **error);
+static id nm4_extend_visible(id state, id request, NSError **error);
 static id<MTLFunctionHandle> nm4_handle(id state, id binary, MTLRenderStages stage);
 #endif
 static char nm4TemplateKey, nm4InheritedMapKey;
@@ -27266,9 +27267,13 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 // Binary functions cannot be linked into an existing pipeline (supportsFunctionPointers == NO).
 - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
                                                                               error:(NSError **)error {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    return nm4_extend_visible(self, functions, error);
+#else
     (void)functions;
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
+#endif
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(id)functions
                                                                     error:(NSError **)error {
@@ -27410,9 +27415,13 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 // Binary functions cannot be linked into an existing pipeline (supportsFunctionPointersFromRender == NO).
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions
                                                                             error:(NSError **)error {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    return nm4_extend_visible(self, functions, error);
+#else
     (void)functions;
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
+#endif
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(id)functions error:(NSError **)error {
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
