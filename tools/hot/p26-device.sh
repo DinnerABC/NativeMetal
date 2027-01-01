@@ -38,7 +38,7 @@ if [[ $suite == all || $suite == focus || $suite == perf ]]; then
     esac
     for lane in $order; do
       path=$driver; api=metal4
-      if [[ $lane == base ]]; then path="$PWD/P45.bundle/$execpath"; fi
+      if [[ $lane == base ]]; then path="$PWD/P55.bundle/$execpath"; fi
       if [[ $lane == classic ]]; then api=classic; fi
       run "$i-$lane" env NM_TEST_PLUGIN="$path" NM_GPU_TIMESTAMPS=1 ./bench-arm64e --metallib ./paired.metallib --backend "$api" --warmup 30 --iters 300 --only draw_1,draw_64,draw_256,draw_1024 --json "result/$i-$lane.json"
     done

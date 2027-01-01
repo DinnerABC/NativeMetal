@@ -70,7 +70,7 @@ if suite in ('all','perf','focus'):
                     times.setdefault((row['name'],metric,lane),[]).append(1000*statistics.median(samples))
     report['performance']={}
     report['slower_vs_base']=[]
-    print('microseconds P45 / new / classic, paired change vs P45 / classic')
+    print('microseconds P55 / new / classic, paired change vs P55 / classic')
     for name in draws:
         report['performance'][name]={}
         for metric in metrics:
@@ -107,5 +107,5 @@ if suite in ('all','regression','steady') and status.get('steady')=='0':
     print('18 frames, late bytes per round', report['slopes'])
 (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
 print('Functional or evidence failures:',issues)
-if 'performance' in report: print('Higher paired end-to-end time vs P45:',report['slower_vs_base'])
+if 'performance' in report: print('Higher paired end-to-end time vs P55:',report['slower_vs_base'])
 sys.exit(bool(issues))
