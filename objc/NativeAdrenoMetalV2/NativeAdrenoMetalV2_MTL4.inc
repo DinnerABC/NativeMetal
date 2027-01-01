@@ -3985,6 +3985,20 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
         const CFTimeInterval startT = (CFTimeInterval)nm_v2_mtl4_now_ns() * 1e-9;
         if (first) {
             id<MTLCommandBuffer> last = single ?: ucbs.back();
+            if (single && !_hasCustomFeedbackQueue && !submissionError) {
+                // A single native completion already runs on the ordered drainer.
+                // Snapshot error and host timings under one lock; call out unlocked.
+                [single addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    __unsafe_unretained NMV2CommandBuffer *raw = (NMV2CommandBuffer *)done;
+                    auto fb = [NMV2MTL4CommitFeedback new];
+                    NMV2_LOCK(raw) {
+                        fb->_error = raw->_error;
+                        fb->_gpuStartTime = raw->_gpuStartTime > 0 ? raw->_gpuStartTime : startT;
+                        fb->_gpuEndTime = MAX(fb->_gpuStartTime, raw->_gpuEndTime);
+                    }
+                    ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
+                }];
+            } else {
             // Completion is ordered on this queue. Keep earlier buffers only
             // for batch feedback. Never capture last in its own handler.
             NSMutableArray<id<MTLCommandBuffer>> *prior = nil;
@@ -4016,6 +4030,7 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
                     ((void (*)(id, SEL, id))objc_msgSend)(fbDispatch, sExecSel, fb);
                 }
             }];
+            }
         } else {
             dispatch_queue_t fbq = _feedbackQueue;
             NMV2MTL4CommitFeedback *fb = [[NMV2MTL4CommitFeedback alloc] init];
