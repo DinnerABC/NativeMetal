@@ -13996,6 +13996,8 @@ static id<MTLFunctionHandle> nm4_handle(id state, id binary, MTLRenderStages sta
 static char nm4TemplateKey, nm4InheritedMapKey;
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
+    NSUInteger _quadLimit;
+    BOOL _quadPerPatch, _quadCCW;
     BOOL _nm4InheritMap;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
@@ -15506,6 +15508,10 @@ struct NMV2SingleSampleResolveCopy {
     MTLRenderPassDescriptor *_passDesc;
     id<MTLRenderPipelineState> _classicSpecialPSO;
     id<MTL4RenderCommandEncoder> _specialDelegate;
+    id<MTLBuffer> _patchFactors;
+    NSUInteger _patchOffset;
+    float _patchScale;
+    BOOL _patchScaleSet;
     MTLRenderPassDescriptor *_layeredOrigRpd;
     uint32_t _layeredArrayLen;
     uint32_t _rtArrayIndexOffset;
@@ -45488,23 +45494,7 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
         _depthMaxBound = maxBound;
     }
 }
-- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
-                             offset:(NSUInteger)offset
-                     instanceStride:(NSUInteger)instanceStride {
-    (void)buffer; (void)offset; (void)instanceStride;
-}
-- (void)setTessellationFactorScale:(float)scale { (void)scale; }
-- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
-            patchStart:(NSUInteger)patchStart
-            patchCount:(NSUInteger)patchCount
-      patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
-patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
-         instanceCount:(NSUInteger)instanceCount
-          baseInstance:(NSUInteger)baseInstance {
-    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
-    (void)patchIndexBufferOffset; (void)instanceCount; (void)baseInstance;
-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
-}
+#include "QuadPatches.inc"
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
       patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
 patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
@@ -54266,6 +54256,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t attrCount = 0;
 
     MTLVertexDescriptor *vdesc = descriptor.vertexDescriptor;
+    BOOL quad = NO;
+#if NM_V2_HAS_AIR_COMPILER
+    quad = vsFn && vsFn->_hasAirCompiled &&
+           (vsFn->_airCompiled.reflection.flags & NM_AIR_REFL_QUAD_INPUT);
+    if (quad) {
+        if (vdesc || descriptor.tessellationPartitionMode != MTLTessellationPartitionModeInteger ||
+            descriptor.tessellationFactorFormat != MTLTessellationFactorFormatHalf ||
+            !descriptor.maxTessellationFactor || descriptor.maxTessellationFactor > 64 ||
+            (descriptor.tessellationFactorStepFunction != MTLTessellationFactorStepFunctionConstant &&
+             descriptor.tessellationFactorStepFunction != MTLTessellationFactorStepFunctionPerPatch)) return nil;
+        vdesc = [MTLVertexDescriptor new];
+        vdesc.attributes[0].format = MTLVertexFormatFloat2;
+        vdesc.attributes[1].format = MTLVertexFormatUInt;
+        vdesc.attributes[1].offset = 8;
+        vdesc.layouts[0].stride = 12;
+    }
+#endif
     if (vdesc) {
         int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
         for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
@@ -55091,6 +55098,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     tpl.alpha_blend_op = alphaOp;
 
     NMV2RenderPipelineState *pso = [[NMV2RenderPipelineState alloc] init];
+    if (quad) {
+        pso->_quadLimit = descriptor.maxTessellationFactor;
+        pso->_quadPerPatch = descriptor.tessellationFactorStepFunction == MTLTessellationFactorStepFunctionPerPatch;
+        pso->_quadCCW = descriptor.tessellationOutputWindingOrder == MTLWindingCounterClockwise;
+    }
     pso->_nm4InheritMap = inheritMap.boolValue;
     pso->_device = (id<MTLDevice>)self;
     pso->_backendBox = st->_backendBox;

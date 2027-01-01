@@ -271,6 +271,7 @@ struct AirArgBufField {
 };
 
 struct AirArgMeta {
+    bool quad_stage_input = false;
     bool compute_stage_input = false;
     std::string intersection_semantic;
     uint32_t arg_index = 0;

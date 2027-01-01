@@ -93,6 +93,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
+    NM_AIR_REFL_QUAD_INPUT         = 1u << 29,
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
 };
 

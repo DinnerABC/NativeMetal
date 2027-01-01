@@ -194,6 +194,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::Texture;
         } else if (key == "air.sampler") {
             arg.kind = AirArgKind::Sampler;
+        } else if (key == "air.position_in_patch" || key == "air.patch_id") {
+            arg.kind = AirArgKind::VertexInput;
+            arg.has_location_index = true;
+            arg.location_index = key == "air.patch_id" ? 1u : 0u;
+            arg.quad_stage_input = true;
         } else if (key == "air.vertex_id") {
             arg.kind = AirArgKind::VertexId;
         } else if (key == "air.instance_id") {
