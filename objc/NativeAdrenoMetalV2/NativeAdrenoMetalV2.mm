@@ -43830,7 +43830,10 @@ static inline __attribute__((always_inline)) void nm4_set_scissor(
     // redundant intra-pass FB-fetch CCU_CLEAN_COLOR + WFI barriers.
     BOOL curDrawFullRt = YES;
     uint32_t curAx0 = 0u, curAy0 = 0u, curAx1 = 0u, curAy1 = 0u;
-    if (_scissorCount == 1u && _renderWidth > 0u && _renderHeight > 0u) {
+    // Once the entire attachment is dirty no rectangle can refine its bounds.
+    // A fetch barrier resets the history, so always preserve the new draw's bounds there.
+    if ((!_fbDirtyFullRt || (_pipeline->_fsFbFetchMask & _fbDirtyMask)) &&
+        _scissorCount == 1u && _renderWidth > 0u && _renderHeight > 0u) {
         const MTLScissorRect sc = _slots->scissors[0];
         const uint32_t sx0 = (sc.x < _renderWidth) ? (uint32_t)sc.x : _renderWidth;
         const uint32_t sy0 = (sc.y < _renderHeight) ? (uint32_t)sc.y : _renderHeight;

@@ -7,7 +7,7 @@ function stat(list){
  list.sort((a,b)=>a-b);
  return {ms:list,median:list[3],spanPct:list[3]?(list[6]-list[0])*100/list[3]:null}
 }
-let layout=[],graphics=[],checksum=0;
+let layout=[],graphics=[],timeline=[],checksum=0;
 let ext=gl&&gl.getExtension("WEBGL_debug_renderer_info");
 const pixel=new Uint8Array(4);
 if(gl){
@@ -29,16 +29,19 @@ for(let round=-2;round<7;round++){
  let cpu=trial(()=>{for(let i=0;i<60;i++){
    panel.style.width=600+i%13+"px";checksum+=panel.offsetHeight;
  }});
+ let encodeStart=performance.now(),readStart,readEnd;
  let gpu=gl&&trial(()=>{for(let i=0;i<256;i++){
    gl.uniform1f(gl.redLocation,((i+round+3)%256)/255);
    gl.drawArrays(gl.TRIANGLES,0,3);
  }
+ readStart=performance.now();
  gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+ readEnd=performance.now();
  if(Math.abs(pixel[0]-(round+2))>1 || Math.abs(pixel[1]-128)>1 || pixel[3]!=255)throw new Error("readback mismatch");
  });
- if(round>=0){layout.push(cpu);if(gl)graphics.push(gpu)}
+ if(round>=0){layout.push(cpu);if(gl){graphics.push(gpu);timeline.push({round,cpu,gpu,encode:readStart-encodeStart,readback:readEnd-readStart})}}
 }
 document.querySelector("#result").textContent=JSON.stringify({browser:navigator.userAgent,
 renderer:ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):null,layout:stat(layout),
-webgl:gl?stat(graphics):null,error:gl?gl.getError():null,checksum});
+timeline,webgl:gl?stat(graphics):null,error:gl?gl.getError():null,checksum});
 </script>

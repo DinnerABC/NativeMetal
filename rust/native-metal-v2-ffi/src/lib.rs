@@ -11185,7 +11185,21 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 Err(_) => NM_V2_ERR_PLAN,
             };
         }
-        if f == NM_V2_DRAW_BUNDLE_DRAW_DIRECT && bnd.extra_ubo_count == 0 {
+        // A streaming argument table typically updates one graphics UBO per draw.
+        // Validate the only fallible state change before appending. A successful
+        // graphics binding guarantees an open pass under the same plan lock.
+        if f == NM_V2_DRAW_BUNDLE_DRAW_DIRECT && bnd.extra_ubo_count <= 1 {
+            let stream = if bnd.extra_ubo_count == 1 {
+                let Some(u) = (unsafe { bnd.extra_ubos.as_ref() }) else {
+                    return NM_V2_ERR_INVALID_ARG;
+                };
+                if !matches!(u.stage, 0 | 4) || u.patch_id != 0 || u.buf_id == 0 || u.size_bytes == 0 {
+                    return commit_draw_bundle_slow(batch, bnd);
+                }
+                Some(u)
+            } else {
+                None
+            };
             let Some(pt) = map_prim_type(bnd.draw_prim_type) else {
                 return NM_V2_ERR_UNSUPPORTED;
             };
@@ -11193,6 +11207,12 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            if let Some(u) = stream {
+                let tok = token_from_raw(u.buf_id, u.buf_gen, u.buf_kind, u.buf_flags);
+                if p.set_shader_ubo(u.stage, u.ubo_idx, tok, u.offset, u.size_bytes).is_err() {
+                    return NM_V2_ERR_PLAN;
+                }
+            }
             return match p.draw_primitives(
                 pt,
                 bnd.draw_vertex_start,
