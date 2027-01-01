@@ -311,29 +311,9 @@ struct NMV2MTL4SmpBinding {
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return _label; }
 
-- (void)_bindAddress:(MTLGPUAddress)gpuAddress
-   attributeStride:(NSUInteger)stride
-           atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= _bufCount) {
-        nm_v2_oslog_err("MTL4 Buf index %lu exceeds table capacity", (unsigned long)bindingIndex);
-        return;
-    }
+- (void)_resolveAddress:(MTLGPUAddress)gpuAddress stride:(NSUInteger)stride
+                  index:(NSUInteger)bindingIndex epoch:(uint64_t)curEpoch {
     NMV2MTL4BufBinding &slot = _buffers[bindingIndex];
-    if (slot.tensor && slot.gpuAddress != gpuAddress) slot.tensor = nil;
-    const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
-    if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
-        (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
-    // Interleaved ring buffers advance independently. Reuse the resolved
-    // slot before consulting the shared last-buffer cache or locking the VA map.
-    if (slot.cachedBuf && slot.resolvedEpoch == curEpoch && gpuAddress &&
-        gpuAddress < slot.rangeEnd && gpuAddress >= slot.gpuAddress - slot.offset) {
-        slot.offset = gpuAddress - (slot.gpuAddress - slot.offset);
-        slot.gpuAddress = gpuAddress;
-        slot.attributeStride = stride;
-        ++_bufGen;
-        ++_gen;
-        return;
-    }
     slot.rangeEnd = 0;
     slot.resolvedEpoch = curEpoch;
     slot.gpuAddress = gpuAddress;
@@ -368,16 +348,43 @@ struct NMV2MTL4SmpBinding {
     ++_gen;
 }
 
+// Inline the common ring update; only VA resolution crosses a method boundary.
+static inline __attribute__((always_inline)) void nm4_bind_address(
+    __unsafe_unretained NMV2MTL4ArgumentTable *self, MTLGPUAddress gpuAddress,
+    NSUInteger stride, NSUInteger bindingIndex) {
+    if (bindingIndex >= self->_bufCount) {
+        nm_v2_oslog_err("MTL4 Buf index %lu exceeds table capacity", (unsigned long)bindingIndex);
+        return;
+    }
+    NMV2MTL4BufBinding &slot = self->_buffers[bindingIndex];
+    if (slot.tensor && slot.gpuAddress != gpuAddress) slot.tensor = nil;
+    const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
+    if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
+        (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
+    // Interleaved ring buffers advance independently. Reuse the resolved
+    // slot before consulting the shared last-buffer cache or locking the VA map.
+    if (slot.cachedBuf && slot.resolvedEpoch == curEpoch && gpuAddress &&
+        gpuAddress < slot.rangeEnd && gpuAddress >= slot.gpuAddress - slot.offset) {
+        slot.offset = gpuAddress - (slot.gpuAddress - slot.offset);
+        slot.gpuAddress = gpuAddress;
+        slot.attributeStride = stride;
+        ++self->_bufGen;
+        ++self->_gen;
+        return;
+    }
+    [self _resolveAddress:gpuAddress stride:stride index:bindingIndex epoch:curEpoch];
+}
+
 - (void)setAddress:(MTLGPUAddress)gpuAddress attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
     if (!_supportAttributeStrides) {
         nm_v2_oslog_err("MTL4 dynamic stride requires supportAttributeStrides");
         return;
     }
-    [self _bindAddress:gpuAddress attributeStride:stride atIndex:index];
+    nm4_bind_address(self, gpuAddress, stride, index);
 }
 
 - (void)setAddress:(MTLGPUAddress)gpuAddress atIndex:(NSUInteger)bindingIndex {
-    [self _bindAddress:gpuAddress attributeStride:0u atIndex:bindingIndex];
+    nm4_bind_address(self, gpuAddress, 0u, bindingIndex);
 }
 
 - (void)setResource:(MTLResourceID)resourceID atBufferIndex:(NSUInteger)bindingIndex {
@@ -385,7 +392,7 @@ struct NMV2MTL4SmpBinding {
         nm_v2_oslog_err("MTL4 Buf index %lu exceeds table capacity", (unsigned long)bindingIndex);
         return;
     }
-    [self _bindAddress:resourceID._impl attributeStride:0u atIndex:bindingIndex];
+    nm4_bind_address(self, resourceID._impl, 0u, bindingIndex);
     _buffers[bindingIndex].tensor = nmTensors.lookup(resourceID._impl, _device);
 }
 
@@ -1571,10 +1578,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     _savedState.scissors[0] = rect;
     _savedState.scissorCount = 1u;
     _savedState.validMask |= NMV2MTL4RenderSavedState::kScissors;
-    if (__builtin_expect(_enc != nil, 1)) {
-        [_enc setScissorRect:rect];
-        return;
-    }
+    if (__builtin_expect(_rawEnc != nil, 1)) nm4_set_scissor(_rawEnc, rect);
+    else if (_enc) [_enc setScissorRect:rect];
     // First encoder creation replays the last saved scissors without a heap block.
 }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {

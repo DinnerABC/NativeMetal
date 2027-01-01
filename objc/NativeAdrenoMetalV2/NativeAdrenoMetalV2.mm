@@ -41749,16 +41749,21 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
     _viewportScissorDirty = YES;
 }
 
-- (void)setScissorRect:(MTLScissorRect)rect {
+static inline __attribute__((always_inline)) void nm4_set_scissor(
+    __unsafe_unretained NMV2RenderCommandEncoder *self, MTLScissorRect rect) {
     NM_CPUPROF_SCOPE(kNmProfSetState);
-    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
-    if (_scissorCount == 1u &&
-        memcmp(&_slots->scissors[0], &rect, sizeof(MTLScissorRect)) == 0) {
+    if (self->_ended || !self->_slots || !self->_cmdBuf || !self->_cmdBuf->_batch) return;
+    if (self->_scissorCount == 1u &&
+        memcmp(&self->_slots->scissors[0], &rect, sizeof(MTLScissorRect)) == 0) {
         return;
     }
-    _slots->scissors[0] = rect;
-    _scissorCount = 1u;
-    _viewportScissorDirty = YES;
+    self->_slots->scissors[0] = rect;
+    self->_scissorCount = 1u;
+    self->_viewportScissorDirty = YES;
+}
+
+- (void)setScissorRect:(MTLScissorRect)rect {
+    nm4_set_scissor(self, rect);
 }
 
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
