@@ -21063,8 +21063,8 @@ static char nmSparseLease;
                 return NO;
             }
             const uint64_t end = off + size;
-            // A private placement view may name live bytes in the same BO.
-            // It neither frees the original allocation nor maps it to the CPU.
+            // Explicit placement views share live bytes in the same BO.
+            // Creating a view neither changes its memory domain nor transfers data.
             // Never take a deferred free or alias a quarantined submission.
             for (const auto *pin : _fencePins) {
                 if (off >= pin->end || pin->start >= end) continue;
@@ -21159,14 +21159,9 @@ static char nmSparseLease;
     uint64_t off = 0;
     if (length > UINT64_MAX - 63ULL) return nil;
     const BOOL view = hasExplicit && _desc.type == MTLHeapTypePlacement &&
-        _desc.storageMode == MTLStorageModePrivate &&
-        (options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate;
+        (options & MTLResourceStorageModeMask) == (_desc.resourceOptions & MTLResourceStorageModeMask);
     if (![self _allocateOffset:&off size:alignedSize align:256ULL
                 explicitOffset:explicitOff hasExplicitOffset:hasExplicit allowView:view]) {
-        if (getenv("NM_HEAP_DIAG")) fprintf(stderr,
-            "heap reject size=%llu offset=%lu requested=%lu type=%lu mode=%lu options=%lu view=%d\n",
-            (unsigned long long)_res.size_bytes,(unsigned long)explicitOff,(unsigned long)length,
-            (unsigned long)_desc.type,(unsigned long)_desc.storageMode,(unsigned long)options,view);
         return nil;
     }
     NmV2ResourceInfo info{};
