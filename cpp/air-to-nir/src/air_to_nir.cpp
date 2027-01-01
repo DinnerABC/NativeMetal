@@ -8394,6 +8394,14 @@ private:
             return true;
         }
 
+        if ((name=="air.mul_hi.u.i32" || name=="air.mul_hi.s.i32") &&
+            args.size()==2 && args[0].ssa && args[1].ssa &&
+            args[0].ssa->bit_size==32 && args[1].ssa->bit_size==32) {
+            out.ssa=name=="air.mul_hi.u.i32"
+                ? nir_umul_high(&b_,args[0].ssa,args[1].ssa)
+                : nir_imul_high(&b_,args[0].ssa,args[1].ssa);
+            return true;
+        }
         if (name=="air.mul_hi.u.i64" && args.size()==2 && args[0].ssa && args[1].ssa) {
             // Base 2^32 schoolbook product. Both middle additions fit in 64 bits.
             auto lo=[&](nir_def *v){return nir_unpack_64_2x32_split_x(&b_,v);};
