@@ -1872,8 +1872,14 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
                            afterStage:(MTLRenderStages)stage
                              intoHeap:(id<MTL4CounterHeap>)counterHeap
                               atIndex:(NSUInteger)index {
-    (void)granularity; (void)stage;
-    if (_ended || !nm_v2_mtl4_ensure_render_enc(self)) return;
+    if (_ended) return;
+    // Completing the entire preceding pass covers both vertex and fragment.
+    if ((granularity != MTL4TimestampGranularityRelaxed && granularity != MTL4TimestampGranularityPrecise) ||
+        !stage || (stage & ~(MTLRenderStageVertex | MTLRenderStageFragment))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid render timestamp request");
+        return;
+    }
+    if (!nm_v2_mtl4_ensure_render_enc(self)) return;
     [self _splitRenderPass];
     nm4_sample(_underlyingCB, counterHeap, index);
 }
@@ -2923,8 +2929,12 @@ static inline BOOL nm_v2_mtl4_emit_fence_sync(id<MTLCommandBuffer> underlyingCB,
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity
                              intoHeap:(id<MTL4CounterHeap>)counterHeap
                               atIndex:(NSUInteger)index {
-    (void)granularity;
     if (_ended) return;
+    // A completed segment provides the same conservative boundary for both hints.
+    if (granularity != MTL4TimestampGranularityRelaxed && granularity != MTL4TimestampGranularityPrecise) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid compute timestamp granularity");
+        return;
+    }
     [_computeEnc endEncoding];
     _computeEnc = nil;
     _rawComputeEnc = nil;
@@ -4134,6 +4144,52 @@ static MTLLinkedFunctions *nm_stage_functions(MTL4PipelineStageDynamicLinkingDes
     return linked;
 }
 
+// The AIR backend already consumes all four MTLLinkedFunctions lists.
+static bool nm4_static_link(MTL4StaticLinkingDescriptor *desc, id<MTLDevice> device,
+                            MTLLinkedFunctions *__strong &linked, NSError **error) {
+    if (!desc.functionDescriptors.count && !desc.privateFunctionDescriptors.count && !desc.groups.count)
+        return true;
+    auto resolve = [&](NSArray *items) -> NSArray * {
+        NSMutableArray *out = [NSMutableArray new];
+        for (MTL4FunctionDescriptor *item in items) {
+            auto fn = nm_v2_mtl4_resolve_function(item, error);
+            if (![fn isKindOfClass:NMV2Function.class] || fn.device != device ||
+                (fn.functionType != MTLFunctionTypeVisible && fn.functionType != MTLFunctionTypeIntersection)) {
+                if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid static link function");
+                return nil;
+            }
+            [out addObject:fn];
+        }
+        return out;
+    };
+    auto functions = resolve(desc.functionDescriptors);
+    if (!functions) return false;
+    auto hidden = resolve(desc.privateFunctionDescriptors);
+    if (!hidden) return false;
+    NSMutableDictionary *groups = [NSMutableDictionary new];
+    for (NSString *key in desc.groups) {
+        auto group = resolve(desc.groups[key]);
+        if (!group) return false;
+        groups[key] = group;
+    }
+    if (!linked) linked = [MTLLinkedFunctions new];
+    linked.functions = functions;
+    linked.privateFunctions = hidden;
+    linked.groups = groups;
+    return true;
+}
+
+static bool nm4_pipeline_options(MTL4PipelineDescriptor *desc, BOOL binary, NSError **error) {
+    // Binding reflection is derived directly from AIR by the pipeline state.
+    if (binary || desc.options.shaderValidation == MTLShaderValidationEnabled ||
+        (desc.options.shaderReflection & ~MTL4ShaderReflectionBindingInfo)) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            @"Additional binary linking, shader instrumentation or extended reflection unavailable");
+        return false;
+    }
+    return true;
+}
+
 static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *stage) {
     NSMutableArray *names = [NSMutableArray new], *libraries = [NSMutableArray new];
     for (NMV2MTL4BinaryFunction *fn in stage.binaryLinkedFunctions)
@@ -4212,7 +4268,16 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                                                      dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
                                                           compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                         error:(NSError **)error {
-    if (!descriptor) return nil;
+    if (!descriptor || !nm4_pipeline_options(descriptor, descriptor.supportBinaryLinking, error)) return nil;
+#if defined(__MAC_27_0) || defined(__IPHONE_27_0)
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (descriptor.forwardProgressUsage != MTLForwardProgressUsageAutomatic ||
+            descriptor.contentionRelief != MTLContentionReliefAutomatic || descriptor.optimizeForPersistentKernel) {
+            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Explicit scheduling or persistent compute unavailable");
+            return nil;
+        }
+    }
+#endif
     auto serializer = [_serializer isKindOfClass:[NMV2MTL4PipelineDataSetSerializer class]]
         ? (NMV2MTL4PipelineDataSetSerializer *)_serializer : nil;
     NMArchiveScope recording(serializer && (serializer->_binaries || serializer->_descriptors), nil,
@@ -4232,7 +4297,9 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
     }
     cpd.supportIndirectCommandBuffers = (descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
     if (!nm_validate_stage_link(dynamicLinkingDescriptor, _device, error)) return nil;
-    cpd.linkedFunctions = nm_stage_functions(dynamicLinkingDescriptor);
+    auto linked = nm_stage_functions(dynamicLinkingDescriptor);
+    if (!nm4_static_link(descriptor.staticLinkingDescriptor, _device, linked, error)) return nil;
+    cpd.linkedFunctions = linked;
     cpd.preloadedLibraries = dynamicLinkingDescriptor.preloadedLibraries;
     if (dynamicLinkingDescriptor.maxCallStackDepth)
         cpd.maxCallStackDepth = dynamicLinkingDescriptor.maxCallStackDepth;
@@ -4265,6 +4332,7 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
     NMArchiveScope recording(serializer && (serializer->_binaries || serializer->_descriptors), nil,
                              nm_task_tables(compilerTaskOptions, _device));
     MTL4RenderPipelineDescriptor *d4 = (MTL4RenderPipelineDescriptor *)descriptor;
+    if (!nm4_pipeline_options(d4, d4.supportVertexBinaryLinking || d4.supportFragmentBinaryLinking, error)) return nil;
     id<MTLFunction> vs = nm_v2_mtl4_resolve_function(d4.vertexFunctionDescriptor, error);
     if (!vs) return nil;
     id<MTLFunction> fs = d4.fragmentFunctionDescriptor
@@ -4325,13 +4393,18 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                 return nil;
             }
         }
-        rpd.vertexLinkedFunctions = nm_stage_functions(vertex);
-        rpd.fragmentLinkedFunctions = nm_stage_functions(fragment);
+
         rpd.vertexPreloadedLibraries = vertex.preloadedLibraries;
         rpd.fragmentPreloadedLibraries = fragment.preloadedLibraries;
         if (vertex.maxCallStackDepth) rpd.maxVertexCallStackDepth = vertex.maxCallStackDepth;
         if (fragment.maxCallStackDepth) rpd.maxFragmentCallStackDepth = fragment.maxCallStackDepth;
     }
+    auto vl = nm_stage_functions(dynamicLinkingDescriptor.vertexLinkingDescriptor);
+    auto fl = nm_stage_functions(dynamicLinkingDescriptor.fragmentLinkingDescriptor);
+    if (!nm4_static_link(d4.vertexStaticLinkingDescriptor, _device, vl, error) ||
+        !nm4_static_link(d4.fragmentStaticLinkingDescriptor, _device, fl, error)) return nil;
+    rpd.vertexLinkedFunctions = vl;
+    rpd.fragmentLinkedFunctions = fl;
     if (base) {
         base->inheritMap = d4.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
         base->baseline = [rpd copy];

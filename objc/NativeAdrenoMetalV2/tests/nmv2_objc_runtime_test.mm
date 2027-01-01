@@ -11793,6 +11793,33 @@ static void test_metal4_dynamic_archive(id<MTLDevice> dev) {
     auto d = [MTL4BinaryFunctionDescriptor new];
     d.name = @"p5aVisible";
     d.functionDescriptor = p5aFunction(lib, d.name);
+    auto plain = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
+    auto sl = [MTL4StaticLinkingDescriptor new];
+    sl.functionDescriptors = @[d.functionDescriptor];
+    sl.groups = @{@"visible":@[d.functionDescriptor]};
+    cp.staticLinkingDescriptor = sl;
+    rp.fragmentStaticLinkingDescriptor = sl;
+    e = nil;
+    assert([plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e]);
+    assert([plain newRenderPipelineStateWithDescriptor:rp compilerTaskOptions:nil error:&e]);
+    sl.privateFunctionDescriptors = @[p5aFunction(lib, @"notPresent")];
+    cp.staticLinkingDescriptor = sl;
+    assert(![plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e] && e);
+    cp.staticLinkingDescriptor = nil;
+    rp.fragmentStaticLinkingDescriptor = [MTL4StaticLinkingDescriptor new];
+    cp.supportBinaryLinking = YES;
+    e = nil;
+    assert(![plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e] && e);
+    cp.supportBinaryLinking = NO;
+#if defined(__MAC_27_0)
+    if (@available(macOS 27.0, *)) {
+        cp.optimizeForPersistentKernel = YES;
+        e = nil;
+        assert(![plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e] && e);
+        cp.optimizeForPersistentKernel = NO;
+    }
+#endif
+    e = nil;
     auto binary = [c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e];
     assert(binary && !e);
     link.binaryLinkedFunctions = @[binary];
