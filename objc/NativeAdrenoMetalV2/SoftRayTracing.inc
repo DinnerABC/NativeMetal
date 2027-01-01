@@ -24,7 +24,67 @@ static bool nm_soft_rt_enabled() {
 - (instancetype)initWithDevice:(id<MTLDevice>)device size:(NSUInteger)size;
 @end
 
+// A weak load promotes atomically with respect to dealloc. The numeric
+// identity is only for unregister (weak references may already be zero).
+struct NMWeakRIDRegistry {
+    struct Key {
+        uintptr_t device;
+        uint64_t rid;
+        bool operator==(const Key &k) const { return device == k.device && rid == k.rid; }
+    };
+    struct Hash {
+        size_t operator()(Key k) const { return (k.device >> 4) ^ k.rid; }
+    };
+    struct Entry { __weak id object; uintptr_t identity; };
+    NMV2Lock lock{};
+    std::unordered_map<Key, Entry, Hash> entries;
+    std::unordered_map<uintptr_t, Key> owners;
+    std::atomic<uint64_t> epoch{1};
+
+    void bind(uint64_t rid, id object) {
+        if (!rid || !object) return;
+        id dev = [object device];
+        if (!dev) return;
+        Key key{(uintptr_t)(__bridge void *)dev, rid};
+        uintptr_t owner = (uintptr_t)(__bridge void *)object;
+        NMV2_LOCK_RAW(lock) {
+            auto old = owners.find(owner);
+            if (old != owners.end()) {
+                if (old->second == key) return;
+                entries.erase(old->second);
+            }
+            auto &entry = entries[key];
+            owners.erase(entry.identity);
+            entry.identity = owner;
+            entry.object = object;
+            owners[owner] = key;
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+    void remove(__unsafe_unretained id object) {
+        uintptr_t owner = (uintptr_t)(__bridge void *)object;
+        NMV2_LOCK_RAW(lock) {
+            auto it = owners.find(owner);
+            if (it == owners.end()) return;
+            entries.erase(it->second);
+            owners.erase(it);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+    id lookup(uint64_t rid, id dev) {
+        if (!rid || !dev) return nil;
+        id result = nil;
+        NMV2_LOCK_RAW(lock) {
+            auto it = entries.find({(uintptr_t)(__bridge void *)dev, rid});
+            if (it != entries.end()) result = it->second.object;
+        }
+        return [result device] == dev ? result : nil;
+    }
+};
+
+static auto &nmAccelerationIDs = *new NMWeakRIDRegistry;
 @implementation NMV2AccelerationStructure
+- (void)dealloc { nmAccelerationIDs.remove(self); }
 - (instancetype)initWithDevice:(id<MTLDevice>)device size:(NSUInteger)size {
     self = [super init];
     if (!self) return nil;
@@ -32,6 +92,7 @@ static bool nm_soft_rt_enabled() {
     _size = std::max<NSUInteger>(size, 256u);
     _storage = [device newBufferWithLength:_size options:MTLResourceStorageModeShared];
     if (!_storage) return nil;
+    nmAccelerationIDs.bind(_storage.gpuAddress,self);
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
@@ -446,8 +507,21 @@ static MTLAccelerationStructureSizes nm_rt_compute_sizes(MTLAccelerationStructur
     NSUInteger prims = 16u;
     if ([descriptor isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class]) {
         for (id g in ((MTL4PrimitiveAccelerationStructureDescriptor *)descriptor).geometryDescriptors) {
-            if (![g isKindOfClass:MTL4AccelerationStructureTriangleGeometryDescriptor.class]) return {};
-            auto count=((MTL4AccelerationStructureTriangleGeometryDescriptor *)g).triangleCount;
+            NSUInteger count;
+            if ([g isKindOfClass:MTL4AccelerationStructureTriangleGeometryDescriptor.class])
+                count=((MTL4AccelerationStructureTriangleGeometryDescriptor *)g).triangleCount;
+            else if ([g isKindOfClass:MTL4AccelerationStructureBoundingBoxGeometryDescriptor.class])
+                count=((MTL4AccelerationStructureBoundingBoxGeometryDescriptor *)g).boundingBoxCount;
+            else if ([g isKindOfClass:MTL4AccelerationStructureCurveGeometryDescriptor.class]) {
+                count=((MTL4AccelerationStructureCurveGeometryDescriptor *)g).segmentCount;
+                if (count>UINT32_MAX) return {};
+                count*=2;
+            } else if ([g isKindOfClass:MTL4AccelerationStructureMotionTriangleGeometryDescriptor.class]) {
+                count=((MTL4AccelerationStructureMotionTriangleGeometryDescriptor *)g).triangleCount;
+                auto frames=((MTL4PrimitiveAccelerationStructureDescriptor *)descriptor).motionKeyframeCount;
+                if (count>UINT32_MAX || !frames || frames>256) return {};
+                count*=frames;
+            } else return {};
             if (count > (NSUIntegerMax-255)/192-prims) return {};
             prims+=count;
         }
@@ -467,6 +541,10 @@ static MTLAccelerationStructureSizes nm_rt_compute_sizes(MTLAccelerationStructur
     } else if ([descriptor isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]]) {
         prims += ((MTLInstanceAccelerationStructureDescriptor *)descriptor).instanceCount * 2u;
     }
+    if ([descriptor isKindOfClass:MTL4InstanceAccelerationStructureDescriptor.class])
+        prims+=2*((MTL4InstanceAccelerationStructureDescriptor *)descriptor).instanceCount;
+    if ([descriptor isKindOfClass:MTL4IndirectInstanceAccelerationStructureDescriptor.class])
+        prims+=2*((MTL4IndirectInstanceAccelerationStructureDescriptor *)descriptor).maxInstanceCount;
     const NSUInteger asBytes = std::max<NSUInteger>(4096u, ((prims * 192u) + 255u) & ~(NSUInteger)255u);
     return MTLAccelerationStructureSizes{asBytes, asBytes, asBytes / 2u};
 }

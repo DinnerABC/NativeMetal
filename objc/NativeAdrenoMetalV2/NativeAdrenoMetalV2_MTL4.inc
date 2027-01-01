@@ -11,64 +11,6 @@
 #include <time.h>
 #include <unordered_map>
 
-// A weak load promotes atomically with respect to dealloc. The numeric
-// identity is only for unregister (weak references may already be zero).
-struct NMWeakRIDRegistry {
-    struct Key {
-        uintptr_t device;
-        uint64_t rid;
-        bool operator==(const Key &k) const { return device == k.device && rid == k.rid; }
-    };
-    struct Hash {
-        size_t operator()(Key k) const { return (k.device >> 4) ^ k.rid; }
-    };
-    struct Entry { __weak id object; uintptr_t identity; };
-    NMV2Lock lock{};
-    std::unordered_map<Key, Entry, Hash> entries;
-    std::unordered_map<uintptr_t, Key> owners;
-    std::atomic<uint64_t> epoch{1};
-
-    void bind(uint64_t rid, id object) {
-        if (!rid || !object) return;
-        id dev = [object device];
-        if (!dev) return;
-        Key key{(uintptr_t)(__bridge void *)dev, rid};
-        uintptr_t owner = (uintptr_t)(__bridge void *)object;
-        NMV2_LOCK_RAW(lock) {
-            auto old = owners.find(owner);
-            if (old != owners.end()) {
-                if (old->second == key) return;
-                entries.erase(old->second);
-            }
-            auto &entry = entries[key];
-            owners.erase(entry.identity);
-            entry.identity = owner;
-            entry.object = object;
-            owners[owner] = key;
-            epoch.fetch_add(1, std::memory_order_release);
-        }
-    }
-    void remove(__unsafe_unretained id object) {
-        uintptr_t owner = (uintptr_t)(__bridge void *)object;
-        NMV2_LOCK_RAW(lock) {
-            auto it = owners.find(owner);
-            if (it == owners.end()) return;
-            entries.erase(it->second);
-            owners.erase(it);
-            epoch.fetch_add(1, std::memory_order_release);
-        }
-    }
-    id lookup(uint64_t rid, id dev) {
-        if (!rid || !dev) return nil;
-        id result = nil;
-        NMV2_LOCK_RAW(lock) {
-            auto it = entries.find({(uintptr_t)(__bridge void *)dev, rid});
-            if (it != entries.end()) result = it->second.object;
-        }
-        return [result device] == dev ? result : nil;
-    }
-};
-
 static auto &nmTextures = *new NMWeakRIDRegistry;
 static auto &nmSamplers = *new NMWeakRIDRegistry;
 static auto &nmTensors = *new NMWeakRIDRegistry;
@@ -2992,17 +2934,112 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 // Translate MTL4 address ranges before invoking the shared CPU BVH builder.
 // Validate the entire indexed extent before reading any vertex.
 static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStructureDescriptor *desc) {
-    if (![desc isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class])
-        return nm_rt_build_as_from_descriptor(dst,desc);
-    if (nm_rt_compute_sizes(desc).accelerationStructureSize > dst->_storage.length) return false;
+    auto bytes=nm_rt_compute_sizes(desc).accelerationStructureSize;
+    if (!bytes || bytes>dst->_storage.length) return false;
     auto st=nm_v2_state(dst.device);
     auto resolve=[&](MTL4BufferRange range, NSUInteger &offset) -> NMV2Buffer * {
         auto b=nm_v2_mtl4_lookup_buf_va(st,range.bufferAddress,&offset);
         if (!b || offset>b.length || range.length>b.length-offset) return nil;
         return b;
     };
+    auto fits=[](MTL4BufferRange r, NSUInteger n, NSUInteger stride, NSUInteger width) {
+        return n && stride>=width && r.length>=width && n-1<=(r.length-width)/stride;
+    };
+    if ([desc isKindOfClass:MTL4InstanceAccelerationStructureDescriptor.class] ||
+        [desc isKindOfClass:MTL4IndirectInstanceAccelerationStructureDescriptor.class]) {
+        using Entry=MTLIndirectAccelerationStructureInstanceDescriptor;
+        MTL4BufferRange range;
+        NSUInteger count, stride, off=0;
+        if ([desc isKindOfClass:MTL4IndirectInstanceAccelerationStructureDescriptor.class]) {
+            auto g=(MTL4IndirectInstanceAccelerationStructureDescriptor *)desc;
+            if (g.instanceDescriptorType!=MTLAccelerationStructureInstanceDescriptorTypeIndirect) return false;
+            auto b=resolve(g.instanceCountBuffer,off);
+            if (!b.contents || g.instanceCountBuffer.length<4) return false;
+            uint32_t n; memcpy(&n,(char *)b.contents+off,4);
+            if (n>g.maxInstanceCount) return false;
+            count=n; stride=g.instanceDescriptorStride; range=g.instanceDescriptorBuffer;
+        } else {
+            auto g=(MTL4InstanceAccelerationStructureDescriptor *)desc;
+            if (g.instanceDescriptorType!=MTLAccelerationStructureInstanceDescriptorTypeIndirect) return false;
+            count=g.instanceCount; stride=g.instanceDescriptorStride; range=g.instanceDescriptorBuffer;
+        }
+        if (!stride) stride=sizeof(Entry);
+        auto src=resolve(range,off);
+        if (!src.contents || !fits(range,count,stride,sizeof(Entry)) || count>UINT32_MAX) return false;
+        auto refs=[NSMutableArray new];
+        using Converted=MTLAccelerationStructureInstanceDescriptor;
+        auto buf=[dst.device newBufferWithLength:count*sizeof(Converted) options:MTLResourceStorageModeShared];
+        if (!buf.contents) return false;
+        for (NSUInteger i=0;i<count;i++) {
+            Entry e; memcpy(&e,(char *)src.contents+off+i*stride,sizeof(e));
+            NMV2AccelerationStructure *obj=nmAccelerationIDs.lookup(e.accelerationStructureID._impl,dst.device);
+            if (!obj || obj==dst || obj->_isTlas || e.userID) return false;
+            [refs addObject:obj];
+            auto &v=((Converted *)buf.contents)[i];
+            v.transformationMatrix=e.transformationMatrix; v.options=e.options; v.mask=e.mask;
+            v.intersectionFunctionTableOffset=e.intersectionFunctionTableOffset; v.accelerationStructureIndex=i;
+        }
+        auto t=[MTLInstanceAccelerationStructureDescriptor descriptor];
+        t.instanceDescriptorBuffer=buf; t.instanceDescriptorStride=sizeof(Converted);
+        t.instanceCount=count; t.instancedAccelerationStructures=refs;
+        return nm_rt_build_as_from_descriptor(dst,t);
+    }
+    if (![desc isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class])
+        return nm_rt_build_as_from_descriptor(dst,desc);
+    auto pd=(MTL4PrimitiveAccelerationStructureDescriptor *)desc;
     auto geoms=[NSMutableArray new];
-    for (id raw in ((MTL4PrimitiveAccelerationStructureDescriptor *)desc).geometryDescriptors) {
+    for (id raw in pd.geometryDescriptors) {
+        NSUInteger off=0;
+        if ([raw isKindOfClass:MTL4AccelerationStructureBoundingBoxGeometryDescriptor.class]) {
+            auto g=(MTL4AccelerationStructureBoundingBoxGeometryDescriptor *)raw;
+            auto t=[MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
+            t.boundingBoxBuffer=resolve(g.boundingBoxBuffer,off); t.boundingBoxBufferOffset=off;
+            t.boundingBoxStride=g.boundingBoxStride ?: 24; t.boundingBoxCount=g.boundingBoxCount;
+            if (!t.boundingBoxBuffer || !fits(g.boundingBoxBuffer,t.boundingBoxCount,t.boundingBoxStride,24)) return false;
+            t.intersectionFunctionTableOffset=g.intersectionFunctionTableOffset; t.opaque=g.opaque;
+            [geoms addObject:t]; continue;
+        }
+        if ([raw isKindOfClass:MTL4AccelerationStructureCurveGeometryDescriptor.class]) {
+            auto g=(MTL4AccelerationStructureCurveGeometryDescriptor *)raw;
+            auto t=[MTLAccelerationStructureCurveGeometryDescriptor descriptor];
+            t.controlPointBuffer=resolve(g.controlPointBuffer,off); t.controlPointBufferOffset=off;
+            t.radiusBuffer=resolve(g.radiusBuffer,off); t.radiusBufferOffset=off;
+            t.indexBuffer=resolve(g.indexBuffer,off); t.indexBufferOffset=off;
+            t.controlPointStride=g.controlPointStride ?: 12; t.radiusStride=g.radiusStride ?: 4;
+            t.controlPointCount=g.controlPointCount; t.indexType=g.indexType;
+            t.segmentControlPointCount=g.segmentControlPointCount; t.segmentCount=g.segmentCount;
+            t.curveBasis=g.curveBasis; t.curveType=g.curveType; t.curveEndCaps=g.curveEndCaps; t.opaque=g.opaque;
+            NSUInteger width=g.indexType==MTLIndexTypeUInt32 ? 4 : 2;
+            if (!t.controlPointBuffer.contents || !t.radiusBuffer.contents || !t.indexBuffer.contents ||
+                g.controlPointFormat!=MTLAttributeFormatFloat3 || g.radiusFormat!=MTLAttributeFormatFloat ||
+                !fits(g.controlPointBuffer,t.controlPointCount,t.controlPointStride,12) ||
+                !fits(g.radiusBuffer,t.controlPointCount,t.radiusStride,4) ||
+                !fits(g.indexBuffer,t.segmentCount,width,width) || off%width ||
+                t.segmentControlPointCount<2 || t.segmentControlPointCount>4 ||
+                t.controlPointCount<t.segmentControlPointCount) return false;
+            for (NSUInteger i=0;i<t.segmentCount;i++)
+                if (nm_rt_read_index((const uint8_t *)t.indexBuffer.contents+off,t.indexType,i)>
+                    t.controlPointCount-t.segmentControlPointCount) return false;
+            [geoms addObject:t]; continue;
+        }
+        if ([raw isKindOfClass:MTL4AccelerationStructureMotionTriangleGeometryDescriptor.class]) {
+            auto g=(MTL4AccelerationStructureMotionTriangleGeometryDescriptor *)raw;
+            auto t=[MTLAccelerationStructureMotionTriangleGeometryDescriptor descriptor];
+            auto ranges=resolve(g.vertexBuffers,off);
+            if (!ranges.contents || g.indexBuffer.bufferAddress || g.vertexFormat!=MTLAttributeFormatFloat3 ||
+                g.vertexBuffers.length/sizeof(MTL4BufferRange)<pd.motionKeyframeCount) return false;
+            t.vertexStride=g.vertexStride ?: 12; t.triangleCount=g.triangleCount;
+            auto frames=[NSMutableArray new];
+            for (NSUInteger i=0;i<pd.motionKeyframeCount;i++) {
+                MTL4BufferRange range;
+                memcpy(&range,(char *)ranges.contents+off+i*sizeof(range),sizeof(range));
+                NSUInteger vo=0;
+                auto k=[MTLMotionKeyframeData new]; k.buffer=resolve(range,vo); k.offset=vo;
+                if (!k.buffer.contents || !fits(range,3*t.triangleCount,t.vertexStride,12)) return false;
+                [frames addObject:k];
+            }
+            t.vertexBuffers=frames; t.opaque=g.opaque; [geoms addObject:t]; continue;
+        }
         if (![raw isKindOfClass:MTL4AccelerationStructureTriangleGeometryDescriptor.class]) return false;
         MTL4AccelerationStructureTriangleGeometryDescriptor *g=raw;
         if (g.transformationMatrixBuffer.bufferAddress || g.primitiveDataBuffer.bufferAddress ||
@@ -3029,6 +3066,9 @@ static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStruc
     }
     auto converted=[MTLPrimitiveAccelerationStructureDescriptor descriptor];
     converted.geometryDescriptors=geoms;
+    converted.motionKeyframeCount=pd.motionKeyframeCount;
+    converted.motionStartTime=pd.motionStartTime; converted.motionEndTime=pd.motionEndTime;
+    converted.motionStartBorderMode=pd.motionStartBorderMode; converted.motionEndBorderMode=pd.motionEndBorderMode;
     return nm_rt_build_as_from_descriptor(dst,converted);
 }
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
@@ -3517,16 +3557,14 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     _parallelPass = nil;
     _parallelFlags = MTL4RenderEncoderOptionNone;
     _hasEncoder = NO;
-    _underlyingCB = [_backingQueue commandBuffer];
+    if ([options isKindOfClass:MTL4CommandBufferOptions.class] && options.logState) {
+        auto desc=[MTLCommandBufferDescriptor new];
+        desc.logState=options.logState;
+        _underlyingCB=[_backingQueue commandBufferWithDescriptor:desc];
+    } else _underlyingCB = [_backingQueue commandBuffer];
     if (!_allocator || _allocator.device != _device ||
         (options && ![options isKindOfClass:[MTL4CommandBufferOptions class]])) {
         nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid allocator or command buffer options");
-        _ended = YES;
-        return;
-    }
-    // No shader logging transport on A740. Reject explicitly before recording.
-    if (options.logState) {
-        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED, @"Metal 4 shader logState unavailable");
         _ended = YES;
         return;
     }
