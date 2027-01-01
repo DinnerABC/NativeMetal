@@ -79,7 +79,7 @@ if [[ $suite == all || $suite == ml ]]; then
   for mode in auto fused; do run "$mode" ./p9-arm64e "$driver" "$mode-unary"; done
 fi
 if [[ $suite == all || $suite == rt ]]; then
-  run hwrt ./rt-arm64e rt_gpu_parity.metallib result/hw "$driver"
+  run hwrt env NM_A740_LOG_LEAVES=1 ./rt-arm64e rt_gpu_parity.metallib result/hw "$driver"
   run rt env NM_A740_HW_LEAF=0 ./rt-arm64e rt_gpu_parity.metallib result/sheng "$driver"
 fi
 if [[ $suite == all || $suite == regression ]]; then

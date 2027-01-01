@@ -278,7 +278,7 @@ using IftCallback = std::function<bool(const Hit &)>;
 static inline void build_bvh2(const std::vector<Aabb> &primBounds,
                               std::vector<BvhNode> &nodes,
                               std::vector<uint32_t> &order,
-                              Aabb &outRootBounds) {
+                              Aabb &outRootBounds, uint32_t leafLimit=2u) {
     nodes.clear();
     order.resize(primBounds.size());
     std::iota(order.begin(), order.end(), 0u);
@@ -299,7 +299,7 @@ static inline void build_bvh2(const std::vector<Aabb> &primBounds,
         nodes[nodeIdx].minX = box.lo.x; nodes[nodeIdx].minY = box.lo.y; nodes[nodeIdx].minZ = box.lo.z;
         nodes[nodeIdx].maxX = box.hi.x; nodes[nodeIdx].maxY = box.hi.y; nodes[nodeIdx].maxZ = box.hi.z;
 
-        if (count <= 2u) {
+        if (count <= leafLimit) {
             nodes[nodeIdx].leftOrFirst = start;
             nodes[nodeIdx].primCount = count;
             return;
@@ -419,7 +419,7 @@ static inline void eval_curve(const CurvePrim &c, float t, Vec3 &pos, float &rad
 // ---------------------------------------------------------------------------
 // BLAS & TLAS builders
 // ---------------------------------------------------------------------------
-static inline void build_triangle_blas(Blas &blas) {
+static inline void build_triangle_blas(Blas &blas, bool hardware=false) {
     blas.kind = PrimKind::Triangle;
     std::vector<Aabb> bounds(blas.triangles.size());
     for (size_t i = 0; i < blas.triangles.size(); ++i) {
@@ -427,7 +427,7 @@ static inline void build_triangle_blas(Blas &blas) {
         bounds[i].expand(blas.triangles[i].v1);
         bounds[i].expand(blas.triangles[i].v2);
     }
-    build_bvh2(bounds, blas.nodes, blas.primIndices, blas.rootBounds);
+    build_bvh2(bounds, blas.nodes, blas.primIndices, blas.rootBounds, hardware ? 4u : 2u);
 }
 
 static inline void build_motion_triangle_blas(Blas &blas) {

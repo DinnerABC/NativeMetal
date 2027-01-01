@@ -347,12 +347,12 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
             nm::rt::build_motion_triangle_blas(as->_blas);
             nm::rt::serialize_motion_triangle_blas_gpu(as->_blas, gpuBytes);
         } else {
-            nm::rt::build_triangle_blas(as->_blas);
             const char *opt=getenv("NM_A740_HW_LEAF");
             const bool hw=!opt || !strcmp(opt,"1");
+            nm::rt::build_triangle_blas(as->_blas,hw);
             if (hw && (as->_storage.gpuAddress & 63u)) return false;
             nm::rt::serialize_triangle_blas_gpu(as->_blas, gpuBytes, hw);
-            if (hw) fprintf(stderr,"A740 static hardware leaves=%zu\n",as->_blas.primIndices.size());
+            if (hw && getenv("NM_A740_LOG_LEAVES")) fprintf(stderr,"A740 static hardware leaves=%zu\n",as->_blas.primIndices.size());
         }
         // Header word 6 gives the byte offset of a per-geometry IFT index table.
         if (gpuBytes.size() < 64 || gpuBytes.size() > UINT32_MAX - 15) return false;
