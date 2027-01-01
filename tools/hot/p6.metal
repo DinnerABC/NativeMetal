@@ -210,3 +210,14 @@ kernel void forwardRateDynamic(constant rasterization_rate_map_data &data [[buff
     rasterization_rate_map_decoder decoder(data);
     dst[i] = decoder.map_screen_to_physical_coordinates(src[i], i & 1u);
 }
+
+vertex float4 rateTriangle(uint i [[vertex_id]]) {
+    return float4(i==1 ? 3.f : -1.f, i==2 ? 3.f : -1.f, 0.f, 1.f);
+}
+fragment float4 ratePair(float4 pos [[position]],
+                         constant rasterization_rate_map_data &data [[buffer(0)]]) {
+    rasterization_rate_map_decoder decoder(data);
+    uint side = uint(pos.x) / 64u;
+    float2 screen = float2((uint(pos.x)%64u)*29u, uint(pos.y)*29u);
+    return float4(decoder.map_screen_to_physical_coordinates(screen,side), float(side), 1.f);
+}

@@ -44,6 +44,59 @@ int main(int argc,char **argv) {
             auto params=[d newBufferWithLength:map.parameterBufferSizeAndAlign.size options:MTLResourceStorageModeShared];
             CHECK(params);
             [map copyParameterDataToBuffer:params offset:0];
+            if (index==2 && !inverse) {
+                auto pd=[MTLRenderPipelineDescriptor new];
+                pd.vertexFunction=[lib newFunctionWithName:@"rateTriangle"];
+                pd.fragmentFunction=[lib newFunctionWithName:@"ratePair"];
+                pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA32Float;
+                auto raster=[d newRenderPipelineStateWithDescriptor:pd error:&err];
+                if (!raster) NSLog(@"%@",err);
+                CHECK(raster);
+                auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                    width:128 height:32 mipmapped:NO];
+                td.usage=MTLTextureUsageRenderTarget;
+                td.storageMode=MTLStorageModePrivate;
+                auto tex=[d newTextureWithDescriptor:td];
+                auto rb=[d newBufferWithLength:128*32*16 options:MTLResourceStorageModeShared];
+                CHECK(tex && rb.contents);
+                auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture=tex;
+                rp.colorAttachments[0].loadAction=MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+                auto frame=[q commandBuffer];
+                auto e=[frame renderCommandEncoderWithDescriptor:rp];
+                [e setRenderPipelineState:raster];
+                [e setFragmentBuffer:params offset:0 atIndex:0];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [e endEncoding];
+                auto bl=[frame blitCommandEncoder];
+                [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                    sourceSize:MTLSizeMake(128,32,1) toBuffer:rb destinationOffset:0
+                    destinationBytesPerRow:2048 destinationBytesPerImage:rb.length];
+                [bl endEncoding];
+                __block unsigned sequence=0;
+                auto done=dispatch_semaphore_create(0);
+                [frame addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                    sequence=1;
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer>){
+                        sequence=sequence*10+3;
+                        dispatch_semaphore_signal(done);
+                    }];
+                }];
+                [frame addCompletedHandler:^(id<MTLCommandBuffer>){sequence=sequence*10+2;}];
+                [frame commit];
+                CHECK(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
+                CHECK(sequence==123 && frame.status==MTLCommandBufferStatusCompleted);
+                float worst=0;
+                for (unsigned y=0;y<32;y++) for (unsigned x=0;x<128;x++) {
+                    auto got=(float*)rb.contents+4*(128*y+x);
+                    auto ref=[map mapScreenToPhysicalCoordinates:MTLCoordinate2D{float(x%64*29),float(y*29)} forLayer:x/64];
+                    CHECK(std::isfinite(got[0]) && std::isfinite(got[1]) && got[2]==float(x/64) && got[3]==1);
+                    worst=fmaxf(worst,fmaxf(fabsf(got[0]-ref.x),fabsf(got[1]-ref.y)));
+                }
+                printf("fragment dual decoder 4096 pixels max_error=%g callback_order=%u\n",worst,sequence);
+                CHECK(worst<.001f);
+            }
             std::vector<MTLCoordinate2D> points;
             for (int i=-2; i<=(int)size.width*2+2; ++i)
                 points.push_back({i*.5f,(float)size.height-i*.5f});

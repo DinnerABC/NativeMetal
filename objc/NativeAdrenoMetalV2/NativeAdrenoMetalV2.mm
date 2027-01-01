@@ -23903,6 +23903,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                      cacheMetalNaming ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
+                if (nm_v2_log_cache_enabled()) fprintf(stderr,"NM writable AIR hit %.16s\n",cacheKey.hex);
                 sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
             }
         }
