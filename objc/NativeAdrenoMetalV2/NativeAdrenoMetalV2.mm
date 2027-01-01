@@ -49597,7 +49597,7 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
     return sDir;
 }
 
-static NSString *nm_v2_msl_writable_modules_cache_dir(void) {
+[[maybe_unused]] static NSString *nm_v2_msl_writable_modules_cache_dir(void) {
     static NSString *sWritableDir = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
