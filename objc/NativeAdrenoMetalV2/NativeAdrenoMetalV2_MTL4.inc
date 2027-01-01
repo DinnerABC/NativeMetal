@@ -15,22 +15,18 @@
 // Feature toggle & resource-ID reverse lookup tables
 // ---------------------------------------------------------------------------
 
+// Decide once, before any resource IDs are registered. An explicit disable wins.
 static inline BOOL nm_v2_metal4_enabled(void) {
-#if TARGET_OS_OSX
-    static const BOOL sEnabled = []() {
-        const char *dis = getenv("NM_V2_DISABLE_METAL4");
-        if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
-        const char *en = getenv("NM_V2_ENABLE_METAL4");
-        if (en && en[0] != '\0' && en[0] == '0') return NO;
-        return YES;
+    static const BOOL enabled = []() -> BOOL {
+        if (@available(macOS 26.0, iOS 26.0, *)) {
+            const char *disable = getenv("NM_V2_DISABLE_METAL4");
+            if (disable && *disable && *disable != '0') return NO;
+            const char *enable = getenv("NM_V2_ENABLE_METAL4");
+            return enable && strcmp(enable, "1") == 0;
+        }
+        return NO;
     }();
-    return sEnabled;
-#else
-    const char *dis = getenv("NM_V2_DISABLE_METAL4");
-    if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
-    const char *en = getenv("NM_V2_ENABLE_METAL4");
-    return (en && en[0] != '\0' && en[0] != '0') ? YES : NO;
-#endif
+    return enabled;
 }
 
 static os_unfair_lock gNmV2Mtl4RidLock = OS_UNFAIR_LOCK_INIT;
@@ -899,8 +895,32 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
     if (stages & MTLRenderStageTile) _tt = t;
 }
 
+static inline void nm_v2_mtl4_report_cb_error(id cbObj, int32_t code, NSString *message) {
+    if ([cbObj isKindOfClass:[NMV2CommandBuffer class]]) {
+        NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+        BOOL loggedByMakeError = NO;
+        NMV2_LOCK(cb) {
+            if (!cb->_error) {
+                cb->_error = nm_make_error(code, message);
+                loggedByMakeError = YES;
+            }
+        }
+        if (loggedByMakeError) return;
+    }
+    nm_v2_oslog_err("[NM-V2 MTL4] unsupported: %s", message.UTF8String ?: "(null)");
+}
+
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
-    (void)mapping;
+    if (!mapping) return;
+    for (NSUInteger i = 0; i < 8; ++i) {
+        if ([mapping getPhysicalIndexForLogicalIndex:i] != i) {
+            nm_v2_mtl4_report_cb_error(
+                _rawEnc ? _rawEnc->_cmdBuf : nil,
+                NM_V2_ERR_UNSUPPORTED,
+                @"MTL4 non-identity setColorAttachmentMap: is not implemented");
+            return;
+        }
+    }
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     [_enc setRenderPipelineState:pipelineState];
@@ -920,6 +940,8 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
 }
 - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
     (void)minBound; (void)maxBound;
+    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 setDepthTestMinBound: is not implemented");
 }
 - (void)setScissorRect:(MTLScissorRect)rect { [_enc setScissorRect:rect]; }
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
@@ -955,6 +977,8 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
 }
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     (void)length; (void)index;
+    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 setObjectThreadgroupMemoryLength: is not implemented");
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -1107,19 +1131,27 @@ static inline void nm_v2_mtl4_flush_render_tables(NMV2MTL4RenderCommandEncoder *
  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
    threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     (void)threadgroupsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 drawMeshThreadgroups: is not implemented");
 }
 - (void)drawMeshThreads:(MTLSize)threadsPerGrid
 threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
 threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     (void)threadsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 drawMeshThreads: is not implemented");
 }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                    threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
                      threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     (void)indirectBuffer; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 drawMeshThreadgroupsWithIndirectBuffer: is not implemented");
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
     (void)threadsPerTile;
+    nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : nil, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 dispatchThreadsPerTile: is not implemented");
 }
 
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
@@ -1571,6 +1603,8 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
 
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer {
     (void)indirectBuffer;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 dispatchThreadsWithIndirectBuffer: is not implemented");
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
@@ -1740,6 +1774,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
  destinationDimensions:(MTLTensorExtents *)destinationDimensions {
     (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions;
     (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 copyFromTensor: is not implemented");
 }
 
 - (void)copyFromTensor:(id<MTLTensor>)sourceTensor
@@ -1752,6 +1788,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
       destinationPlane:(MTLTensorPlaneType)destinationPlane {
     (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)sourcePlane;
     (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; (void)destinationPlane;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 copyFromTensor: is not implemented");
 }
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
@@ -1792,11 +1830,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     [[self _ensureBlit] optimizeIndirectCommandBuffer:indirectCommandBuffer withRange:range];
 }
 
-// --- Acceleration Structure stubs (software BVH fallback in nxnative) ---
+// Acceleration structures are outside the frontend subset.
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                      scratchBuffer:(MTL4BufferRange)scratchBuffer {
     (void)accelerationStructure; (void)descriptor; (void)scratchBuffer;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 buildAccelerationStructure: is not implemented");
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
@@ -1804,6 +1844,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                      scratchBuffer:(MTL4BufferRange)scratchBuffer {
     (void)sourceAccelerationStructure; (void)descriptor;
     (void)destinationAccelerationStructure; (void)scratchBuffer;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 refitAccelerationStructure: is not implemented");
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
@@ -1812,18 +1854,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                            options:(MTLAccelerationStructureRefitOptions)options {
     (void)sourceAccelerationStructure; (void)descriptor;
     (void)destinationAccelerationStructure; (void)scratchBuffer; (void)options;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 refitAccelerationStructure: is not implemented");
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
           toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
     (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 copyAccelerationStructure: is not implemented");
 }
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure
                                        toBuffer:(MTL4BufferRange)buffer {
     (void)accelerationStructure; (void)buffer;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 writeCompactedAccelerationStructureSize: is not implemented");
 }
 - (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                     toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
     (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
+    nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
+                               @"MTL4 copyAndCompactAccelerationStructure: is not implemented");
 }
 
 // --- Barriers, fences, timestamps ---
@@ -2569,6 +2619,7 @@ struct NMV2MTL4PendingWait {
                    operations:(const MTL4UpdateSparseTextureMappingOperation *)operations
                         count:(NSUInteger)count {
     (void)texture; (void)heap; (void)operations; (void)count;
+    if (count) NM_V2_NOTE_UNSUPPORTED("sparse mappings");
 }
 
 - (void)copyTextureMappingsFromTexture:(id<MTLTexture>)sourceTexture
@@ -2576,6 +2627,7 @@ struct NMV2MTL4PendingWait {
                             operations:(const MTL4CopySparseTextureMappingOperation *)operations
                                  count:(NSUInteger)count {
     (void)sourceTexture; (void)destinationTexture; (void)operations; (void)count;
+    if (count) NM_V2_NOTE_UNSUPPORTED("sparse mappings");
 }
 
 - (void)updateBufferMappings:(id<MTLBuffer>)buffer
@@ -2583,6 +2635,7 @@ struct NMV2MTL4PendingWait {
                   operations:(const MTL4UpdateSparseBufferMappingOperation *)operations
                        count:(NSUInteger)count {
     (void)buffer; (void)heap; (void)operations; (void)count;
+    if (count) NM_V2_NOTE_UNSUPPORTED("sparse mappings");
 }
 
 - (void)copyBufferMappingsFromBuffer:(id<MTLBuffer>)sourceBuffer
@@ -2590,6 +2643,7 @@ struct NMV2MTL4PendingWait {
                           operations:(const MTL4CopySparseBufferMappingOperation *)operations
                                count:(NSUInteger)count {
     (void)sourceBuffer; (void)destinationBuffer; (void)operations; (void)count;
+    if (count) NM_V2_NOTE_UNSUPPORTED("sparse mappings");
 }
 @end
 

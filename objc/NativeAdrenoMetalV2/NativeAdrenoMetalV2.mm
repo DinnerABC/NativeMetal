@@ -5148,6 +5148,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
 }
 
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+static inline BOOL nm_v2_metal4_enabled(void);
 static std::atomic<uint64_t> gNmV2Mtl4BufEpoch{1ULL};
 static inline void nm_v2_mtl4_bump_buf_epoch(void) {
     gNmV2Mtl4BufEpoch.fetch_add(1ULL, std::memory_order_release);
@@ -5183,7 +5184,7 @@ static inline void nm_v2_mtl4_bump_buf_epoch(void) {
     }
     os_unfair_lock_unlock(&_bufVaMapLock);
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
-    nm_v2_mtl4_bump_buf_epoch();
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_bump_buf_epoch();
 #endif
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -15943,7 +15944,6 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
-static inline BOOL nm_v2_metal4_enabled(void);
 static inline void nm_v2_mtl4_register_tex_rid(uint64_t rid, NMV2Texture *tex);
 static inline void nm_v2_mtl4_unregister_tex_owner(NMV2Texture *tex);
 static inline void nm_v2_mtl4_register_smp_rid(uint64_t rid, NMV2SamplerState *smp);
@@ -17617,7 +17617,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
         rid = fallbackTok ? fallbackTok : _globalTraceObjectID;
     }
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
-    nm_v2_mtl4_register_tex_rid(rid, self);
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_register_tex_rid(rid, self);
 #endif
     return MTLResourceID{rid};
 }
@@ -19923,7 +19923,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 - (void)dealloc {
     NM_CPUPROF_SCOPE(kNmProfDeallocTex);
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
-    nm_v2_mtl4_unregister_tex_owner(self);
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_unregister_tex_owner(self);
 #endif
     if (_tier2TexSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -26516,7 +26516,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     }
     const uint64_t rid = slot ? (uint64_t)slot : _globalTraceObjectID;
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
-    nm_v2_mtl4_register_smp_rid(rid, self);
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_register_smp_rid(rid, self);
 #endif
     return MTLResourceID{rid};
 }
@@ -26526,7 +26526,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
 - (void)dealloc {
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
-    nm_v2_mtl4_unregister_smp_owner(self);
+    if (nm_v2_metal4_enabled()) nm_v2_mtl4_unregister_smp_owner(self);
 #endif
     if (_tier2SmpSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -44812,7 +44812,7 @@ static inline Class nm_v2_device_superclass(void) {
         }
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
         case MTLGPUFamilyMetal4:
-            return nm_v2_metal4_enabled();
+            return NO; // The opt-in frontend only implements a subset of the family.
 #endif
 #if !TARGET_OS_OSX
         // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
