@@ -19,5 +19,5 @@ shasum -a256 /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/
 "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" --headless --user-data-dir="$PWD/profile" --no-first-run --no-default-browser-check --disable-background-networking --disable-sync --dump-dom "file://$PWD/p85-web.html"
 REMOTE
 sed -n 's/.*<pre id="result">\(.*\)<\/pre>.*/\1/p' "$out/dom" >"$out/result.json"
-grep -q "median" "$out/result.json"
+grep -q '"error":0' "$out/result.json"
 cat "$out/result.json"

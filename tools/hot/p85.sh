@@ -40,4 +40,5 @@ shasum -a 256 "$NM_TEST_PLUGIN"
 REMOTE
 scp -q "${opt[@]}" "$host:$dir/result.json" "$host:$dir/report.md" "$out/"
 fi
+bash tools/hot/p85-archive.sh "$out" >"$out/extra.log" 2>&1 || { tail -5 "$out/extra.log"; exit 1; }
 "$py" -B tools/hot/p85-report.py "$root"/inputs/logs/sheng-m70/bench.J3JXYoB8/result.json "$out/result.json" "$mode" | tee "$out/comparison.txt"

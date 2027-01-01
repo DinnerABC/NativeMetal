@@ -9,13 +9,33 @@ function stat(list){
 }
 let layout=[],graphics=[],checksum=0;
 let ext=gl&&gl.getExtension("WEBGL_debug_renderer_info");
+const pixel=new Uint8Array(4);
+if(gl){
+  const program=gl.createProgram();
+  function attach(kind,code){
+    const shader=gl.createShader(kind);
+    gl.shaderSource(shader,"#version 300 es\n"+code);gl.compileShader(shader);
+    if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program,shader);
+  }
+  attach(gl.VERTEX_SHADER,"void main(){vec2 v=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(v*2.-1.,0.,1.);}");
+  attach(gl.FRAGMENT_SHADER,"precision highp float; uniform float red;out vec4 c; void main(){c=vec4(red,0.5,0.25,1.);}");
+  gl.linkProgram(program);
+  if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.redLocation=gl.getUniformLocation(program,"red");
+}
 for(let round=-2;round<7;round++){
  let cpu=trial(()=>{for(let i=0;i<60;i++){
    panel.style.width=600+i%13+"px";checksum+=panel.offsetHeight;
  }});
- let gpu=gl&&trial(()=>{for(let i=0;i<512;i++){
-   gl.clearColor((i%255)/255,0.5,0.2,1);gl.clear(gl.COLOR_BUFFER_BIT);
- }gl.finish()});
+ let gpu=gl&&trial(()=>{for(let i=0;i<256;i++){
+   gl.uniform1f(gl.redLocation,((i+round+3)%256)/255);
+   gl.drawArrays(gl.TRIANGLES,0,3);
+ }
+ gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+ if(Math.abs(pixel[0]-(round+2))>1 || Math.abs(pixel[1]-128)>1 || pixel[3]!=255)throw new Error("readback mismatch");
+ });
  if(round>=0){layout.push(cpu);if(gl)graphics.push(gpu)}
 }
 document.querySelector("#result").textContent=JSON.stringify({browser:navigator.userAgent,
