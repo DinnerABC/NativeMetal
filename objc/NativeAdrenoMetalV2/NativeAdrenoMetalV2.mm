@@ -15362,6 +15362,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 
 @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
 @public
+    id<MTLComputePipelineState> _sparseKernel;
     NMV2CommandBuffer *_cmdBuf;
 }
 @property(copy, nullable) NSString *label;
@@ -16647,8 +16648,64 @@ static NMV2Buffer *nm_sparse_directory(NMV2DeviceState *st) {
 static uint32_t *nm_sparse_flags(NMV2Buffer *b) {
     return (uint32_t *)b->_placementMap.contents + 64 + ((uint32_t)b->_res.gpu_va >> 14);
 }
-static bool nm_page_live(NMV2Buffer *b, NSUInteger offset) {
-    return !b->_placementMap || nm_sparse_flags(b)[offset >> 14] != 0;
+// Both APIs must consult the GPU residency directory after queue waits.
+static void nm_sparse_transfer(id<MTLCommandBuffer> _underlyingCB,
+    id<MTLComputePipelineState> __strong &_sparseTransfer, id<MTLBuffer> src, NSUInteger from,
+    id<MTLBuffer> dst, NSUInteger offset, NSUInteger size, uint32_t pattern) {
+    id<MTLDevice> _device = _underlyingCB.device;
+    auto fail = [&](int32_t code, NSString *message) {
+        auto cb = (NMV2CommandBuffer *)_underlyingCB;
+        NMV2_LOCK(cb) { if (!cb->_error) cb->_error = nm_make_error(code, message); }
+    };
+    if (!size) return;
+    if (!dst || dst.device != _device || offset > dst.length || size > dst.length-offset ||
+        (src && (src.device != _device || from > src.length || size > src.length-from ||
+                 (src == dst && from < offset+size && offset < from+size)))) {
+        fail( NM_V2_ERR_INVALID_ARG, @"Invalid sparse transfer range");
+        return;
+    }
+    if (!_sparseTransfer) {
+        static const char source[] = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void nm4_sparse_transfer(device const uchar *src [[buffer(0)]],
+                                device uchar *dst [[buffer(1)]],
+                                constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p[2]) return;
+    uchar v = uchar(p[3] >> ((i & 3u)*8u));
+    if (p[4]) v = src[p[0]+i];
+    dst[p[1]+i] = v;
+}
+)MSL";
+        NSError *error = nil;
+        auto lib = [_device newLibraryWithSource:@(source) options:nil error:&error];
+        auto fn = [lib newFunctionWithName:@"nm4_sparse_transfer"];
+        if (fn) _sparseTransfer = [_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!_sparseTransfer) {
+            fail( NM_V2_ERR_UNSUPPORTED,
+                                       error.localizedDescription ?: @"Sparse transfer kernel unavailable");
+            return;
+        }
+    }
+    auto ce = [_underlyingCB computeCommandEncoder];
+    if (!ce) {
+        fail( NM_V2_ERR_BACKEND, @"Sparse transfer encoder unavailable");
+        return;
+    }
+    [ce setComputePipelineState:_sparseTransfer];
+    // Align binding offsets and keep the residual byte offsets in constants.
+    for (NSUInteger done=0; done<size;) {
+        const NSUInteger n = std::min<NSUInteger>(size-done, 65535u*128u);
+        const uint32_t params[] = {uint32_t((from+done)&255), uint32_t((offset+done)&255),
+                                   uint32_t(n), pattern, src ? 1u : 0u};
+        if (src) [ce setBuffer:src offset:(from+done)&~NSUInteger(255) atIndex:0];
+        else [ce setBytes:params length:sizeof(params) atIndex:0];
+        [ce setBuffer:dst offset:(offset+done)&~NSUInteger(255) atIndex:1];
+        [ce setBytes:params length:sizeof(params) atIndex:2];
+        [ce dispatchThreadgroups:MTLSizeMake((n+127)/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        done += n;
+    }
+    [ce endEncoding];
 }
 struct NmSparseBindings {
     uint64_t base, directory;
@@ -35835,22 +35892,15 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
         range.length > b->_length - range.location) {
         return;
     }
-    if (b->_placementMap) {
-        NSUInteger first = 16384 - (range.location & 16383);
-        if (range.length > first) {
-            for (NSUInteger pos = range.location; pos < NSMaxRange(range); ) {
-                NSUInteger n = MIN(NSMaxRange(range)-pos, 16384-(pos&16383));
-                if (nm_page_live(b,pos)) [self fillBuffer:b range:NSMakeRange(pos,n) pattern4:pattern4];
-                pos += n;
-            }
-            return;
-        }
-        if (!nm_page_live(b,range.location)) return;
-    }
+
     if (((range.location & 3u) != 0) || ((range.length & 3u) != 0)) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: requires 4-byte aligned range");
         }
+        return;
+    }
+    if (b->_placementMap) {
+        nm_sparse_transfer(_cmdBuf, _sparseKernel, nil, 0, b, range.location, range.length, pattern4);
         return;
     }
     std::vector<NMV2CmdPhysAccess> acc;
@@ -36006,17 +36056,10 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         range.length > b->_length - range.location) {
         return;
     }
+
     if (b->_placementMap) {
-        NSUInteger first = 16384 - (range.location & 16383);
-        if (range.length > first) {
-            for (NSUInteger pos = range.location; pos < NSMaxRange(range); ) {
-                NSUInteger n = MIN(NSMaxRange(range)-pos, 16384-(pos&16383));
-                if (nm_page_live(b,pos)) [self fillBuffer:b range:NSMakeRange(pos,n) value:value];
-                pos += n;
-            }
-            return;
-        }
-        if (!nm_page_live(b,range.location)) return;
+        nm_sparse_transfer(_cmdBuf, _sparseKernel, nil, 0, b, range.location, range.length, uint32_t(value)*0x01010101u);
+        return;
     }
     [_cmdBuf->_retainedObjects addObject:b];
 
@@ -36086,21 +36129,8 @@ static void nm4_copy_validated_buffers(__unsafe_unretained NMV2CommandBuffer *cb
         return;
     }
     if (s->_placementMap || d->_placementMap) {
-        // No physical access or tracking record may straddle an unmapped page.
-        NSUInteger done = 0;
-        while (done < size) {
-            NSUInteger src = sourceOffset + done, dst = destinationOffset + done;
-            NSUInteger n = size - done;
-            if (s->_placementMap) n = MIN(n, 16384 - (src & 16383));
-            if (d->_placementMap) n = MIN(n, 16384 - (dst & 16383));
-            if (nm_page_live(d,dst)) {
-                if (!nm_page_live(s,src)) [self fillBuffer:d range:NSMakeRange(dst,n) value:0];
-                else if (n == size) break;
-                else [self copyFromBuffer:s sourceOffset:src toBuffer:d destinationOffset:dst size:n];
-            }
-            done += n;
-        }
-        if (done == size) return;
+        nm_sparse_transfer(_cmdBuf, _sparseKernel, s, sourceOffset, d, destinationOffset, size, 0);
+        return;
     }
     if ((((uint64_t)sourceOffset | (uint64_t)destinationOffset | (uint64_t)size) & 3ULL) != 0ULL) {
         // v228: Non-overlapping unaligned buffer copies execute directly on Adreno 750 A2D

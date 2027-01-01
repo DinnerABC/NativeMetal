@@ -157,6 +157,22 @@ int main(int argc,char **argv) {
         }
         printf("MTL4 post-encoding sparse remap target=%u 32768 bytes PASS cross=%d\n",target,cross);
     }
+    for (unsigned target : {1u,0u}) {
+        auto legacy=[cq commandBuffer];
+        auto enc=[legacy blitCommandEncoder];
+        [enc fillBuffer:buf range:NSMakeRange(0,2*page) value:0x5a];
+        [enc copyFromBuffer:src sourceOffset:3 toBuffer:buf destinationOffset:page-7 size:19];
+        [enc copyFromBuffer:buf sourceOffset:0 toBuffer:out destinationOffset:0 size:2*page];
+        [enc endEncoding];
+        MTL4UpdateSparseBufferMappingOperation swap[]={
+            {MTLSparseTextureMappingModeUnmap,{1-target,1},0},
+            {MTLSparseTextureMappingModeMap,{target,1},target}};
+        [mapper updateBufferMappings:buf heap:heap operations:swap count:2];
+        CHECK(finish(legacy));
+        for(unsigned i=0;i<2*page;i++)
+            CHECK(((uint8_t*)out.contents)[i]==(i/page!=target?0:i>=page-7 && i<page+12?0x93:0x5a));
+        printf("Classic remap target=%u PASS\n",target);
+    }
     auto readback=[&](){
       auto cb=[cq commandBuffer]; auto enc=[cb blitCommandEncoder];
       [enc copyFromBuffer:buf sourceOffset:0 toBuffer:out destinationOffset:0 size:2*page];

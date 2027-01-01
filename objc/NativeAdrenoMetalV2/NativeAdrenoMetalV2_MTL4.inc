@@ -2801,59 +2801,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                      to:(id<MTLBuffer>)dst offset:(NSUInteger)offset
                    size:(NSUInteger)size value:(uint8_t)value {
     if (_ended || !size) return;
-    if (!dst || dst.device != _device || offset > dst.length || size > dst.length-offset ||
-        (src && (src.device != _device || from > src.length || size > src.length-from ||
-                 (src == dst && from < offset+size && offset < from+size)))) {
-        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid sparse transfer range");
-        return;
-    }
-    if (!_sparseTransfer) {
-        static const char source[] = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-kernel void nm4_sparse_transfer(device const uchar *src [[buffer(0)]],
-                                device uchar *dst [[buffer(1)]],
-                                constant uint4 &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    if (i >= p.z) return;
-    uchar v = uchar(p.w);
-    if (p.w == 256) v = src[p.x+i];
-    dst[p.y+i] = v;
-}
-)MSL";
-        NSError *error = nil;
-        auto lib = [_device newLibraryWithSource:@(source) options:nil error:&error];
-        auto fn = [lib newFunctionWithName:@"nm4_sparse_transfer"];
-        if (fn) _sparseTransfer = [_device newComputePipelineStateWithFunction:fn error:&error];
-        if (!_sparseTransfer) {
-            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED,
-                                       error.localizedDescription ?: @"Sparse transfer kernel unavailable");
-            return;
-        }
-    }
     [_computeEnc endEncoding];
     _computeEnc = nil;
     _rawComputeEnc = nil;
     [_blitEnc endEncoding];
     _blitEnc = nil;
-    auto ce = [_underlyingCB computeCommandEncoder];
-    if (!ce) {
-        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_BACKEND, @"Sparse transfer encoder unavailable");
-        return;
-    }
-    [ce setComputePipelineState:_sparseTransfer];
-    // Align binding offsets and keep the residual byte offsets in constants.
-    for (NSUInteger done=0; done<size;) {
-        const NSUInteger n = std::min<NSUInteger>(size-done, 65535u*128u);
-        const uint32_t params[] = {uint32_t((from+done)&255), uint32_t((offset+done)&255),
-                                   uint32_t(n), src ? 256u : uint32_t(value)};
-        if (src) [ce setBuffer:src offset:(from+done)&~NSUInteger(255) atIndex:0];
-        else [ce setBytes:params length:sizeof(params) atIndex:0];
-        [ce setBuffer:dst offset:(offset+done)&~NSUInteger(255) atIndex:1];
-        [ce setBytes:params length:sizeof(params) atIndex:2];
-        [ce dispatchThreadgroups:MTLSizeMake((n+127)/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-        done += n;
-    }
-    [ce endEncoding];
+    nm_sparse_transfer(_underlyingCB, _sparseTransfer, src, from, dst, offset, size, 0x01010101u*value);
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
