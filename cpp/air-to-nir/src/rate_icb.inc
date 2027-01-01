@@ -1,18 +1,26 @@
 // Up to two layers, two axes per layer. Each axis holds tile count, physical width and
 // 513 logical boundaries in physical order.
 bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
-    uint64_t layer=1;
+    uint64_t layer=0;
     if(a.size()!=3 || !a[0].ssa || !a[1].is_ptr || !a[2].ssa ||
-       !eval_const_u64(a[2].ssa,layer) || layer>1)
+       (eval_const_u64(a[2].ssa,layer) && layer>1))
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported raster layer");
     uint32_t f=0;
     for(unsigned i=0;i<cur_mod_->types.size();++i)
         if(cur_mod_->types[i].kind==TypeKind::Float) f=i;
+    // Header contains the actual layer count. Guard the address before
+    // loading either axis, even for out-of-range per-lane indices.
+    AirVal count{};
+    if (!lower_load(a[1].ptr,f,4,count) || !count.ssa) return false;
+    auto *idxLayer=nir_u2u32(&b_,a[2].ssa);
+    auto *valid=nir_iand(&b_,nir_ult_imm(&b_,idxLayer,2),
+        nir_ult(&b_,idxLayer,nir_f2u32(&b_,count.ssa)));
+    auto *base=nir_imul_imm(&b_,nir_bcsel(&b_,valid,idxLayer,nir_imm_int(&b_,0)),4120);
     nir_def *result[2];
     for(int axis=0;axis<2;++axis) {
         auto read=[&](int word,nir_def *index,nir_def *&v) {
             PointerRef p=a[1].ptr;
-            auto *off=nir_imm_int(&b_,4*(int(layer)*1030+axis*515+word));
+            auto *off=nir_iadd_imm(&b_,base,16+4*(axis*515+word));
             if(index) off=nir_iadd(&b_,off,nir_imul_imm(&b_,index,4));
             p.byte_offset=p.byte_offset?nir_iadd(&b_,p.byte_offset,off):off;
             AirVal val{};
@@ -51,7 +59,7 @@ bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
         auto *frac=nir_fsat(&b_,nir_fdiv(&b_,nir_fsub(&b_,x,lo),nir_fsub(&b_,hi,lo)));
         result[axis]=nir_fadd(&b_,origin,nir_fmul(&b_,frac,len));
     }
-    out.ssa=nir_vec2(&b_,result[0],result[1]);
+    out.ssa=nir_bcsel(&b_,valid,nir_vec2(&b_,result[0],result[1]),nir_imm_vec2(&b_,0,0));
     return true;
 }
 

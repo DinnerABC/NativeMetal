@@ -20,13 +20,14 @@ int main(int argc,char **argv) {
         NSError *err=nil;
         auto lib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"p6.metallib"] error:&err];
         CHECK(lib);
-        for (unsigned index : {0u,1u}) for (bool inverse : {true,false}) {
-        auto ps=[d newComputePipelineStateWithFunction:[lib newFunctionWithName:index?(inverse?@"inverseRateSecond":@"forwardRateSecond"):(inverse?@"inverseRate":@"forwardRate")] error:&err];
+        for (unsigned index : {0u,1u,2u}) for (bool inverse : {true,false}) {
+        auto ps=[d newComputePipelineStateWithFunction:[lib newFunctionWithName:index==2?(inverse?@"inverseRateDynamic":@"forwardRateDynamic"):index?(inverse?@"inverseRateSecond":@"forwardRateSecond"):(inverse?@"inverseRate":@"forwardRate")] error:&err];
         if (!ps) NSLog(@"%@",err);
         CHECK(ps);
         auto q=[d newCommandQueue];
         const float rates[]={.3f,.55f,1.f,.8f,.4f};
         for (unsigned width : {17u,512u,1024u,1920u,8192u,16384u}) {
+            if (index==2 && width!=1920) continue;
             auto layer=[[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(5,5,1)
                                               horizontal:rates vertical:rates];
             auto desc=[MTLRasterizationRateMapDescriptor
@@ -37,8 +38,8 @@ int main(int argc,char **argv) {
                     horizontal:rates2 vertical:rates2] atIndex:1];
             }
             auto map=[d newRasterizationRateMapWithDescriptor:desc];
-            CHECK(map && map.layerCount==index+1);
-            auto size=[map physicalSizeForLayer:index];
+            CHECK(map && map.layerCount==(index?2:1));
+            auto size=[map physicalSizeForLayer:(index?1:0)];
             if (!inverse) size=map.screenSize;
             auto params=[d newBufferWithLength:map.parameterBufferSizeAndAlign.size options:MTLResourceStorageModeShared];
             CHECK(params);
@@ -63,7 +64,8 @@ int main(int argc,char **argv) {
             CHECK(cb.status==MTLCommandBufferStatusCompleted);
             float worst=0;
             for (size_t i=0;i<points.size();++i) {
-                auto ref=inverse?[map mapPhysicalToScreenCoordinates:points[i] forLayer:index]:[map mapScreenToPhysicalCoordinates:points[i] forLayer:index];
+                NSUInteger selected=index==2 ? i%2 : index;
+                auto ref=inverse?[map mapPhysicalToScreenCoordinates:points[i] forLayer:selected]:[map mapScreenToPhysicalCoordinates:points[i] forLayer:selected];
                 auto got=((MTLCoordinate2D*)dst.contents)[i];
                 CHECK(std::isfinite(got.x) && std::isfinite(got.y));
                 worst=fmaxf(worst,fmaxf(fabsf(ref.x-got.x),fabsf(ref.y-got.y)));

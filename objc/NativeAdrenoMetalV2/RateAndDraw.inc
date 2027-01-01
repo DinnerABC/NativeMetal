@@ -75,11 +75,13 @@ static bool nm_partial_encoders_enabled() {
 }
 - (NSUInteger)layerCount { return _count; }
 - (MTLSize)physicalGranularity { return MTLSizeMake(32,32,1); }
-- (MTLSizeAndAlign)parameterBufferSizeAndAlign { return MTLSizeAndAlign{sizeof(_layers[0])*_count,16}; }
+- (MTLSizeAndAlign)parameterBufferSizeAndAlign { return MTLSizeAndAlign{16+sizeof(_layers[0])*_count,16}; }
 - (void)copyParameterDataToBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)offset {
     if(buf.device!=_device || !buf.contents || offset%16 || offset>buf.length ||
-       sizeof(_layers[0])*_count>buf.length-offset) return;
-    memcpy((uint8_t *)buf.contents+offset,_layers,sizeof(_layers[0])*_count);
+       16+sizeof(_layers[0])*_count>buf.length-offset) return;
+    const float header[4] = {float(_count),0,0,0};
+    memcpy((uint8_t *)buf.contents+offset,header,sizeof(header));
+    memcpy((uint8_t *)buf.contents+offset+sizeof(header),_layers,sizeof(_layers[0])*_count);
 }
 - (MTLSize)physicalSizeForLayer:(NSUInteger)i {
     if(i>=_count) return MTLSizeMake(0,0,0);
