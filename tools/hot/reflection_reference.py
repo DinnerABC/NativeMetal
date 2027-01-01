@@ -75,6 +75,32 @@ int main(int argc, char **argv){ @autoreleasepool {
     return 0;
 }}
 '''
+if 'CAPTURE_GBUFFER' in __import__('os').environ:
+    s=s.replace('// The ray-traced reflections.',r"""
+            raw=[_device newBufferWithLength:96*64*16 options:MTLResourceStorageModeShared];
+            
+            if(input) {
+                FILE *f=fopen(input,"rb");
+                if(!f || fread(raw.contents,1,raw.length,f)!=raw.length) exit(20);
+                fclose(f);
+            }
+            id<MTLBlitCommandEncoder> bl=[commandBuffer blitCommandEncoder];
+            for(int i=0;i<2;++i){
+                id<MTLTexture> t=i?_thinGBuffer.directionTexture:_thinGBuffer.positionTexture;
+                if(input) [bl copyFromBuffer:raw sourceOffset:i*49152 sourceBytesPerRow:768 sourceBytesPerImage:49152
+                  sourceSize:MTLSizeMake(96,64,1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                else [bl copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                  sourceSize:MTLSizeMake(96,64,1) toBuffer:raw destinationOffset:i*49152 destinationBytesPerRow:768 destinationBytesPerImage:49152];
+            }
+            [bl endEncoding];
+""").replace('    FILE *f=fopen(getenv("RAY_OUTPUT")',r"""
+    if(!input && getenv("G_OUTPUT")){
+        FILE *g=fopen(getenv("G_OUTPUT"),"wb");
+        if(!g || fwrite(raw.contents,1,raw.length,g)!=raw.length) exit(21);
+        fclose(g);
+    }
+    FILE *f=fopen(getenv("RAY_OUTPUT")""")
+    s=s.replace('MTLRenderPassDescriptor* renderPassDescriptor = [MTLRenderPassDescriptor renderPassDescriptor];','id<MTLBuffer> raw=nil; const char *input=getenv("G_INPUT"); MTLRenderPassDescriptor* renderPassDescriptor = [MTLRenderPassDescriptor renderPassDescriptor];')
 with tempfile.TemporaryDirectory() as t:
     p=Path(t)/'render.m'
     p.write_text(s)
