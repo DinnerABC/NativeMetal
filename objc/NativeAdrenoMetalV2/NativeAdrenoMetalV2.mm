@@ -54261,11 +54261,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     quad = vsFn && vsFn->_hasAirCompiled &&
            (vsFn->_airCompiled.reflection.flags & NM_AIR_REFL_QUAD_INPUT);
     if (quad) {
-        if (vdesc || descriptor.tessellationPartitionMode != MTLTessellationPartitionModeInteger ||
+        BOOL userAttributes = NO;
+        for (NSUInteger i = 0; vdesc && i < 31; ++i)
+            userAttributes |= vdesc.attributes[i].format != MTLVertexFormatInvalid;
+        if (userAttributes || descriptor.tessellationControlPointIndexType != MTLTessellationControlPointIndexTypeNone ||
+            descriptor.tessellationPartitionMode != MTLTessellationPartitionModeInteger ||
             descriptor.tessellationFactorFormat != MTLTessellationFactorFormatHalf ||
             !descriptor.maxTessellationFactor || descriptor.maxTessellationFactor > 64 ||
             (descriptor.tessellationFactorStepFunction != MTLTessellationFactorStepFunctionConstant &&
-             descriptor.tessellationFactorStepFunction != MTLTessellationFactorStepFunctionPerPatch)) return nil;
+             descriptor.tessellationFactorStepFunction != MTLTessellationFactorStepFunctionPerPatch)) {
+            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported patch layout or partition mode");
+            return nil;
+        }
         vdesc = [MTLVertexDescriptor new];
         vdesc.attributes[0].format = MTLVertexFormatFloat2;
         vdesc.attributes[1].format = MTLVertexFormatUInt;
