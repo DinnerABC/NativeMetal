@@ -15136,6 +15136,9 @@ static bool nm_breadcrumb_enabled() {
     NSError *_error;
     NSMutableDictionary *_userDictionary;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
+    // Keep the common one-handler case inline. Any overflow belongs to
+    // the same batch and must precede reentrant additions to the next batch.
+    MTLCommandBufferHandler _firstCompletedHandler;
     std::vector<MTLCommandBufferHandler> _completedHandlers;
     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
@@ -29285,8 +29288,11 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
         NMV2ThreadPtrScope cbScope(&tNMV2ActiveCompletedCB, (__bridge const void *)self);
         for (;;) {
             std::vector<MTLCommandBufferHandler> batch;
+            MTLCommandBufferHandler first = nil;
             NMV2_LOCK(self) {
-                if (!_completedHandlers.empty()) {
+                if (_firstCompletedHandler) {
+                    first = _firstCompletedHandler;
+                    _firstCompletedHandler = nil;
                     batch.swap(_completedHandlers);
                 } else {
                     _compHandlersSealed = YES;
@@ -29294,6 +29300,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
                     break;
                 }
             }
+            first(self);
             for (const auto &h : batch) {
                 h(self);
             }
@@ -29310,7 +29317,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     BOOL emptyFastPath = NO;
     BOOL shouldLaunch = NO;
     NMV2_LOCK(self) {
-        if (_completedHandlers.empty()) {
+        if (!_firstCompletedHandler) {
             _compHandlersSealed = YES;
             emptyFastPath = YES;
         } else if (!_compDrainerActive) {
@@ -29390,10 +29397,8 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     BOOL launchDrainer = NO;
     dispatch_queue_t cbQ = nil;
     NMV2_LOCK(self) {
-        if (_completedHandlers.capacity() == 0) {
-            _completedHandlers.reserve(16);
-        }
-        _completedHandlers.push_back(std::move(copied));
+        if (!_firstCompletedHandler) _firstCompletedHandler = copied;
+        else _completedHandlers.push_back(std::move(copied));
         if (_compHandlersSealed && !_compDrainerActive) {
             _compDrainerActive = YES;
             launchDrainer = YES;
@@ -32035,7 +32040,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
                 NMV2_LOCK(self) {
                     canDirectWait =
-                        (_completedHandlers.empty() &&
+                        (!_firstCompletedHandler &&
                          _scheduledHandlers.count == 0 &&
                          _pendingEventSignals.count == 0 &&
                          _presentedDrawables.count == 0 &&
