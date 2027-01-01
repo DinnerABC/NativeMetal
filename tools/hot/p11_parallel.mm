@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
         id<MTLDepthStencilState> ds=nil;
         if (overlap) {
             td.storageMode=MTLStorageModeMemoryless;
-            td.pixelFormat=depth ? MTLPixelFormatDepth32Float : MTLPixelFormatStencil8;
+            td.pixelFormat=depth && stencil ? MTLPixelFormatDepth32Float_Stencil8 : depth ? MTLPixelFormatDepth32Float : MTLPixelFormatStencil8;
             auto transient=[d newTextureWithDescriptor:td];
             REQUIRE(transient && transient.storageMode==MTLStorageModeMemoryless);
             [rs addAllocation:transient];
@@ -100,7 +100,8 @@ int main(int argc, char **argv) {
                 rp.depthAttachment.storeAction=MTLStoreActionDontCare;
                 state.depthCompareFunction=MTLCompareFunctionLess;
                 state.depthWriteEnabled=YES;
-            } else {
+            }
+            if (stencil) {
                 rp.stencilAttachment.texture=transient;
                 rp.stencilAttachment.loadAction=MTLLoadActionClear;
                 rp.stencilAttachment.clearStencil=0;
@@ -129,6 +130,13 @@ int main(int argc, char **argv) {
             [tables[i] setAddress:vb.gpuAddress atIndex:0];
             [tables[i] setAddress:size.gpuAddress atIndex:1];
         }
+        const uint16_t indices[]={0,1,2};
+        id<MTLBuffer> ib=nil;
+        if (layered && getenv("NM_P55_INDEXED")) {
+            ib=[d newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+            REQUIRE(ib);
+            [rs addAllocation:ib];
+        }
         [rs commit];
         [q addResidencySet:rs];
         NSData *reference = nil;
@@ -152,7 +160,9 @@ int main(int argc, char **argv) {
                 }
                 for (int j=0; j<3; j++) if (count==1 || j==i) {
                     [enc setArgumentTable:tables[j] atStages:MTLRenderStageVertex];
-                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    if (ib) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+                        indexType:MTLIndexTypeUInt16 indexBuffer:ib.gpuAddress indexBufferLength:ib.length];
+                    else [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 }
                 [enc endEncoding];
                 [cb endCommandBuffer];

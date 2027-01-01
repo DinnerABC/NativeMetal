@@ -3548,7 +3548,10 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
                 if (!color && (a.texture.sampleCount != 1 || a.resolveTexture ||
                     a.storeAction != MTLStoreActionDontCare ||
                     (a.texture.pixelFormat != MTLPixelFormatDepth32Float &&
-                     a.texture.pixelFormat != MTLPixelFormatStencil8))) return false;
+                     a.texture.pixelFormat != MTLPixelFormatStencil8 &&
+                     !(a.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                       _reusedRpd.depthAttachment.texture == a.texture &&
+                       _reusedRpd.stencilAttachment.texture == a.texture)))) return false;
                 if (![a.texture isKindOfClass:NMV2Texture.class] ||
                     a.loadAction == MTLLoadActionLoad ||
                     (a.storeAction != MTLStoreActionDontCare &&
