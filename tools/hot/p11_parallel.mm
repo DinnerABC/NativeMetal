@@ -17,7 +17,9 @@ int main(int argc, char **argv) {
         vs.library = fs.library = lib;
         vs.name = @"vertexShader";
         fs.name = @"fragmentShader";
+        bool msaa = getenv("NM_P20_MSAA") != nullptr;
         auto desc = [MTL4RenderPipelineDescriptor new];
+        desc.rasterSampleCount = msaa ? 4 : 1;
         desc.vertexFunctionDescriptor = vs;
         desc.fragmentFunctionDescriptor = fs;
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -36,6 +38,16 @@ int main(int argc, char **argv) {
         auto size = [d newBufferWithLength:256 options:MTLResourceStorageModeShared];
         REQUIRE(tex && size && rs);
         *(simd_uint2 *)size.contents = {256,256};
+        if (msaa) {
+            td.textureType = MTLTextureType2DMultisample;
+            td.sampleCount = 4;
+            auto samples = [d newTextureWithDescriptor:td];
+            REQUIRE(samples);
+            [rs addAllocation:samples];
+            rp.colorAttachments[0].texture = samples;
+            rp.colorAttachments[0].resolveTexture = tex;
+            rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        }
         [rs addAllocation:tex];
         [rs addAllocation:size];
         auto ad = [MTL4ArgumentTableDescriptor new];

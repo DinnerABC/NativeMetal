@@ -3574,7 +3574,9 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         _parallelFlags = options;
         _parallelPass = [_reusedRpd copy];
         auto prepare = [&](MTLRenderPassAttachmentDescriptor *a) {
-            if (!a.texture) return true;
+            if (!a.texture) return !a.resolveTexture;
+            if (a.resolveTexture && (a.texture.sampleCount <= 1 ||
+                a.resolveTexture.sampleCount != 1 || a.resolveTexture.device != a.texture.device)) return false;
             if (a.texture.storageMode == MTLStorageModeMemoryless) return false;
             if (resume) a.loadAction = MTLLoadActionLoad;
             if (suspend) {
@@ -3893,7 +3895,7 @@ struct NMV2MTL4PendingWait {
 
 static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b) {
     auto same = [](MTLRenderPassAttachmentDescriptor *x, MTLRenderPassAttachmentDescriptor *y) {
-        if (!x.texture && !y.texture) return true;
+        if (!x.texture && !y.texture) return !x.resolveTexture && !y.resolveTexture;
         return x.texture == y.texture && x.slice == y.slice && x.level == y.level &&
             x.depthPlane == y.depthPlane && x.resolveTexture == y.resolveTexture &&
             x.resolveSlice == y.resolveSlice && x.resolveLevel == y.resolveLevel &&
