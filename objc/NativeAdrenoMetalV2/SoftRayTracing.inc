@@ -419,6 +419,14 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
 
 static MTLAccelerationStructureSizes nm_rt_compute_sizes(MTLAccelerationStructureDescriptor *descriptor) {
     NSUInteger prims = 16u;
+    if ([descriptor isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class]) {
+        for (id g in ((MTL4PrimitiveAccelerationStructureDescriptor *)descriptor).geometryDescriptors) {
+            if (![g isKindOfClass:MTL4AccelerationStructureTriangleGeometryDescriptor.class]) return {};
+            auto count=((MTL4AccelerationStructureTriangleGeometryDescriptor *)g).triangleCount;
+            if (count > (NSUIntegerMax-255)/192-prims) return {};
+            prims+=count;
+        }
+    }
     if ([descriptor isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
         auto *pd = (MTLPrimitiveAccelerationStructureDescriptor *)descriptor;
         for (MTLAccelerationStructureGeometryDescriptor *gd in pd.geometryDescriptors) {

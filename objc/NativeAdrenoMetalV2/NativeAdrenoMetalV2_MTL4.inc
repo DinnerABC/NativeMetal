@@ -2986,7 +2986,48 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     (void)nm4_icb(_underlyingCB, indirectCommandBuffer, range);
 }
 
-// --- Acceleration Structure operations: backed by SoftRayTracing.inc when NM_V2_TEST_RAYTRACING=1 ---
+// Translate MTL4 address ranges before invoking the shared CPU BVH builder.
+// Validate the entire indexed extent before reading any vertex.
+static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStructureDescriptor *desc) {
+    if (![desc isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class])
+        return nm_rt_build_as_from_descriptor(dst,desc);
+    if (nm_rt_compute_sizes(desc).accelerationStructureSize > dst->_storage.length) return false;
+    auto st=nm_v2_state(dst.device);
+    auto resolve=[&](MTL4BufferRange range, NSUInteger &offset) -> NMV2Buffer * {
+        auto b=nm_v2_mtl4_lookup_buf_va(st,range.bufferAddress,&offset);
+        if (!b || offset>b.length || range.length>b.length-offset) return nil;
+        return b;
+    };
+    auto geoms=[NSMutableArray new];
+    for (id raw in ((MTL4PrimitiveAccelerationStructureDescriptor *)desc).geometryDescriptors) {
+        if (![raw isKindOfClass:MTL4AccelerationStructureTriangleGeometryDescriptor.class]) return false;
+        MTL4AccelerationStructureTriangleGeometryDescriptor *g=raw;
+        if (g.transformationMatrixBuffer.bufferAddress || g.primitiveDataBuffer.bufferAddress ||
+            g.vertexFormat!=MTLAttributeFormatFloat3 || g.triangleCount>UINT32_MAX/3) return false;
+        auto t=[MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        NSUInteger vo=0, io=0, stride=g.vertexStride ?: 12;
+        t.vertexBuffer=resolve(g.vertexBuffer,vo);
+        if (stride<12 || stride%4 || vo%4 || !t.vertexBuffer || !nm_rt_mapping(t.vertexBuffer) ||
+            g.vertexBuffer.length<12) return false;
+        t.vertexBufferOffset=vo; t.vertexStride=stride; t.triangleCount=g.triangleCount;
+        t.opaque=g.opaque; t.intersectionFunctionTableOffset=g.intersectionFunctionTableOffset;
+        auto last=(g.vertexBuffer.length-12)/stride;
+        if (g.indexBuffer.bufferAddress) {
+            t.indexBuffer=resolve(g.indexBuffer,io);
+            t.indexType=g.indexType; t.indexBufferOffset=io;
+            NSUInteger bytes=g.indexType==MTLIndexTypeUInt16 ? 2 : 4;
+            if (!t.indexBuffer || io%bytes || g.triangleCount>g.indexBuffer.length/(3*bytes)) return false;
+            auto data=(const uint8_t *)nm_rt_mapping(t.indexBuffer);
+            if (!data) return false;
+            for (NSUInteger i=0;i<g.triangleCount*3;i++)
+                if (nm_rt_read_index(data+io,g.indexType,i)>last) return false;
+        } else if (g.triangleCount*3>last+1) return false;
+        [geoms addObject:t];
+    }
+    auto converted=[MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    converted.geometryDescriptors=geoms;
+    return nm_rt_build_as_from_descriptor(dst,converted);
+}
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                      scratchBuffer:(MTL4BufferRange)scratchBuffer {
@@ -3000,8 +3041,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported MTL4 acceleration structure or descriptor"];
         return;
     }
-    nm_rt_build_as_from_descriptor((NMV2AccelerationStructure *)accelerationStructure,
-                                   (MTLAccelerationStructureDescriptor *)(id)descriptor);
+    if (!nm_build_m4_as((NMV2AccelerationStructure *)accelerationStructure, descriptor))
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Invalid acceleration structure geometry or range"];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
@@ -3031,8 +3072,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     // Software refit performs a full rebuild.
-    nm_rt_build_as_from_descriptor((NMV2AccelerationStructure *)target,
-                                   (MTLAccelerationStructureDescriptor *)(id)descriptor);
+    if (!nm_build_m4_as((NMV2AccelerationStructure *)target, descriptor))
+        [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Invalid refit geometry or range"];
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
           toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
