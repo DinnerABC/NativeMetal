@@ -35,7 +35,7 @@ export NM_TEST_PLUGIN="$PWD/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdreno
 sysctl -n kern.bootsessionuuid
 codesign --verify --strict "$NM_TEST_PLUGIN"
 shasum -a 256 "$NM_TEST_PLUGIN"
-./bench70 ai-run --ai-stdout --quick --only probe,bench,visual --scenes 2,9 --ids tile_imageblock,tile_pipeline,gpu_driven_render,rt_dynamic_bvh_65k,simd_shuffle_ballot,io_command_queue,bvh_inline_ray,unified_bvh_and_trace,object_mesh_pipeline,geometry_mesh_shader,intersection_func_table,compute_simd_matmul --out "$PWD/result.json" >report.md
+./bench70 ai-run --ai-stdout --quick --only probe,bench,visual --scenes 2,9 --ids texture_view_pool,tile_imageblock,tile_pipeline,gpu_driven_render,rt_dynamic_bvh_65k,simd_shuffle_ballot,io_command_queue,bvh_inline_ray,unified_bvh_and_trace,object_mesh_pipeline,geometry_mesh_shader,intersection_func_table,compute_simd_matmul --out "$PWD/result.json" >report.md
 REMOTE
 scp -q "${opt[@]}" "$host:$dir/result.json" "$host:$dir/report.md" "$out/"
 fi

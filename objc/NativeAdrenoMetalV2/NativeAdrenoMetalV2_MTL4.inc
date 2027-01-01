@@ -5437,7 +5437,24 @@ static void nm_mesh_or_tile_dispatch(NMV2RenderCommandEncoder *e, MTLSize grid, 
 // NMV2Device Metal 4 factory category
 // ---------------------------------------------------------------------------
 
+#include "TextureViewPool.inc"
+
 @implementation NMV2DeviceMethods (NMV2Metal4)
+
+- (id<MTLTextureViewPool>)newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)d
+                                                     error:(NSError **)error {
+    if (!nm_v2_metal4_enabled() || !d.resourceViewCount) {
+        if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected a non-empty texture view pool");
+        return nil;
+    }
+    NMTextureViewPool *pool=[NMTextureViewPool new];
+    pool.device=(id<MTLDevice>)self;
+    pool.resourceViewCount=d.resourceViewCount;
+    pool.label=d.label;
+    pool->_slots=[NSMutableDictionary new];
+    return pool;
+}
+
 
 - (id<MTLCommandQueue>)_nmv2SharedMtl4BackingQueue {
     static os_unfair_lock sQueueLock = OS_UNFAIR_LOCK_INIT;
