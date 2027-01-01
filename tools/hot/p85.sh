@@ -24,6 +24,7 @@ echo "$dir" >"$out/mb.remote"
 if [[ $mode == installed ]]; then
   METALBENCH_SSH_HOST=$host METALBENCH_SSH_KEY=$root/inputs/installation/ssh-dev/id_ed25519 METALBENCH_REMOTE_BIN=/Applications/MetalBench.app/Contents/MacOS/metalbench bash "$mb/ai_ssh_bench.sh" --quick --out "$dir/result.json" >"$out/report.md" 2>"$out/bench.log"
   scp -q "${opt[@]}" "$host:$dir/result.json" "$out/"
+  bash tools/hot/p85-web.sh >"$out/web.log" 2>&1 || echo "Edge control unavailable, see web.log"
 else
   bash tools/hot/p70-cli.sh "$out/cli" >"$out/cli.log" 2>&1
 scp -qr "${opt[@]}" "$out/cli/bench70" "$out/NativeAdrenoMetal.bundle" "$host:$dir/"

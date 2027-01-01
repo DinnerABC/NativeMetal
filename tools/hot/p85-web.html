@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><title>Local render timing</title>
+<body><div id="layout"></div><pre id="result"></pre><script>
+const panel=document.getElementById("layout"),gl=document.createElement("canvas").getContext("webgl2");
+for(let i=0;i<256;i++)panel.appendChild(document.createElement("span")).textContent="Test "+i+" ";
+function trial(fn){const start=performance.now();fn();return performance.now()-start}
+function stat(list){
+ list.sort((a,b)=>a-b);
+ return {ms:list,median:list[3],spanPct:list[3]?(list[6]-list[0])*100/list[3]:null}
+}
+let layout=[],graphics=[],checksum=0;
+let ext=gl&&gl.getExtension("WEBGL_debug_renderer_info");
+for(let round=-2;round<7;round++){
+ let cpu=trial(()=>{for(let i=0;i<60;i++){
+   panel.style.width=600+i%13+"px";checksum+=panel.offsetHeight;
+ }});
+ let gpu=gl&&trial(()=>{for(let i=0;i<512;i++){
+   gl.clearColor((i%255)/255,0.5,0.2,1);gl.clear(gl.COLOR_BUFFER_BIT);
+ }gl.finish()});
+ if(round>=0){layout.push(cpu);if(gl)graphics.push(gpu)}
+}
+document.querySelector("#result").textContent=JSON.stringify({browser:navigator.userAgent,
+renderer:ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):null,layout:stat(layout),
+webgl:gl?stat(graphics):null,error:gl?gl.getError():null,checksum});
+</script>
