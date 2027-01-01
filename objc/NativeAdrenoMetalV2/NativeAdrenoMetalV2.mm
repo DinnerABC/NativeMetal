@@ -35871,7 +35871,11 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     return out;
 }
 
+static void nm_classic_sample(id,id,NSUInteger);
 @implementation NMV2BlitCommandEncoder
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)i withBarrier:(BOOL)barrier {
+    if (!_ended && _cmdBuf) nm_classic_sample(_cmdBuf,sampleBuffer,i);
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBlitCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
@@ -46775,8 +46779,7 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
     return (primitiveType <= MTLPrimitiveTypeTriangleStrip);
 }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
-    (void)samplingPoint;
-    return NO;
+    return samplingPoint==MTLCounterSamplingPointAtBlitBoundary;
 }
 - (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)desc {
     if(!nm_partial_encoders_enabled()) return nil;

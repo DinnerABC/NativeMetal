@@ -5449,7 +5449,47 @@ static void nm_mesh_or_tile_dispatch(NMV2RenderCommandEncoder *e, MTLSize grid, 
 
 #include "TextureViewPool.inc"
 
+@interface NMTimestampCounter:NSObject<MTLCounter>
+@end
+@implementation NMTimestampCounter
+- (NSString *)name { return MTLCommonCounterTimestamp; }
+@end
+@interface NMTimestampSet:NSObject<MTLCounterSet>
+@end
+@implementation NMTimestampSet
+- (NSString *)name { return MTLCommonCounterSetTimestamp; }
+- (NSArray *)counters { return @[[NMTimestampCounter new]]; }
+@end
+@interface NMTimestampSamples:NSObject<MTLCounterSampleBuffer>
+@property(strong) NMV2MTL4CounterHeap *heap;
+@end
+@implementation NMTimestampSamples
+- (id<MTLDevice>)device { return _heap->_device; }
+- (NSString *)label { return _heap.label; }
+- (NSUInteger)sampleCount { return _heap.count; }
+- (NSData *)resolveCounterRange:(NSRange)range { return [_heap resolveCounterRange:range]; }
+@end
+static void nm_classic_sample(id cb,id sample,NSUInteger index) {
+    if (![sample isKindOfClass:NMTimestampSamples.class]) {
+        nm_v2_mtl4_report_cb_error(cb,NM_V2_ERR_INVALID_ARG,@"Invalid timestamp buffer"); return;
+    }
+    nm4_sample(cb,((NMTimestampSamples *)sample).heap,index);
+}
 @implementation NMV2DeviceMethods (NMV2Metal4)
+- (NSArray *)counterSets { return @[[NMTimestampSet new]]; }
+- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)d error:(NSError **)err {
+    if ([d.counterSet isKindOfClass:NMTimestampSet.class] && d.storageMode==MTLStorageModeShared) {
+        auto desc=[MTL4CounterHeapDescriptor new];
+        desc.type=MTL4CounterHeapTypeTimestamp;
+        desc.count=d.sampleCount;
+        auto sample=[NMTimestampSamples new];
+        sample.heap=[[NMV2MTL4CounterHeap alloc] initWithDevice:(id<MTLDevice>)self descriptor:desc];
+        if (sample.heap) { sample.heap.label=d.label; return sample; }
+    }
+    if (err) *err=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected a shared timestamp sample buffer");
+    return nil;
+}
+
 
 - (id<MTLTextureViewPool>)newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)d
                                                      error:(NSError **)error {
