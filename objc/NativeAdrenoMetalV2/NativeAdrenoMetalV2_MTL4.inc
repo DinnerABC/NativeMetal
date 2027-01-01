@@ -680,6 +680,7 @@ struct NMV2MTL4RenderSavedState {
     __weak NMV2MTL4CommandBuffer *_cmdBuf;
     __strong id<MTLCommandBuffer> _underlyingCB;
     __strong MTLRenderPassDescriptor *_origRpd;
+    BOOL _suspending;
     __strong NSMutableArray<void (^)(id<MTLRenderCommandEncoder>)> *_pendingState;
     __strong id<MTLRenderCommandEncoder> _enc;
     __unsafe_unretained NMV2RenderCommandEncoder *_rawEnc;
@@ -1244,6 +1245,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
                        origRpd:(MTLRenderPassDescriptor *)origRpd {
     _cmdBuf = cmdBuf;
     _underlyingCB = underlyingCB;
+    _suspending = NO;
     _origRpd = origRpd; // Exclusive until endEncoding releases the descriptor.
     _priorQueries = origRpd.visibilityResultBuffer && origRpd.visibilityResultType == MTLVisibilityResultTypeReset
         ? [NSMutableIndexSet indexSet] : nil;
@@ -1577,6 +1579,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     });
 }
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
+    if (_suspending) storeAction = MTLStoreActionStore;
     if (colorAttachmentIndex >= 8u) {
         nm_v2_mtl4_report_cb_error(_rawEnc ? _rawEnc->_cmdBuf : _underlyingCB, NM_V2_ERR_INVALID_ARG,
                                    @"MTL4 setColorStoreAction:atIndex: index out of range");
@@ -1589,10 +1592,12 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     }
 }
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
+    if (_suspending) storeAction = MTLStoreActionStore;
     if (_origRpd) _origRpd.depthAttachment.storeAction = storeAction;
     [nm_v2_mtl4_ensure_render_enc(self) setDepthStoreAction:storeAction];
 }
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
+    if (_suspending) storeAction = MTLStoreActionStore;
     if (_origRpd) _origRpd.stencilAttachment.storeAction = storeAction;
     [nm_v2_mtl4_ensure_render_enc(self) setStencilStoreAction:storeAction];
 }
@@ -3041,6 +3046,9 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     // Last encoder stage drives presentation eligibility at commit.
     std::shared_ptr<MTLStages> _lastStage;
     __strong MTLRenderPassDescriptor *_reusedRpd;
+    MTLRenderPassDescriptor *_parallelPass;
+    MTL4RenderEncoderOptions _parallelFlags;
+    BOOL _hasEncoder;
     __strong NMV2MTL4RenderCommandEncoder *_reusedRenderEnc;
     __strong NMV2MTL4ComputeCommandEncoder *_reusedComputeEnc;
     uint8_t _reusedColorMask;
@@ -3162,6 +3170,9 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     _ended = NO;
     _committed = NO;
     _lastStage.reset();
+    _parallelPass = nil;
+    _parallelFlags = MTL4RenderEncoderOptionNone;
+    _hasEncoder = NO;
     _underlyingCB = [_backingQueue commandBuffer];
     if (!_allocator || _allocator.device != _device ||
         (options && ![options isKindOfClass:[MTL4CommandBufferOptions class]])) {
@@ -3198,8 +3209,16 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor
                                                                     options:(MTL4RenderEncoderOptions)options {
-    (void)options;
     if (!_underlyingCB || _ended) return nil;
+    const bool resume = options & MTL4RenderEncoderOptionResuming;
+    const bool suspend = options & MTL4RenderEncoderOptionSuspending;
+    if ((options & ~(MTL4RenderEncoderOptionResuming | MTL4RenderEncoderOptionSuspending)) ||
+        (resume && _hasEncoder) || (_parallelFlags & MTL4RenderEncoderOptionSuspending) ||
+        (options && (!descriptor || _parallelPass))) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid parallel render pass order");
+        return nil;
+    }
+    _hasEncoder = YES;
     // MTLRenderPassDescriptor's setSamplePositions:nil count:0 does not clear the stored count
     // in Metal.framework; recreate _reusedRpd when transitioning from custom positions back to none.
     const NSUInteger spCount = descriptor ? [descriptor getSamplePositions:nullptr count:0u] : 0u;
@@ -3213,22 +3232,54 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         _reusedSamplePositions = NO;
     }
     nm_v2_mtl4_fill_rpd(_reusedRpd, descriptor, &_reusedColorMask, &_reusedDepth, &_reusedStencil, &_reusedSamplePositions, spCount);
+    if (options) {
+        // Keep the original descriptor for batch validation. Each independent
+        // A740 pass materializes intermediate attachments to device memory.
+        _parallelFlags = options;
+        _parallelPass = [_reusedRpd copy];
+        auto prepare = [&](MTLRenderPassAttachmentDescriptor *a) {
+            if (!a.texture) return true;
+            if (a.texture.storageMode == MTLStorageModeMemoryless) return false;
+            if (resume) a.loadAction = MTLLoadActionLoad;
+            if (suspend) {
+                a.storeAction = MTLStoreActionStore;
+                a.resolveTexture = nil;
+            }
+            return true;
+        };
+        BOOL ok = !descriptor.imageblockSampleLength && !descriptor.threadgroupMemoryLength &&
+                  prepare(_reusedRpd.depthAttachment) && prepare(_reusedRpd.stencilAttachment);
+        for (NSUInteger i = 0; ok && i < 8; ++i) ok = prepare(_reusedRpd.colorAttachments[i]);
+        if (!ok) {
+            nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_UNSUPPORTED, @"Parallel pass requires storable attachments");
+            return nil;
+        }
+        if (resume && _reusedRpd.visibilityResultBuffer)
+            _reusedRpd.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    }
     *_lastStage = MTLStageFragment;
     if (_reusedRenderEnc && _reusedRenderEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedRenderEnc) == 1) {
         [_reusedRenderEnc _resetForCommandBuffer:self underlyingCB:_underlyingCB origRpd:_reusedRpd];
+        _reusedRenderEnc->_suspending = suspend;
         return _reusedRenderEnc;
     }
     NMV2MTL4RenderCommandEncoder *re4 = [[NMV2MTL4RenderCommandEncoder alloc] initWithDevice:_device
                                                                                commandBuffer:self
                                                                                 underlyingCB:_underlyingCB
                                                                                      origRpd:_reusedRpd];
+    if (re4) re4->_suspending = suspend;
     _reusedRenderEnc = re4;
     return re4;
 }
 
 - (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
+    if (_parallelFlags & MTL4RenderEncoderOptionSuspending) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Encoder after suspended pass");
+        return nil;
+    }
+    _hasEncoder = YES;
     *_lastStage = MTLStageDispatch;
     if (_reusedComputeEnc && _reusedComputeEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedComputeEnc) == 1) {
@@ -3244,6 +3295,11 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
 
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
     if (!_underlyingCB || _ended) return nil;
+    if (_parallelFlags & MTL4RenderEncoderOptionSuspending) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Encoder after suspended pass");
+        return nil;
+    }
+    _hasEncoder = YES;
     *_lastStage = MTLStageMachineLearning;
     return [[NMV2MTL4MachineLearningCommandEncoder alloc] initWithDevice:_device commandBuffer:self];
 }
@@ -3499,6 +3555,43 @@ struct NMV2MTL4PendingWait {
     }
 }
 
+static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b) {
+    auto same = [](MTLRenderPassAttachmentDescriptor *x, MTLRenderPassAttachmentDescriptor *y) {
+        if (!x.texture && !y.texture) return true;
+        return x.texture == y.texture && x.slice == y.slice && x.level == y.level &&
+            x.depthPlane == y.depthPlane && x.resolveTexture == y.resolveTexture &&
+            x.resolveSlice == y.resolveSlice && x.resolveLevel == y.resolveLevel &&
+            x.resolveDepthPlane == y.resolveDepthPlane && x.loadAction == y.loadAction &&
+            x.storeAction == y.storeAction && x.storeActionOptions == y.storeActionOptions;
+    };
+    for (NSUInteger i = 0; i < 8; ++i) {
+        auto x = a.colorAttachments[i], y = b.colorAttachments[i];
+        if (!same(x,y)) return false;
+        if (x.texture && x.loadAction == MTLLoadActionClear) {
+            auto c = x.clearColor, d = y.clearColor;
+            if (memcmp(&c, &d, sizeof(c))) return false;
+        }
+    }
+    MTLSamplePosition x[16], y[16];
+    NSUInteger n = [a getSamplePositions:nullptr count:0];
+    if (n > 16 || n != [b getSamplePositions:nullptr count:0]) return false;
+    if (n) {
+        [a getSamplePositions:x count:n];
+        [b getSamplePositions:y count:n];
+        if (memcmp(x,y,n*sizeof(*x))) return false;
+    }
+    return
+        same(a.depthAttachment,b.depthAttachment) && same(a.stencilAttachment,b.stencilAttachment) &&
+        a.depthAttachment.clearDepth == b.depthAttachment.clearDepth &&
+        a.stencilAttachment.clearStencil == b.stencilAttachment.clearStencil &&
+        a.depthAttachment.depthResolveFilter == b.depthAttachment.depthResolveFilter &&
+        a.stencilAttachment.stencilResolveFilter == b.stencilAttachment.stencilResolveFilter &&
+        a.visibilityResultBuffer == b.visibilityResultBuffer && a.visibilityResultType == b.visibilityResultType &&
+        a.rasterizationRateMap == b.rasterizationRateMap && a.defaultRasterSampleCount == b.defaultRasterSampleCount &&
+        a.renderTargetWidth == b.renderTargetWidth && a.renderTargetHeight == b.renderTargetHeight &&
+        a.renderTargetArrayLength == b.renderTargetArrayLength && a.tileWidth == b.tileWidth && a.tileHeight == b.tileHeight;
+}
+
 - (void)_commitBuffers:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])commandBuffers
                  count:(NSUInteger)count
                options:(MTL4CommitOptions * _Nullable)options {
@@ -3515,6 +3608,8 @@ struct NMV2MTL4PendingWait {
     std::vector<__strong id<MTLCommandBuffer>> ucbs;
     // Avoid a vector allocation for the normal single-command submission.
     id<MTLCommandBuffer> single = nil;
+    MTLRenderPassDescriptor *pending = nil;
+    bool invalidPass = false, parallel = false;
     if (commandBuffers && count > 1) ucbs.reserve(count);
     for (NSUInteger i = 0u; commandBuffers && i < count; ++i) {
         __unsafe_unretained id<MTL4CommandBuffer> cb4 = commandBuffers[i];
@@ -3524,6 +3619,13 @@ struct NMV2MTL4PendingWait {
         if (!ncb->_ended || ncb->_device != _device) continue;
         if (ncb->_committed.exchange(true, std::memory_order_acq_rel)) continue;
         NMV2CommandBuffer *recorded = (NMV2CommandBuffer *)ncb->_underlyingCB;
+        if (pending || ncb->_parallelFlags) {
+            parallel = true;
+            const bool resume = ncb->_parallelFlags & MTL4RenderEncoderOptionResuming;
+            if (resume != (pending != nil) || (pending && !nm4_same_pass(pending,ncb->_parallelPass)) ||
+                recorded->_error) invalidPass = true;
+            pending = ncb->_parallelFlags & MTL4RenderEncoderOptionSuspending ? ncb->_parallelPass : nil;
+        }
         // No queue has enqueued this recording yet. Transfer it before
         // attaching waits, taking the residency snapshot or committing.
         auto *destination = (NMV2CommandQueue *)_underlyingQueue;
@@ -3543,6 +3645,13 @@ struct NMV2MTL4PendingWait {
     }
 
     const NSUInteger accepted = single ? 1 : ucbs.size();
+    if (invalidPass || pending || (parallel && accepted != count)) {
+        auto reject = [](id<MTLCommandBuffer> cb) {
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Incomplete or mismatched parallel render pass");
+        };
+        if (single) reject(single);
+        for (auto cb : ucbs) reject(cb);
+    }
     NSError *submissionError = nil;
     if (accepted != count) {
         NSString *message = [NSString stringWithFormat:

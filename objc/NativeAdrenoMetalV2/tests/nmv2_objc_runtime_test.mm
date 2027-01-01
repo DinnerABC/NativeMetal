@@ -15334,6 +15334,39 @@ static void test_metal4_depth_bounds(id<MTLDevice> dev) {
     printf("PASS: Metal 4 depth bounds and invalid ranges\n");
 }
 
+static void test_metal4_parallel_pass(id<MTLDevice> dev) {
+    auto q = [dev newMTL4CommandQueue];
+    auto rp = metal4_validation_pass(dev);
+    const auto begin = MTL4RenderEncoderOptionSuspending, end = MTL4RenderEncoderOptionResuming;
+    id<MTL4CommandBuffer> batch[] = {[dev newCommandBuffer], [dev newCommandBuffer], [dev newCommandBuffer]};
+    for (int n = 0; n < 8; n++) {
+        for (int i = 0; i < 3; i++) {
+            auto cb = batch[i];
+            [cb beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+            auto flags = i == 0 ? begin : i == 2 ? end : (MTL4RenderEncoderOptions)(begin | end);
+            if (n == 1 && i == 0) flags = end;
+            if (n == 2 && i == 2) flags = begin;
+            if (n == 3 && i == 1) flags = MTL4RenderEncoderOptionNone;
+            if (n == 4 && i == 1) [[cb computeCommandEncoder] endEncoding];
+            auto enc = [cb renderCommandEncoderWithDescriptor:n == 5 && i == 1 ? metal4_validation_pass(dev) : rp
+                                                     options:flags];
+            [enc endEncoding];
+            if (n == 6 && i == 0) assert(![cb computeCommandEncoder]);
+            [cb endCommandBuffer];
+        }
+        auto sem = dispatch_semaphore_create(0);
+        auto opts = [MTL4CommitOptions new];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            assert(fb.error.code == (n && n < 7 ? NM_V2_ERR_INVALID_ARG : 0));
+            dispatch_semaphore_signal(sem);
+        }];
+        [q commit:batch count:3 options:opts];
+        assert(!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL*NSEC_PER_SEC)));
+        assert(rp.colorAttachments[0].loadAction == MTLLoadActionClear);
+    }
+    printf("PASS: Metal 4 parallel pass order, mismatch, interleaving and reuse\n");
+}
+
 static void test_metal4_split_visibility(id<MTLDevice> dev) {
     auto rp = metal4_validation_pass(dev);
     rp.colorAttachments[1].texture = metal4_validation_pass(dev).colorAttachments[0].texture;
@@ -15653,6 +15686,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_rate_reuse, dev);
         NMV2_RUN_TEST(test_metal4_gpu_access, dev);
         NMV2_RUN_TEST(test_metal4_depth_bounds, dev);
+        NMV2_RUN_TEST(test_metal4_parallel_pass, dev);
         NMV2_RUN_TEST(test_metal4_split_visibility, dev);
         NMV2_RUN_TEST(test_metal4_totk_fixes, dev);
 #endif
