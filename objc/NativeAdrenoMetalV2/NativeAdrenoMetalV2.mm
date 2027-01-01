@@ -51009,7 +51009,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (nm_placement_enabled() && (descriptor.type == MTLHeapTypeSparse ||
         (descriptor.type == MTLHeapTypePlacement && descriptor.maxCompatiblePlacementSparsePageSize))) {
         NSUInteger page = [self sparseTileSizeInBytesForSparsePageSize:
-            descriptor.type == MTLHeapTypeSparse ? (descriptor.sparsePageSize ?: MTLSparsePageSize16) : descriptor.maxCompatiblePlacementSparsePageSize];
+            descriptor.type == MTLHeapTypeSparse ? (descriptor.sparsePageSize ? descriptor.sparsePageSize : MTLSparsePageSize16) : descriptor.maxCompatiblePlacementSparsePageSize];
         if (!page || descriptor.size % page || descriptor.storageMode != MTLStorageModePrivate) return nil;
         NMV2Heap *heap = [[NMV2Heap alloc] init];
         if (!heap || nm_v2_placement_alloc(st->_dev, 1, descriptor.size, page, &heap->_res)) return nil;
