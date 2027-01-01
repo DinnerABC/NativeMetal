@@ -5,7 +5,7 @@ boot=$(sysctl -n kern.bootsessionuuid)
 echo "boot=$boot"
 verify(){
   test "$boot" = "$(sysctl -n kern.bootsessionuuid)"
-  echo 'bf520ba28830b602cf437586c232515a5ff7919c7a9d6aa4102280467dad1c4b  /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
+  echo '872635381ce5f19ce94777473374004d20faacbe546d3769b6018891ea5615af  /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
   shasum -a 256 -c checks >/dev/null
 }
 verify
@@ -38,7 +38,7 @@ if [[ $suite == all || $suite == focus || $suite == perf ]]; then
     esac
     for lane in $order; do
       path=$driver; api=metal4
-      if [[ $lane == base ]]; then path="$PWD/P55.bundle/$execpath"; fi
+      if [[ $lane == base ]]; then path="$PWD/P70.bundle/$execpath"; fi
       if [[ $lane == classic ]]; then api=classic; fi
       run "$i-$lane" env NM_TEST_PLUGIN="$path" NM_GPU_TIMESTAMPS=1 ./bench-arm64e --metallib ./paired.metallib --backend "$api" --warmup 30 --iters 300 --only draw_1,draw_64,draw_256,draw_1024 --json "result/$i-$lane.json"
     done

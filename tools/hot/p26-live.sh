@@ -11,8 +11,8 @@ cd stage
 cp -R ../NativeAdrenoMetal.bundle .
 cp "$src/p26-device.sh" run.sh
 if [[ $suite == all || $suite == focus || $suite == perf ]]; then
-cp -R "$root/inputs/logs/sheng-metal4-p55/run.El56V5TE/NativeAdrenoMetal.bundle" P55.bundle
-echo 'f57608a5992b854bfae4899e34f0cf3d952027ae4926cbe55dabc663949da5ba  P55.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
+cp -R "$root/inputs/logs/sheng-metal4-p70/run.3lz8QNJy/NativeAdrenoMetal.bundle" P70.bundle
+echo '5a65b536d954930191960c078a06e4c8f142cfa752f70457927fa92bf797dcac  P70.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
 fi
 if [[ $suite == all || $suite == focus || $suite == rate ]]; then
 cp -R "$base/NativeAdrenoMetal.bundle" Base.bundle
