@@ -47358,6 +47358,30 @@ static NSUInteger nm_q2_texture_count(bool owners);
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+#if TARGET_OS_OSX
+    // M88 experimental client profile. Route the family queries to the real
+    // implementation; failures during pipeline creation/encoding remain visible.
+    // Do not select experimental compositor paths or change platform services.
+    if (gpuFamily >= MTLGPUFamilyApple1 && gpuFamily <= MTLGPUFamilyApple7 &&
+        !nm_v2_is_window_server_proc()) {
+        static const bool openClientFamilies = [] {
+            const char *override = getenv("NM_V2_CLIENT_FAMILIES");
+            if (override && *override) return !strcmp(override,"1");
+            if (getenv("NM_V2_TEST_APPLE_FAMILY")) return false;
+#if defined(NM_V2_HOST_TEST)
+            return true;
+#else
+            char path[4096];
+            uint32_t length = sizeof(path);
+            if (_NSGetExecutablePath(path,&length) || path[0] != '/') return false;
+            return strncmp(path,"/System/",8) && strncmp(path,"/usr/",5) &&
+                   strncmp(path,"/bin/",5) && strncmp(path,"/sbin/",6) &&
+                   strncmp(path,"/Library/Apple/",15);
+#endif
+        }();
+        if (openClientFamilies) return YES;
+    }
+#endif
     switch (gpuFamily) {
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:

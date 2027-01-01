@@ -4941,8 +4941,10 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
         assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
         assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);
         assert([dev.name rangeOfString:@"Qualcomm Adreno 740"].location != NSNotFound);
-        assert(![dev supportsFamily:MTLGPUFamilyApple5]);
-        assert(![dev supportsFamily:MTLGPUFamilyApple7]);
+        assert([dev supportsFamily:MTLGPUFamilyApple4]);
+        assert([dev supportsFamily:MTLGPUFamilyApple5]);
+        assert([dev supportsFamily:MTLGPUFamilyApple7]);
+        assert(![dev supportsFamily:MTLGPUFamilyApple8]);
 
         // 2. Device & CommandQueue & Encoder GL-over-Metal SPI selectors.
         assert([dev respondsToSelector:sel_registerName("newGLDrawable")]);
