@@ -5697,10 +5697,13 @@ impl CommandPlan {
                                     .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                 (rdesc.gpu_addr.va, ap)
                             } else {
-                                (
-                                    rdesc.gpu_addr.va,
-                                    rdesc.stride_bytes.saturating_mul(rdesc.height),
-                                )
+                                // Linear array slices are page-aligned at allocation.
+                                let bytes = rdesc.stride_bytes.checked_mul(rdesc.height)
+                                    .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
+                                let pitch = if array_len > 1 {
+                                    bytes.checked_add(4095).ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))? & !4095
+                                } else { bytes };
+                                (rdesc.gpu_addr.va, pitch)
                             };
                             pl.colors[i] = NmRenderPassAttachmentDesc {
                                 va: color_va,
