@@ -2235,7 +2235,8 @@ static bool nm4_gpu_unary(id<MTLDevice> device, id<MTLCommandBuffer> cb, const N
     if (!automatic && (!flag || strcmp(flag,"1"))) return false;
     uint32_t chain = 0, shift = 0;
     for (auto next : d.pso->_postOps) {
-        if (op == NM_V2_ML_OP_LOG_SOFTMAX || next < NM_V2_ML_OP_ABS || next > NM_V2_ML_OP_SQUARE)
+        if (next != NM_V2_ML_OP_RELU && next != NM_V2_ML_OP_SILU &&
+            next != NM_V2_ML_OP_SIGMOID && (next < NM_V2_ML_OP_ABS || next > NM_V2_ML_OP_EXP))
             return false;
         chain |= uint32_t(next) << shift;
         shift += 8;
@@ -2265,6 +2266,21 @@ inline half nm4_store_half(float v) {
     }
     return half(v);
 }
+inline half nm4_post(float v, uint chain) {
+    // Match FP16 materialization at each boundary without intermediate buffers.
+    for (uint ops=chain; ops; ops >>= 8) {
+        v=float(nm4_store_half(v));
+        uint next=ops & 255u;
+        if (next==4u) v=max(v,0.f);
+        else if (next==6u) v=v/(1.f+exp(-v));
+        else if (next==13u) v=1.f/(1.f+exp(-v));
+        else if (next==20u) v=abs(v);
+        else if (next==21u) v=-v;
+        else if (next==22u) v=v*v;
+        else v=exp(v);
+    }
+    return nm4_store_half(v);
+}
 kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffer(1)]],
                       constant uint4 &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.x) return;
@@ -2275,7 +2291,7 @@ kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffe
         float sum=0;
         for (uint j=0; j<p.y; ++j) sum+=exp(float(x[start+j])-peak);
         float scale=log(sum);
-        for (uint j=0; j<p.y; ++j) y[start+j]=nm4_store_half((float(x[start+j])-peak)-scale);
+        for (uint j=0; j<p.y; ++j) y[start+j]=nm4_post((float(x[start+j])-peak)-scale,p.w);
         return;
     }
     float v=float(x[i]);
@@ -2284,13 +2300,7 @@ kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffe
     else if (p.z == 21) v=-v;
     else if (p.z == 22) v=v*v;
     else v=exp(v);
-    // Match FP16 materialization at each boundary without intermediate buffers.
-    for (uint ops=p.w; ops; ops >>= 8) {
-        v=float(nm4_store_half(v));
-        uint next=ops & 255u;
-        v=next==20u ? abs(v) : next==21u ? -v : v*v;
-    }
-    y[i]=nm4_store_half(v);
+    y[i]=nm4_post(v,p.w);
 }
 )MSL";
     static char key;
