@@ -3218,13 +3218,13 @@ extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj) {
     return ((NMV2Fence *)fenceObj)->_lastSignalStages.load(std::memory_order_acquire);
 }
 
-extern "C" id<MTLCommandBuffer> nm_v2_test_mtl4_recording(id cb4) {
-    return ((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
-}
-
 extern "C" uint32_t nm_v2_test_mtl4_op_count(id cb4) {
     NMV2CommandBuffer *cb = (NMV2CommandBuffer *)((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
     return nm_v2_batch_op_count(cb->_batch);
+}
+
+extern "C" id<MTLCommandBuffer> nm_v2_test_mtl4_recording(id cb4) {
+    return ((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
 }
 
 extern "C" BOOL nm_v2_test_mtl4_cb_has_gpu_commands(id cb4Obj) {
