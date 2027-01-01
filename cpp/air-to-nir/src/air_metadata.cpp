@@ -231,6 +231,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 arg.has_location_index = true;
                 ++i;
             }
+        } else if (key == "air.barycentric_coord") {
+            arg.kind = AirArgKind::Barycentric;
         } else if (key == "air.front_facing") {
             arg.kind = AirArgKind::FrontFacing;
         } else if (key == "air.sample_id") {

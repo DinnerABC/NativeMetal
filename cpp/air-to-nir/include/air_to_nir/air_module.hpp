@@ -217,6 +217,7 @@ enum class AirArgKind : uint8_t {
     VertexInput,
     FragmentInput,
     FrontFacing,
+    Barycentric,
     SampleId,
     SampleMask,
     PointCoord,

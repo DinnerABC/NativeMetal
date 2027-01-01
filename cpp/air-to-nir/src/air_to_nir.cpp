@@ -3797,6 +3797,17 @@ private:
             case AirArgKind::Position:
                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
                 break;
+            case AirArgKind::Barycentric: {
+                if (entry_.stage != AirStage::Fragment)
+                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,"barycentric coordinates require fragments");
+                struct _nir_load_barycentric_pixel_indices bi{};
+                bi.interp_mode = arg.interp == AirInterpMode::NoPerspective ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
+                auto *ij=_nir_build_load_barycentric_pixel(&b_,32,bi);
+                auto *i=nir_channel(&b_,ij,0), *j=nir_channel(&b_,ij,1);
+                auto *k=nir_fsub(&b_,nir_imm_float(&b_,1.0f),nir_fadd(&b_,i,j));
+                av.ssa=nir_vec3(&b_,i,j,k);
+                break;
+            }
             case AirArgKind::FrontFacing:
                 av.ssa = cast_sysval_to_type(nir_load_front_face(&b_, 1), tid);
                 break;
