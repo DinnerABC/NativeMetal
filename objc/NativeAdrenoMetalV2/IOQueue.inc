@@ -27,7 +27,6 @@
     if ((self=[super init])) {
         _ops=[NSMutableArray new]; _handlers=[NSMutableArray new]; _copies=[NSMutableArray new];
         _done=dispatch_group_create();
-        dispatch_group_enter(_done);
     }
     return self;
 }
@@ -82,6 +81,7 @@
     NMV2_LOCK(self) {
         if (_enqueued) return;
         _enqueued=YES;
+        dispatch_group_enter(_done);
         _ready=dispatch_semaphore_create(0);
     }
     dispatch_async(_worker,^{
@@ -105,7 +105,14 @@
     });
 }
 - (void)waitUntilCompleted { dispatch_group_wait(_done,DISPATCH_TIME_FOREVER); }
-- (void)tryCancel { NMV2_LOCK(self) { _cancelled=YES; } }
+- (void)tryCancel {
+    BOOL release=NO;
+    NMV2_LOCK(self) {
+        _cancelled=YES;
+        if (_enqueued && !_committed) { _committed=YES; release=YES; }
+    }
+    if (release) dispatch_semaphore_signal(_ready);
+}
 - (void)waitForEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
     [_ops addObject:[^NSError *{
         if (![event waitUntilSignaledValue:value timeoutMS:30000])
