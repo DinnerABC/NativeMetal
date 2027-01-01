@@ -12,9 +12,11 @@
 @interface NMIOBuffer : NSObject <MTLIOCommandBuffer> {
 @public
     dispatch_queue_t _worker;
+    NMV2Lock _lock;
     dispatch_group_t _done;
     NSMutableArray *_ops, *_handlers, *_copies;
-    BOOL _committed, _cancelled;
+    BOOL _committed, _cancelled, _enqueued;
+    dispatch_semaphore_t _ready;
 }
 @property(copy) NSString *label;
 @property MTLIOStatus status;
@@ -30,7 +32,7 @@
     return self;
 }
 - (void)addCompletedHandler:(MTLIOCommandBufferHandler)block {
-    @synchronized(self) {
+    NMV2_LOCK(self) {
         if (_status==MTLIOStatusPending) { [_handlers addObject:[block copy]]; return; }
     }
     block(self);
@@ -72,15 +74,25 @@
     [_copies addObject:[^(uint32_t value){ memcpy((char *)buf.contents+offset,&value,sizeof(value)); } copy]];
 }
 - (void)commit {
-    @synchronized(self) { if (_committed) return; _committed=YES; }
+    [self enqueue];
+    NMV2_LOCK(self) { if (_committed) return; _committed=YES; }
+    dispatch_semaphore_signal(_ready);
+}
+- (void)enqueue {
+    NMV2_LOCK(self) {
+        if (_enqueued) return;
+        _enqueued=YES;
+        _ready=dispatch_semaphore_create(0);
+    }
     dispatch_async(_worker,^{
+        dispatch_semaphore_wait(self->_ready,DISPATCH_TIME_FOREVER);
         @autoreleasepool {
             for (NSError *(^op)(void) in self->_ops) {
-                @synchronized(self) { if (self->_cancelled || self->_error) break; }
+                NMV2_LOCK(self) { if (self->_cancelled || self->_error) break; }
                 self.error=op();
             }
             NSArray *handlers;
-            @synchronized(self) {
+            NMV2_LOCK(self) {
                 self->_status=self->_error ? MTLIOStatusError :
                     (self->_cancelled ? MTLIOStatusCancelled : MTLIOStatusComplete);
                 for (void (^copy)(uint32_t) in self->_copies) copy(self->_status);
@@ -93,7 +105,7 @@
     });
 }
 - (void)waitUntilCompleted { dispatch_group_wait(_done,DISPATCH_TIME_FOREVER); }
-- (void)tryCancel { @synchronized(self) { _cancelled=YES; } }
+- (void)tryCancel { NMV2_LOCK(self) { _cancelled=YES; } }
 - (void)waitForEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
     [_ops addObject:[^NSError *{
         if (![event waitUntilSignaledValue:value timeoutMS:30000])
@@ -105,7 +117,6 @@
     [_ops addObject:[^NSError *{ event.signaledValue=value; return nil; } copy]];
 }
 - (void)addBarrier {} // Operations within this command buffer are serial.
-- (void)enqueue { }
 - (void)pushDebugGroup:(NSString *)label {}
 - (void)popDebugGroup {}
 @end
