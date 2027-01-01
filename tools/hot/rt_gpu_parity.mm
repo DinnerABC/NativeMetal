@@ -152,7 +152,8 @@ int main(int argc, char **argv) {
             [asEnc endEncoding];
             [cb commit]; [cb waitUntilCompleted];
 
-            RtParams p = {W, H, 0x1u, 0.f};
+            for (unsigned mask : {1u, 2u, 0u}) {
+            RtParams p = {W, H, mask, 0.f};
             id<MTLBuffer> pb = [dev newBufferWithBytes:&p length:sizeof(p) options:MTLResourceStorageModeShared];
             id<MTLCommandBuffer> cb2 = [q commandBuffer];
             auto ce = [cb2 computeCommandEncoder];
@@ -165,7 +166,20 @@ int main(int argc, char **argv) {
             [ce endEncoding];
             [cb2 commit]; [cb2 waitUntilCompleted];
             if (cb2.status != MTLCommandBufferStatusCompleted) return 11;
-            if (dump_and_report("case44", outPrefix + "-44.rgba32f", (const float *)outBuf.contents, W, H)) return 12;
+            const auto *px=(const float *)outBuf.contents;
+            unsigned hits=0;
+            for(unsigned i=0;i<W*H;i++) {
+                float code=px[i*4+3];
+                if (!std::isfinite(code) || code<0) return 17;
+                if (!code) { if (px[i*4]!=0) return 18; continue; }
+                unsigned instance=unsigned(code/100);
+                if (!mask || (mask==1 ? (instance!=1 && instance!=2) : instance!=3)) return 19;
+                ++hits;
+            }
+            if ((mask!=0)!=(hits!=0)) return 20;
+            printf("instance mask=%u hits=%u PASS\n",mask,hits);
+            if (mask==1 && dump_and_report("case44", outPrefix + "-44.rgba32f", (const float *)outBuf.contents, W, H)) return 12;
+            }
         }
 
         // ---- Case 47: Instance Motion + Primitive Motion Blur ----
