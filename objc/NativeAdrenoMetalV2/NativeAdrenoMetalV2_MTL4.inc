@@ -4738,6 +4738,135 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
     X(7, alphaBlendOperation, MTLBlendOperationUnspecialized, MTLBlendOperationAdd) \
     X(8, writeMask, MTLColorWriteMaskUnspecialized, MTLColorWriteMaskAll)
 
+#if NM_V2_HAS_AIR_COMPILER
+static id<MTLRenderPipelineState> nm_build_mesh(id<MTLDevice> _device, MTL4MeshRenderPipelineDescriptor *m,
+    id<MTLFunction> mesh, id<MTLFunction> obj, id<MTLFunction> fs, NSError **error) {
+        NmMeshLayout layout{};
+        auto fn=(NMV2Function *)mesh;
+        if (nm_air_mesh_layout((const uint8_t *)fn->_metallibData.bytes,fn->_metallibData.length,
+                               fn.name.UTF8String,&layout)!=NM_AIR_OK) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported mesh output layout");
+            return nil;
+        }
+        auto p=[[NMV2MeshPipeline alloc] init];
+        p->_device=_device;
+        p->_meshKernel=[_device newComputePipelineStateWithFunction:mesh error:error];
+        if (!p->_meshKernel) return nil;
+        if (obj) {
+            p->_objectKernel=[_device newComputePipelineStateWithFunction:obj error:error];
+            if (!p->_objectKernel) return nil;
+        }
+        p->_objectSize=m.requiredThreadsPerObjectThreadgroup;
+        p->_meshSize=m.requiredThreadsPerMeshThreadgroup;
+        p->_objectLimit=p->_objectKernel.maxTotalThreadsPerThreadgroup;
+        p->_meshLimit=p->_meshKernel.maxTotalThreadsPerThreadgroup;
+        if (m.maxTotalThreadsPerObjectThreadgroup)
+            p->_objectLimit=std::min(p->_objectLimit,m.maxTotalThreadsPerObjectThreadgroup);
+        if (m.maxTotalThreadsPerMeshThreadgroup)
+            p->_meshLimit=std::min(p->_meshLimit,m.maxTotalThreadsPerMeshThreadgroup);
+        p->_stride=layout.stride;
+        p->_indices=layout.primitives*layout.arity;
+        p->_topology=layout.arity==1?MTLPrimitiveTypePoint:layout.arity==2?MTLPrimitiveTypeLine:MTLPrimitiveTypeTriangle;
+        p->_children=obj?NM_MESH_CHILDREN:1;
+        // Preserve generated varying names and explicit user semantics.
+        // Only identifiers and numeric types validated by the AIR reader
+        // can enter this source. Each slot holds four zero-extended words.
+        auto source=[NSMutableString stringWithString:
+            @"#include <metal_stdlib>\nusing namespace metal;\nstruct NMOut {float4 nm_position [[position]];"];
+        if (layout.arity==1) [source appendString:@"float nm_size [[point_size]];"];
+        for (unsigned i=0;i<layout.attributes;i++) {
+            const auto &a=layout.fields[i];
+            [source appendFormat:@"%s %s",a.type,a.name];
+            if (*a.user) [source appendFormat:@" [[user(%s)]]",a.user];
+            [source appendString:@";"];
+        }
+        [source appendFormat:@"}; vertex NMOut nm_mesh_pull(uint i [[vertex_id]],device const uint *r [[buffer(0)]]) {"
+            "uint base=i/%uu*%uu, k=i%%%uu, idx=r[base+1+k];"
+            "uint prim=k/%uu; bool live=prim<r[base] && idx<%uu;"
+            "uint vertexSlot=min(idx,%uu)*4, v=base+%uu+vertexSlot; NMOut o;"
+            "o.nm_position=live?as_type<float4>(uint4(r[v],r[v+1],r[v+2],r[v+3])):float4(4,4,2,1);",
+            (unsigned)p->_indices,layout.stride/4,(unsigned)p->_indices,layout.arity,layout.vertices,
+            layout.vertices-1,layout.position_offset/4];
+        if (layout.point_size_offset)
+            [source appendFormat:@"o.nm_size=as_type<float>(r[base+%u+vertexSlot]);",layout.point_size_offset/4];
+        else if (layout.arity==1) [source appendString:@"o.nm_size=1.0;"];
+        for (unsigned i=0;i<layout.attributes;i++) {
+            const auto &a=layout.fields[i];
+            [source appendFormat:@"o.%s=as_type<%s>(%s",a.name,a.type,a.bits==8?"uchar":a.bits==16?"ushort":"uint"];
+            if (a.lanes>1) [source appendFormat:@"%u",a.lanes];
+            [source appendString:@"("];
+            for (unsigned c=0;c<a.lanes;c++)
+                [source appendFormat:@"%sr[base+%u+%s]",c?",":"",a.offset/4+c,
+                    i<layout.vertex_fields?"vertexSlot":"prim*4"];
+            [source appendString:@"));"];
+        }
+        [source appendString:@"return o;}"];
+        p->_capacity=std::min<NSUInteger>(obj?16:256,(64u<<20)/p->_stride/p->_children);
+        [source appendFormat:@"kernel void nm_grid_guard(device const uint *a [[buffer(0)]],"
+            "device uint *b [[buffer(1)]]) {constexpr uint cap=%uu;"
+            "uint x=a[0],y=a[1],z=a[2];"
+            "bool ok=min(x,cap+1)*min(y,cap+1)*min(z,cap+1)<=cap && x && y && z;"
+            "b[0]=ok?x:0; b[1]=ok?y:0; b[2]=ok?z:0;}",(unsigned)p->_capacity];
+        auto lib=[_device newLibraryWithSource:source options:nil error:error];
+        if (!lib) return nil;
+        auto render=[MTLRenderPipelineDescriptor new];
+        p->_gridGuard=[_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"nm_grid_guard"] error:error];
+        if (!p->_gridGuard) return nil;
+        render.vertexFunction=[lib newFunctionWithName:@"nm_mesh_pull"];
+        render.fragmentFunction=fs;
+        render.colorAttachments[0].pixelFormat=m.colorAttachments[0].pixelFormat;
+        render.colorAttachments[0].writeMask=m.colorAttachments[0].writeMask;
+        p->_raster=[_device newRenderPipelineStateWithDescriptor:render error:error];
+        if (!p->_raster) return nil;
+        return p;
+}
+#endif
+
+static id<MTLRenderPipelineState> nm_classic_mesh(id<MTLDevice> device, MTLMeshRenderPipelineDescriptor *d, NSError **error) {
+#if NM_V2_HAS_AIR_COMPILER
+    if ([d.meshFunction isKindOfClass:NMV2Function.class] && d.meshFunction.device==device &&
+        d.meshFunction.functionType==MTLFunctionTypeMesh && d.fragmentFunction.device==device &&
+        d.fragmentFunction.functionType==MTLFunctionTypeFragment && (!d.objectFunction ||
+        (d.objectFunction.device==device && d.objectFunction.functionType==MTLFunctionTypeObject)) &&
+        !d.colorAttachments[0].blendingEnabled && d.colorAttachments[0].pixelFormat &&
+        d.rasterSampleCount<=1 && d.rasterizationEnabled && d.payloadMemoryLength<=16384 &&
+        !d.depthAttachmentPixelFormat && !d.stencilAttachmentPixelFormat) {
+        for (NSUInteger i=1;i<8;i++) if (d.colorAttachments[i].pixelFormat) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Mesh MRT unavailable");
+            return nil;
+        }
+        auto cfg=[MTL4MeshRenderPipelineDescriptor new];
+        cfg.colorAttachments[0].pixelFormat=d.colorAttachments[0].pixelFormat;
+        cfg.colorAttachments[0].writeMask=d.colorAttachments[0].writeMask;
+        cfg.maxTotalThreadsPerObjectThreadgroup=d.maxTotalThreadsPerObjectThreadgroup;
+        cfg.maxTotalThreadsPerMeshThreadgroup=d.maxTotalThreadsPerMeshThreadgroup;
+        cfg.requiredThreadsPerObjectThreadgroup=d.requiredThreadsPerObjectThreadgroup;
+        cfg.requiredThreadsPerMeshThreadgroup=d.requiredThreadsPerMeshThreadgroup;
+        return nm_build_mesh(device,cfg,d.meshFunction,d.objectFunction,d.fragmentFunction,error);
+    }
+#endif
+    if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported classic mesh stages or attachments");
+    return nil;
+}
+static BOOL nm_is_mesh(id p) { return object_getClass(p)==NMV2MeshPipeline.class; }
+static void nm_draw_mesh(NMV2RenderCommandEncoder *e, MTLSize grid, MTLSize os, MTLSize ms) {
+    NMV2MTL4RenderCommandEncoder *wrapper=(NMV2MTL4RenderCommandEncoder *)e->_meshDelegate;
+    if (!wrapper) {
+        if (e->_ended || !e->_passDesc || !e->_classicMesh || e->_ownsSlots) {
+            [e _recordError:NM_V2_ERR_UNSUPPORTED message:@"Invalid classic mesh draw"];
+            return;
+        }
+        wrapper=[[NMV2MTL4RenderCommandEncoder alloc] initWithDevice:e->_cmdBuf.device commandBuffer:nil
+            underlyingCB:e->_cmdBuf origRpd:e->_passDesc];
+        wrapper->_enc=e;
+        wrapper->_rawEnc=e;
+        [wrapper setRenderPipelineState:e->_classicMesh];
+    }
+    [wrapper drawMeshThreadgroups:grid threadsPerObjectThreadgroup:os threadsPerMeshThreadgroup:ms];
+    if (wrapper->_enc!=e) e->_meshDelegate=wrapper;
+    else { wrapper->_enc=nil; wrapper->_rawEnc=nil; }
+}
+
 @implementation NMV2MTL4Compiler
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(nullable MTL4CompilerDescriptor *)descriptor {
     self = [super init];
@@ -4868,84 +4997,7 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
             if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Invalid mesh function stages or devices");
             return nil;
         }
-        NmMeshLayout layout{};
-        auto fn=(NMV2Function *)mesh;
-        if (nm_air_mesh_layout((const uint8_t *)fn->_metallibData.bytes,fn->_metallibData.length,
-                               fn.name.UTF8String,&layout)!=NM_AIR_OK) {
-            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported mesh output layout");
-            return nil;
-        }
-        auto p=[[NMV2MeshPipeline alloc] init];
-        p->_device=_device;
-        p->_meshKernel=[_device newComputePipelineStateWithFunction:mesh error:error];
-        if (!p->_meshKernel) return nil;
-        if (obj) {
-            p->_objectKernel=[_device newComputePipelineStateWithFunction:obj error:error];
-            if (!p->_objectKernel) return nil;
-        }
-        p->_objectSize=m.requiredThreadsPerObjectThreadgroup;
-        p->_meshSize=m.requiredThreadsPerMeshThreadgroup;
-        p->_objectLimit=p->_objectKernel.maxTotalThreadsPerThreadgroup;
-        p->_meshLimit=p->_meshKernel.maxTotalThreadsPerThreadgroup;
-        if (m.maxTotalThreadsPerObjectThreadgroup)
-            p->_objectLimit=std::min(p->_objectLimit,m.maxTotalThreadsPerObjectThreadgroup);
-        if (m.maxTotalThreadsPerMeshThreadgroup)
-            p->_meshLimit=std::min(p->_meshLimit,m.maxTotalThreadsPerMeshThreadgroup);
-        p->_stride=layout.stride;
-        p->_indices=layout.primitives*layout.arity;
-        p->_topology=layout.arity==1?MTLPrimitiveTypePoint:layout.arity==2?MTLPrimitiveTypeLine:MTLPrimitiveTypeTriangle;
-        p->_children=obj?NM_MESH_CHILDREN:1;
-        // Preserve generated varying names and explicit user semantics.
-        // Only identifiers and numeric types validated by the AIR reader
-        // can enter this source. Each slot holds four zero-extended words.
-        auto source=[NSMutableString stringWithString:
-            @"#include <metal_stdlib>\nusing namespace metal;\nstruct NMOut {float4 nm_position [[position]];"];
-        if (layout.arity==1) [source appendString:@"float nm_size [[point_size]];"];
-        for (unsigned i=0;i<layout.attributes;i++) {
-            const auto &a=layout.fields[i];
-            [source appendFormat:@"%s %s",a.type,a.name];
-            if (*a.user) [source appendFormat:@" [[user(%s)]]",a.user];
-            [source appendString:@";"];
-        }
-        [source appendFormat:@"}; vertex NMOut nm_mesh_pull(uint i [[vertex_id]],device const uint *r [[buffer(0)]]) {"
-            "uint base=i/%uu*%uu, k=i%%%uu, idx=r[base+1+k];"
-            "uint prim=k/%uu; bool live=prim<r[base] && idx<%uu;"
-            "uint vertexSlot=min(idx,%uu)*4, v=base+%uu+vertexSlot; NMOut o;"
-            "o.nm_position=live?as_type<float4>(uint4(r[v],r[v+1],r[v+2],r[v+3])):float4(4,4,2,1);",
-            (unsigned)p->_indices,layout.stride/4,(unsigned)p->_indices,layout.arity,layout.vertices,
-            layout.vertices-1,layout.position_offset/4];
-        if (layout.point_size_offset)
-            [source appendFormat:@"o.nm_size=as_type<float>(r[base+%u+vertexSlot]);",layout.point_size_offset/4];
-        else if (layout.arity==1) [source appendString:@"o.nm_size=1.0;"];
-        for (unsigned i=0;i<layout.attributes;i++) {
-            const auto &a=layout.fields[i];
-            [source appendFormat:@"o.%s=as_type<%s>(%s",a.name,a.type,a.bits==8?"uchar":a.bits==16?"ushort":"uint"];
-            if (a.lanes>1) [source appendFormat:@"%u",a.lanes];
-            [source appendString:@"("];
-            for (unsigned c=0;c<a.lanes;c++)
-                [source appendFormat:@"%sr[base+%u+%s]",c?",":"",a.offset/4+c,
-                    i<layout.vertex_fields?"vertexSlot":"prim*4"];
-            [source appendString:@"));"];
-        }
-        [source appendString:@"return o;}"];
-        p->_capacity=std::min<NSUInteger>(obj?16:256,(64u<<20)/p->_stride/p->_children);
-        [source appendFormat:@"kernel void nm_grid_guard(device const uint *a [[buffer(0)]],"
-            "device uint *b [[buffer(1)]]) {constexpr uint cap=%uu;"
-            "uint x=a[0],y=a[1],z=a[2];"
-            "bool ok=min(x,cap+1)*min(y,cap+1)*min(z,cap+1)<=cap && x && y && z;"
-            "b[0]=ok?x:0; b[1]=ok?y:0; b[2]=ok?z:0;}",(unsigned)p->_capacity];
-        auto lib=[_device newLibraryWithSource:source options:nil error:error];
-        if (!lib) return nil;
-        auto render=[MTLRenderPipelineDescriptor new];
-        p->_gridGuard=[_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"nm_grid_guard"] error:error];
-        if (!p->_gridGuard) return nil;
-        render.vertexFunction=[lib newFunctionWithName:@"nm_mesh_pull"];
-        render.fragmentFunction=fs;
-        render.colorAttachments[0].pixelFormat=m.colorAttachments[0].pixelFormat;
-        render.colorAttachments[0].writeMask=m.colorAttachments[0].writeMask;
-        p->_raster=[_device newRenderPipelineStateWithDescriptor:render error:error];
-        if (!p->_raster) return nil;
-        return p;
+        return nm_build_mesh(_device,m,mesh,obj,fs,error);
 #else
         if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Mesh requires the AIR compiler");
         return nil;

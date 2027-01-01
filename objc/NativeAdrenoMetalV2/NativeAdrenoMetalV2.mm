@@ -15494,6 +15494,8 @@ struct NMV2SingleSampleResolveCopy {
     id<MTLRasterizationRateMap> _rateAttachment;
     NSMutableArray<id<MTLBuffer>> *_icbResources;
     MTLRenderPassDescriptor *_passDesc;
+    id<MTLRenderPipelineState> _classicMesh;
+    id<MTL4RenderCommandEncoder> _meshDelegate;
     MTLRenderPassDescriptor *_layeredOrigRpd;
     uint32_t _layeredArrayLen;
     uint32_t _rtArrayIndexOffset;
@@ -41122,7 +41124,12 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
 @end
 
 #include "DepthResolve.inc"
+static BOOL nm_is_mesh(id);
+static void nm_draw_mesh(NMV2RenderCommandEncoder *, MTLSize, MTLSize, MTLSize);
 @implementation NMV2RenderCommandEncoder
+- (void)drawMeshThreadgroups:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)os threadsPerMeshThreadgroup:(MTLSize)ms {
+    nm_draw_mesh(self,grid,os,ms);
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
 - (NSUInteger)tileWidth { return 32; }
@@ -41665,6 +41672,8 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     NM_CPUPROF_SCOPE(kNmProfSetPSO);
     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (nm_is_mesh(pipelineState)) { _classicMesh=pipelineState; return; }
+    _classicMesh=nil;
     __unsafe_unretained NMV2RenderPipelineState *pso = nm_v2_as_render_pso(pipelineState);
     if (!pso) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid render pipeline state"];
@@ -44990,6 +44999,7 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
     [self _setVertexAttributeStride:stride atIndex:index];
 }
 - (void)endEncoding {
+    if (_meshDelegate) { [_meshDelegate endEncoding]; _meshDelegate=nil; return; }
     if (_ended) return;
     NM_CPUPROF_SCOPE(kNmProfEndEnc);
     _ended = YES;
@@ -46464,7 +46474,13 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 #include "IOQueue.inc"
+static id<MTLRenderPipelineState> nm_classic_mesh(id<MTLDevice>, MTLMeshRenderPipelineDescriptor *, NSError **);
 @implementation NMV2DeviceMethods
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)d
+    options:(MTLPipelineOption)o reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)error {
+    if (r) *r=nil;
+    return nm_classic_mesh((id<MTLDevice>)self,d,error);
+}
 - (id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)d error:(NSError **)error {
     if (!d) { if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Missing I/O descriptor"); return nil; }
     NMIOQueue *q=[NMIOQueue new];
