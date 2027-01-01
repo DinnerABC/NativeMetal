@@ -10,7 +10,7 @@ r=out/'result'
 suite=sys.argv[2]
 status=dict(line.split() for line in (r/'status').read_text().splitlines())
 issues=[k for k,v in status.items() if v!='0']
-groups=dict(graphics='triangle msaa mesh tile',sparse='sparse',link='link',rate='rate',
+groups=dict(graphics='triangle msaa transient mesh tile',sparse='sparse',link='link reflect',rate='rate',
             ml='gpu auto fused',rt='rt',regression='time write read queue depth gmem sysmem steady',steady='steady')
 for group,names in groups.items():
     if suite==group or (suite=='all' and group!='steady'):
@@ -22,6 +22,7 @@ report={'status':status,'issues':issues}
 if suite in ('all','perf'):
     lanes=['base','new','classic']
     draws=['draw_'+str(i) for i in [1,64,256,1024]]
+    metrics=('encode_ms','submit_ms','wait_ms','feedback_ms','wake_ms','wall_ms','end_to_end_ms')
     times={}
     for i in range(1,7):
         for lane in lanes:
@@ -30,23 +31,30 @@ if suite in ('all','perf'):
             assert status[name]=='0' and data['all_pass'] and data['backend']==('classic' if lane=='classic' else 'metal4')
             assert 'verified image ' in (r/(name+'.log')).read_text()
             assert sorted(x['name'] for x in data['scenarios'])==sorted(draws)
-            for row in data['scenarios']:
+            phases=[list(map(float,line.split()[1:])) for line in (r/(name+'.log')).read_text().splitlines() if line.startswith('phase ')]
+            assert len(phases)==1200
+            for pos,row in enumerate(data['scenarios']):
                 assert row['pass'] and row['n']==300
-                for metric in ('encode_ms','submit_ms','wall_ms'):
-                    samples=row['samples'][metric]
+                sample=row['samples']
+                sample['end_to_end_ms']=[a+b for a,b in zip(sample['encode_ms'],sample['wall_ms'])]
+                sample['wait_ms']=[a-b for a,b in zip(sample['wall_ms'],sample['submit_ms'])]
+                for col,key in enumerate(['feedback_ms','wake_ms']):
+                    sample[key]=[pair[col]/1000 for pair in phases[300*pos:300*(pos+1)]]
+                for metric in metrics:
+                    samples=sample[metric]
                     assert len(samples)==300 and all(math.isfinite(t) and t>=0 for t in samples)
                     times.setdefault((row['name'],metric,lane),[]).append(1000*statistics.median(samples))
     report['performance']={}
     report['slower_vs_base']=[]
-    print('microseconds P18 / new / classic, paired change vs P18 / classic')
+    print('microseconds P26 / new / classic, paired change vs P26 / classic')
     for name in draws:
         report['performance'][name]={}
-        for metric in ('encode_ms','submit_ms','wall_ms'):
+        for metric in metrics:
             series=[times[name,metric,lane] for lane in lanes]
             means=list(map(statistics.median,series))
             changes=[100*statistics.median(n/b-1 for n,b in zip(series[1],ref)) for ref in [series[0],series[2]]]
             wins=sum(n<b for n,b in zip(series[1],series[0]))
-            if metric=='wall_ms' and changes[0]>0:
+            if metric=='end_to_end_ms' and changes[0]>0:
                 report['slower_vs_base'].append(name)
             print(name,metric,*[round(t,2) for t in means+changes],f'{wins}/6')
             report['performance'][name][metric]={'rounds_us':dict(zip(lanes,series)),'change_pct':changes,'wins':wins}
@@ -70,5 +78,5 @@ if suite in ('all','regression','steady') and status.get('steady')=='0':
     print('18 frames, late bytes per round', report['slopes'])
 (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
 print('Functional or evidence failures:',issues)
-if 'performance' in report: print('Higher paired wall time vs P18:',report['slower_vs_base'])
+if 'performance' in report: print('Higher paired end-to-end time vs P26:',report['slower_vs_base'])
 sys.exit(bool(issues))

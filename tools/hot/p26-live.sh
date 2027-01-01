@@ -6,13 +6,13 @@ suite=${2:-all}
 case "$suite" in all|perf|graphics|sparse|link|rate|ml|rt|regression|steady) ;; *) exit 2;; esac
 cd "$1"
 test ! -e remote
-base="$root/inputs/logs/sheng-metal4-p17/fix1"
+base="$root/inputs/logs/sheng-metal4-p26/run.Nz12XsGq"
 cd stage
 cp -R ../NativeAdrenoMetal.bundle .
 cp "$src/p26-device.sh" run.sh
 if [[ $suite == all || $suite == perf ]]; then
 cp -R "$base/NativeAdrenoMetal.bundle" Base.bundle
-echo '48c33305e3fc814e0e7be3be29082e1e2cbb718158e265d0bf6a9166dabd2774  Base.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
+echo 'f68ec2bf2275f6b8d0ae77848fa3ca424e769a5cb721644c6a2c31f442cb4685  Base.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
 fi
 shopt -s nullglob
 shasum -a 256 *-arm64e *.metallib *.bundle/Contents/MacOS/NativeAdrenoMetal run.sh >checks

@@ -47,6 +47,7 @@ fi
 if [[ $suite == all || $suite == graphics ]]; then
   run triangle ./p11-arm64e "$driver"
   run msaa env NM_P20_MSAA=1 NATIVE_METAL_SINGLE_SAMPLE=0 ./p11-arm64e "$driver"
+  run transient env NM_P28_TRANSIENT=1 NM_P20_MSAA=1 NATIVE_METAL_SINGLE_SAMPLE=0 ./p11-arm64e "$driver"
   run mesh ./apple-mesh-arm64e "$driver"
   run tile ./stage-arm64e "$driver"
 fi
@@ -54,6 +55,7 @@ if [[ $suite == all || $suite == sparse ]]; then
   run sparse env NATIVE_METAL_EXPERIMENTAL_PLACEMENT=1 ./access-arm64e "$driver"
 fi
 if [[ $suite == all || $suite == link ]]; then
+  run reflect ./apple-add-arm64e "$driver"
   run link env NM_P15_APPEND=1 ./p5a-arm64e write append.archive "$driver"
 fi
 if [[ $suite == all || $suite == rate ]]; then

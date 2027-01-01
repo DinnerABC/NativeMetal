@@ -20,7 +20,7 @@ done
 fi
 cd stage
 build() {
-    xcrun clang++ -std=c++20 -fobjc-arc -O2 -arch arm64e -mmacosx-version-min=27 -I"$bench" \
+    xcrun clang++ -std=c++20 -fobjc-arc -O2 -arch arm64e -mmacosx-version-min=27 -I"$PWD/.." -I"$bench" \
         -framework Metal -framework Foundation -framework IOKit "${@:3}" "$src/$2.mm" -o "$1-arm64e"
     codesign -fs - --pagesize 4096 "$1-arm64e"
 }
@@ -32,6 +32,7 @@ if want perf; then
 sed -n '/^const char \*kShaderSource = R"MSL($/,/^)MSL";$/ { /^const char/d; /^)/d; p; }' "$bench/nm_gpubench.mm" > ../paired.metal
 xcrun metal -fmodules-cache-path="$PWD/../modules" -std=metal4.0 -fno-fast-math -c ../paired.metal -o ../paired.air
 xcrun metallib ../paired.air -o paired.metallib
+/opt/homebrew/opt/python@3.14/bin/python3.14 "$src/p27-timing.py" "$bench" ..
 build bench p19_bench
 fi
 if want graphics; then
@@ -44,7 +45,15 @@ if want rate || want regression; then
 fi
 if want rate; then build inverse rate_inverse_probe; fi
 if want sparse; then shader access "$src/access.metal"; build access access_probe; fi
-if want link; then shader p5a "$src/p5a.metal"; build p5a p5a_archive_probe; fi
+if want link; then
+    shader p5a "$src/p5a.metal"
+    build p5a p5a_archive_probe
+    zip=performing-calculations-on-a-gpu.zip
+    (cd "$apple" && awk -v z="$zip" '$2==z {print; n++} END {exit n!=1}' SHA256SUMS | shasum -a 256 -c -)
+    unzip -p "$apple/$zip" MetalComputeBasic/add.metal >../apple-add.metal
+    shader apple-add ../apple-add.metal
+    build apple-add p34_apple_add
+fi
 if want ml; then build p9 p9_ml_htp_probe; fi
 if want rt; then
     cp "$root/inputs/logs/sheng-panels/p7/rt_gpu_parity.metallib" .
