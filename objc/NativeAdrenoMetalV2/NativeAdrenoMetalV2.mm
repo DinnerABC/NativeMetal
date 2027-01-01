@@ -43694,7 +43694,7 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
     const auto sc = _slots->scissors[0];
     auto phys = [map physicalSizeForLayer:0];
     const auto screen = map.screenSize;
-    if (_viewportCount != 1 || _scissorCount != 1 ||
+    if (map.layerCount != 1 || _viewportCount != 1 || _scissorCount != 1 ||
         sc.x > screen.width || sc.width > screen.width-sc.x ||
         sc.y > screen.height || sc.height > screen.height-sc.y ||
         phys.width > _renderWidth || phys.height > _renderHeight) {
@@ -43702,15 +43702,15 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
         return;
     }
     for (NSUInteger y = 0, h; y < phys.height; y += h) {
-        h = nm_rate_run(map->_axes[1],y,phys.height);
-        const auto *v = map->_axes[1] + 2 + y / 32;
+        h = nm_rate_run(map->_layers[0][1],y,phys.height);
+        const auto *v = map->_layers[0][1] + 2 + y / 32;
         double sy = std::min<NSUInteger>(32,h) / double(v[1]-v[0]);
         auto top = nm_rate_edge(sc.y,v[0],sy,h);
         auto bottom = nm_rate_edge(sc.y+sc.height,v[0],sy,h);
         if (top >= bottom) continue;
         for (NSUInteger x = 0, w; x < phys.width; x += w) {
-            w = nm_rate_run(map->_axes[0],x,phys.width);
-            const auto *u = map->_axes[0] + 2 + x / 32;
+            w = nm_rate_run(map->_layers[0][0],x,phys.width);
+            const auto *u = map->_layers[0][0] + 2 + x / 32;
             double sx = std::min<NSUInteger>(32,w) / double(u[1]-u[0]);
             auto left = nm_rate_edge(sc.x,u[0],sx,w);
             auto right = nm_rate_edge(sc.x+sc.width,u[0],sx,w);

@@ -1,9 +1,9 @@
-// One layer, two axes. Each axis holds tile count, physical width and
+// Up to two layers, two axes per layer. Each axis holds tile count, physical width and
 // 513 logical boundaries in physical order.
 bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
     uint64_t layer=1;
     if(a.size()!=3 || !a[0].ssa || !a[1].is_ptr || !a[2].ssa ||
-       !eval_const_u64(a[2].ssa,layer) || layer)
+       !eval_const_u64(a[2].ssa,layer) || layer>1)
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported raster layer");
     uint32_t f=0;
     for(unsigned i=0;i<cur_mod_->types.size();++i)
@@ -12,7 +12,7 @@ bool lower_rate_map(const std::vector<AirVal>& a, AirVal& out, bool inverse) {
     for(int axis=0;axis<2;++axis) {
         auto read=[&](int word,nir_def *index,nir_def *&v) {
             PointerRef p=a[1].ptr;
-            auto *off=nir_imm_int(&b_,4*(axis*515+word));
+            auto *off=nir_imm_int(&b_,4*(int(layer)*1030+axis*515+word));
             if(index) off=nir_iadd(&b_,off,nir_imul_imm(&b_,index,4));
             p.byte_offset=p.byte_offset?nir_iadd(&b_,p.byte_offset,off):off;
             AirVal val{};
