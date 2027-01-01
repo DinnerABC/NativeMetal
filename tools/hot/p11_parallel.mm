@@ -41,8 +41,11 @@ int main(int argc, char **argv) {
         if (msaa) {
             td.textureType = MTLTextureType2DMultisample;
             td.sampleCount = 4;
+            bool transient = getenv("NM_P28_TRANSIENT") != nullptr;
+            if (transient) td.storageMode = MTLStorageModeMemoryless;
             auto samples = [d newTextureWithDescriptor:td];
-            REQUIRE(samples);
+            REQUIRE(samples && (!transient || samples.storageMode == MTLStorageModeMemoryless));
+            if (transient) puts("explicit memoryless MSAA with private spill");
             [rs addAllocation:samples];
             rp.colorAttachments[0].texture = samples;
             rp.colorAttachments[0].resolveTexture = tex;

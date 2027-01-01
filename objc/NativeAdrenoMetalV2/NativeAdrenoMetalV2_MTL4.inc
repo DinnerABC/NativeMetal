@@ -3583,7 +3583,19 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
             if (!a.texture) return !a.resolveTexture;
             if (a.resolveTexture && (a.texture.sampleCount <= 1 ||
                 a.resolveTexture.sampleCount != 1 || a.resolveTexture.device != a.texture.device)) return false;
-            if (a.texture.storageMode == MTLStorageModeMemoryless) return false;
+            if (a.texture.storageMode == MTLStorageModeMemoryless) {
+                // Explicit NativeMetal transient colors have private spill backing.
+                // Only the internal segments may store/load it. Never export it
+                // or advertise zero-DDR render targets to the compositor.
+                if (![a isKindOfClass:MTLRenderPassColorAttachmentDescriptor.class] ||
+                    ![a.texture isKindOfClass:NMV2Texture.class] ||
+                    a.loadAction == MTLLoadActionLoad ||
+                    (a.storeAction != MTLStoreActionDontCare &&
+                     a.storeAction != MTLStoreActionMultisampleResolve) ||
+                    (a.storeAction == MTLStoreActionMultisampleResolve && !a.resolveTexture) ||
+                    (a.resolveTexture && a.resolveTexture.storageMode == MTLStorageModeMemoryless))
+                    return false;
+            }
             if (resume) a.loadAction = MTLLoadActionLoad;
             if (suspend) {
                 a.storeAction = MTLStoreActionStore;
