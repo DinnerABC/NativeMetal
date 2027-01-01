@@ -17,7 +17,8 @@ static int run(id<MTLDevice> dev, void *dl, const char *mode) {
     REQUIRE(queue);
     uint64_t total[3]{};
     int errors=0;
-    bool unary=!strcmp(mode,"unary");
+    bool gpuUnary=!strcmp(mode,"gpu-unary");
+    bool unary=gpuUnary || !strcmp(mode,"unary");
     if (unary) REQUIRE(counts);
     auto ops=unary ? @{@18:@"softplus", @19:@"log_softmax", @20:@"abs",
                        @21:@"neg", @22:@"square", @23:@"exp"} : p9Ops();
@@ -75,7 +76,7 @@ static int run(id<MTLDevice> dev, void *dl, const char *mode) {
         std::sort(us.begin(),us.end());
         const char *backend=hits[0]==11 ? "gpu" : hits[1]==11 ? "htp" : hits[2]==11 ? "cpu" : "mixed";
         bool ok=worst<=(op==1 ? 0.03125 : 0.003) && (strcmp(mode,"cpu") || hits[2]==11);
-        if (unary) ok=ok && hits[2]==11;
+        if (unary) ok=ok && hits[gpuUnary?0:2]==11;
         errors+=!ok;
         printf("mode=%s op=%s backend=%s source=%s max_abs_err=%.9g p50_us=%.3f "
                "hits=%llu/%llu/%llu gpu_dispatches=%llu htp_dispatches=%llu fallback_dispatches=%llu ok=%d\n",

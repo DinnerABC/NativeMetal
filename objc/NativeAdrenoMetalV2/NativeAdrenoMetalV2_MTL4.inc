@@ -3435,6 +3435,7 @@ static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL u
     }
 }
 
+static bool nm4_gpu_unary(id<MTLDevice>, id<MTLCommandBuffer>, const NMV2MTL4MLDispatch &);
 static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> ucb, const NMV2MTL4MLDispatch &d);
 
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d, id<MTLHeap> heap) {
@@ -3462,6 +3463,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
             return;
         }
     }
+    if (nm4_gpu_unary(cb4->_device, cb4->_underlyingCB, d)) return;
     if (nm_v2_mtl4_try_gpu_matmul(cb4->_device, cb4->_underlyingCB, d)) return;
     // Seal prior GPU work and retain the bindings in the command segment.
     // Subsequent GPU batches and queue feedback must follow ML completion.

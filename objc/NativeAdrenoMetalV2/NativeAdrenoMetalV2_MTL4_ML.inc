@@ -2224,6 +2224,76 @@ kernel void nm_ml_gemm_f32_k32(
 }
 )MSL";
 
+// Opt-in until small dispatch overhead and more tensor shapes are measured.
+// Only accept dense FP16 matrices. The existing CPU path handles other layouts.
+static bool nm4_gpu_unary(id<MTLDevice> device, id<MTLCommandBuffer> cb, const NMV2MTL4MLDispatch &d) {
+    auto op = d.pso->_opKind;
+    if (op < NM_V2_ML_OP_SOFTPLUS || op > NM_V2_ML_OP_EXP ||
+        !d.pso->_postOps.empty() || d.tensors.size() != 2) return false;
+    const char *flag = getenv("NM_MTL4_ML_GPU_UNARY");
+    if (!flag || strcmp(flag,"1")) return false;
+    auto x = d.tensors[0], y = d.tensors[1];
+    if (!x || !y || x->_backingBuffer == y->_backingBuffer) return false;
+    NSInteger cols = x->_dims[0], rows = x->_dims[1];
+    if (cols < 1 || rows < 1 || cols > 4096 || rows > 65535 || cols*rows > 65535*128) return false;
+    for (auto t : d.tensors) {
+        if (!t->_backingBuffer || t->_rank != 2 || t->_dataType != MTLTensorDataTypeFloat16 ||
+            t->_dims[0] != cols || t->_dims[1] != rows || t->_strides[0] != 1 || t->_strides[1] != cols ||
+            (t->_bufferOffset & 15u) || t->_bufferOffset > t->_backingBuffer.length ||
+            NSUInteger(cols*rows)*2 > t->_backingBuffer.length-t->_bufferOffset) return false;
+    }
+    static const char source[] = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void nm4_unary(device const half *x [[buffer(0)]], device half *y [[buffer(1)]],
+                      constant uint4 &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.x) return;
+    if (p.z == 19) {
+        uint start = i*p.y;
+        float peak = float(x[start]);
+        for (uint j=1; j<p.y; ++j) peak=max(peak,float(x[start+j]));
+        float sum=0;
+        for (uint j=0; j<p.y; ++j) sum+=exp(float(x[start+j])-peak);
+        float scale=log(sum);
+        for (uint j=0; j<p.y; ++j) y[start+j]=half((float(x[start+j])-peak)-scale);
+        return;
+    }
+    float v=float(x[i]);
+    if (p.z == 18) v=max(v,0.0f)+log(1.0f+exp(-abs(v)));
+    else if (p.z == 20) v=abs(v);
+    else if (p.z == 21) v=-v;
+    else if (p.z == 22) v=v*v;
+    else v=exp(v);
+    y[i]=half(v);
+}
+)MSL";
+    static char key;
+    id<MTLComputePipelineState> kernel = objc_getAssociatedObject(d.pso, &key);
+    if (!kernel) {
+        NSError *error = nil;
+        auto lib = [device newLibraryWithSource:@(source) options:nil error:&error];
+        auto fn = [lib newFunctionWithName:@"nm4_unary"];
+        if (fn) kernel = [device newComputePipelineStateWithFunction:fn error:&error];
+        if (!kernel) {
+            nm_v2_oslog_err("ML GPU unary compilation failed: %s",error.localizedDescription.UTF8String ?: "");
+            return false;
+        }
+        objc_setAssociatedObject(d.pso, &key, kernel, OBJC_ASSOCIATION_RETAIN);
+    }
+    auto enc = [cb computeCommandEncoder];
+    if (!enc) return false;
+    uint32_t count = uint32_t(op == NM_V2_ML_OP_LOG_SOFTMAX ? rows : rows*cols);
+    uint32_t params[4] = {count,uint32_t(cols),uint32_t(op),0};
+    [enc setComputePipelineState:kernel];
+    [enc setBuffer:x->_backingBuffer offset:x->_bufferOffset atIndex:0];
+    [enc setBuffer:y->_backingBuffer offset:y->_bufferOffset atIndex:1];
+    [enc setBytes:params length:sizeof(params) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((count+127)/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc endEncoding];
+    nm_v2_mtl4_htp_runtime().record(op,NMV2HtpRuntime::GPU);
+    return true;
+}
+
 static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> ucb, const NMV2MTL4MLDispatch &d) {
     if (!dev || !ucb) return false;
     const char *dis = getenv("NM_MTL4_ML_DISABLE_GPU_GEMM");
