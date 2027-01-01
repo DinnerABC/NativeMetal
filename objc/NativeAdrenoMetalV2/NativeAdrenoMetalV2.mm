@@ -24362,7 +24362,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             if (b.desc_slot == NM_A740_SLOT_BUF_VA_TABLE &&
                 strcmp(b.name, "__nm_buf_va_table") == 0) {
                 fn->_usesBufferVaTable = YES;
-                if (b.buffer_size == 400u) fn->_imageblockSampleBytes = b.type_size;
+                // The sparse extension follows the same 400-byte imageblock header.
+                if (b.buffer_size == 400u || b.buffer_size == 2720u)
+                    fn->_imageblockSampleBytes = b.type_size;
             }
             if ((b.kind == NM_AIR_BIND_BUFFER_CONSTANT || b.kind == NM_AIR_BIND_ARGUMENT_BUFFER) &&
                 b.metal_index < kNMV2MaxComputeBufferSlots) {
