@@ -14,7 +14,7 @@ if len(sys.argv)>2 and sys.argv[2] and sys.argv[2]!=suite:
 legacy=(out/'head').read_text().strip()=='d4f81529e545f622cc4eb6bf3d524ca87274cb5a'
 status=dict(line.split() for line in (r/'status').read_text().splitlines())
 issues=[k for k,v in status.items() if v!='0']
-groups=dict(graphics='triangle msaa transient layered indexed combined zspill sspill mesh tile',sparse='sparse',link='link reflect',rate='oldrate rate warm',
+groups=dict(graphics='triangle msaa transient layered indexed combined zspill sspill mesh tile tile_sparse',sparse='sparse',link='link reflect',rate='oldrate rate warm',
             ml='gpu auto fused',rt='rt hwrt',regression='time write read queue depth gmem sysmem steady',steady='steady')
 if suite not in (*groups, 'all', 'perf', 'focus'):
     sys.exit('Unknown saved suite')

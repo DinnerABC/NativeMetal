@@ -55,6 +55,7 @@ if [[ $suite == all || $suite == graphics ]]; then
   run sspill env NM_P37_STENCIL=1 ./p11-arm64e "$driver"
   run mesh ./apple-mesh-arm64e "$driver"
   run tile ./stage-arm64e "$driver"
+  run tile_sparse env NATIVE_METAL_EXPERIMENTAL_PLACEMENT=1 ./stage-arm64e "$driver"
 fi
 if [[ $suite == all || $suite == sparse ]]; then
   run sparse ./access-arm64e "$driver"
