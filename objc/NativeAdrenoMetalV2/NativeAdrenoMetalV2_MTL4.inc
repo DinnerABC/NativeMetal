@@ -357,7 +357,7 @@ static inline __attribute__((always_inline)) void nm4_bind_address(
         return;
     }
     NMV2MTL4BufBinding &slot = self->_buffers[bindingIndex];
-    if (slot.tensor && slot.gpuAddress != gpuAddress) slot.tensor = nil;
+    if (slot.gpuAddress != gpuAddress && slot.tensor) slot.tensor = nil;
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
     if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
         (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
@@ -1248,7 +1248,8 @@ static inline __attribute__((always_inline)) void
 nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder *self) {
     if (!self->_enc && !nm_v2_mtl4_ensure_render_enc(self)) return;
     const bool vertexCurrent=self->_vCache.current(self->_vt);
-    if (vertexCurrent && self->_fCache.current(self->_ft)) return;
+    const bool fragmentCurrent=self->_fCache.current(self->_ft);
+    if (vertexCurrent && fragmentCurrent) return;
     // A streaming fragment constant changes address every draw. The
     // bound slot owns the resource, so these offset updates need no ARC.
     __unsafe_unretained NMV2RenderCommandEncoder *re = self->_rawEnc;
@@ -1272,10 +1273,10 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
             return;
         }
     }
-    if (self->_vt || self->_vCache.table) {
+    if (!vertexCurrent && (self->_vt || self->_vCache.table)) {
         nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_vt, &self->_vCache, NO);
     }
-    if (self->_ft || self->_fCache.table) {
+    if (!fragmentCurrent && (self->_ft || self->_fCache.table)) {
         nm_v2_mtl4_bind_render_table(self->_enc, self->_rawEnc, self->_ft, &self->_fCache, YES);
     }
 }
