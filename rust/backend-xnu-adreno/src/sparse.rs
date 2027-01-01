@@ -24,6 +24,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         pages: u64,
         page: u64,
     ) -> Result<SparseRange<'_, T>, XnuAdrenoError> {
+        self.ensure_open()?;
         if pages == 0 || !matches!(page, 16384 | 65536 | 262144) {
             return Err(XnuAdrenoError::InvalidArgument("invalid sparse extent"));
         }
@@ -283,13 +284,13 @@ mod tests {
         {
             let mut pages = device.reserve_sparse(2, 16384).unwrap();
             pages.bind(0).unwrap();
-            pages.backend.transport_mut().fail_method = Some(method::WAIT_FENCE);
+            *pages.backend.mock_controls().unwrap().fail_method = Some(method::WAIT_FENCE);
             assert!(pages.write_word(0, 17).is_err());
             assert!(pages.pending.is_some());
             assert!(pages.unbind(0).is_err());
             assert!(pages.bind(1).is_err());
             assert_eq!(pages.resident_bytes(), 16384);
-            pages.backend.transport_mut().fail_method = None;
+            *pages.backend.mock_controls().unwrap().fail_method = None;
             pages.unbind(0).unwrap();
             assert!(pages.pending.is_none());
         }
@@ -317,13 +318,13 @@ mod tests {
                 assert!(pages.write_word(offset, 42).is_err());
             }
             assert!(pages.bind(2).is_err() && pages.bind(3).is_err());
-            pages.backend.transport_mut().fail_method = Some(method::BO_FREE);
+            *pages.backend.mock_controls().unwrap().fail_method = Some(method::BO_FREE);
             assert!(pages.unbind(0).is_err());
             assert!(pages.bind(0).is_err());
-            pages.backend.transport_mut().fail_method = Some(method::BO_MAP);
+            *pages.backend.mock_controls().unwrap().fail_method = Some(method::BO_MAP);
             assert!(pages.bind(1).is_err());
             assert_eq!(pages.resident_bytes(), 32768);
-            pages.backend.transport_mut().fail_method = None;
+            *pages.backend.mock_controls().unwrap().fail_method = None;
             pages.unbind(0).unwrap();
             assert_eq!(pages.bind(0).unwrap(), base);
         }

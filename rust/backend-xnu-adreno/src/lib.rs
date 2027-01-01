@@ -5918,7 +5918,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.pm4_ring_submit_pinned = false;
         }
         // Even a failed queue teardown can be superseded by user-client close.
-        self.transport.close_connection()
+        self.transport.close_connection()?;
+        // Keep tile backing alive through a failed close until the transport
+        // confirms the kernel no longer references imported pages.
+        self.placements.clear();
+        self.placement_window = None;
+        Ok(())
     }
 
     fn shutdown_queue(&mut self) {

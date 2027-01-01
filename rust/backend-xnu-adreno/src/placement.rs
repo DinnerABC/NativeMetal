@@ -55,6 +55,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     // A disjoint aligned aperture lets indirect GPU addresses select the
     // residency directory without relying on the originating Metal slot.
     pub fn placement_window(&mut self) -> Result<u64, Error> {
+        self.ensure_open()?;
         if let Some((base, _)) = &self.placement_window {
             return Ok(*base);
         }
@@ -69,6 +70,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         bytes: u64,
         page: u64,
     ) -> Result<NmResourceDescriptor, Error> {
+        self.ensure_open()?;
         if !matches!(page, 16384 | 65536 | 262144) || bytes == 0 || bytes % page != 0 {
             return Err(INVALID);
         }
@@ -266,6 +268,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         ops: &[[u64; 4]],
         flags: &mut [u32],
     ) -> Result<(), Error> {
+        self.ensure_open()?;
         let d = self.placement(dst)?;
         if d.heap || d.bytes / TILE != flags.len() as u64 {
             return Err(INVALID);
@@ -378,18 +381,35 @@ mod tests {
         assert_eq!(flags, [0, 1, 0, 0]);
         assert_eq!(b.placement_bytes(h.id), TILE);
         assert!(Arc::ptr_eq(&old, &b.placements[&d.id].live[&1].tile));
-        b.transport_mut().fail_method = Some(method::BO_MAP);
+        *b.mock_controls().unwrap().fail_method = Some(method::BO_MAP);
         assert!(
             b.placement_batch(d, Some(h), &[[1, 1, 1, 1]], &mut flags)
                 .is_err()
         );
         assert_eq!(flags, [0; 4]);
-        b.transport_mut().fail_method = None;
+        *b.mock_controls().unwrap().fail_method = None;
         b.placement_batch(d, None, &[[3, 1, 0, 0]], &mut flags)
             .unwrap();
         assert_eq!(flags, [0, 1, 0, 0]);
         assert!(Arc::ptr_eq(&old, &b.placements[&d.id].live[&1].tile));
     }
+    #[test]
+    fn placement_retirement_and_terminal_close() {
+        let mut b = XnuAdrenoBackend::new(crate::transport::MockXnuTransport::default(), 1).unwrap();
+        let heap = b.placement_alloc(true, TILE, TILE).unwrap().token;
+        let dst = b.placement_alloc(false, TILE, TILE).unwrap().token;
+        b.placement_update(dst, 0, 1, Some(heap), 0).unwrap();
+        let prep = b.prepare_free_bo(dst).unwrap();
+        assert!(prep.handle == 0 && prep.iova_range.is_none());
+        assert!(!b.placements.contains_key(&dst.id));
+        b.finish_free_bo(super::super::PreparedBoFreeOutcome { prep, result: Ok(()) }).unwrap();
+        b.close_connection().unwrap();
+        assert!(b.placements.is_empty());
+        assert!(b.placement_window().is_err());
+        assert!(b.placement_alloc(true, TILE, TILE).is_err());
+        assert!(b.reserve_sparse(1, TILE).is_err());
+    }
+
     #[test]
     fn placement_alias_lifetime() {
         let mut b =
