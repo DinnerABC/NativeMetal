@@ -8355,7 +8355,7 @@ private:
         if (name=="air.reset_render_command")
             return lower_render_command(args,RenderCmdOp::Reset);
 
-        if (starts_with(name, "__tensorops_impl_matmul2d_op_") ||
+        if (starts_with(name, "__tensorops_impl_matmul2d_op_") || starts_with(name, "__tensorops_impl_convolution2d_op_") ||
             name == "air.get_descriptor_size_tensor" || name.find("_private_tensor.") != std::string::npos)
             return lower_tensor_ops(name, args, out);
 

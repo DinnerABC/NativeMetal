@@ -93,6 +93,84 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         auto *off=nir_iadd(&b_,nir_imul(&b_,v.sx,x),nir_imul(&b_,v.sy,y));
         return nir_iadd(&b_,v.base,nir_u2u64(&b_,off));
     };
+    // Direct channels-last convolution, OIWH weights, single group,
+    // centered kernel, unit dilation and stride. All resource strides are bytes.
+    if (name=="__tensorops_impl_convolution2d_op_run_dv_f16_dv_f16_dv_f32") {
+        if (a.size()!=9 || !constant(2,0) || !constant(4,0) || !constant(6,0) ||
+            !a[0].is_ptr || !a[8].is_ptr) return unsupported();
+        nir_def *param[19], *origin[2];
+        for (unsigned i=0;i<19;i++) {
+            if (i==17) continue; // padding around the one-byte bool
+            if (!read(a[0].ptr,i*4,param[i])) return false;
+        }
+        for (unsigned i=0;i<2;i++) if (!read(a[8].ptr,i*4,origin[i])) return false;
+        struct Tensor { nir_def *base,*stride[4],*dim[4]; } t[3];
+        for (unsigned i=0;i<3;i++) {
+            auto &arg=a[1+i*2];
+            AirVal v{}; nir_def *lo,*hi;
+            if (!arg.is_ptr || !lower_load(arg.ptr,device,8,v) || !v.is_ptr ||
+                !read(v.ptr,0,lo) || !read(v.ptr,4,hi)) return false;
+            t[i].base=nir_pack_64_2x32_split(&b_,lo,hi);
+            for (unsigned j=0;j<4;j++)
+                if (!read(v.ptr,8+4*j,t[i].stride[j]) || !read(v.ptr,40+4*j,t[i].dim[j])) return false;
+        }
+        auto addr=[&](Tensor &v,nir_def *c,nir_def *x,nir_def *y,nir_def *z) {
+            nir_def *coords[]={c,x,y,z},*off=nir_imm_int(&b_,0);
+            for (unsigned i=0;i<4;i++) off=nir_iadd(&b_,off,nir_imul(&b_,coords[i],v.stride[i]));
+            return nir_iadd(&b_,v.base,nir_u2u64(&b_,off));
+        };
+        auto stop=[&](nir_def *cond) {
+            auto *test=nir_push_if(&b_,cond); nir_jump(&b_,nir_jump_break); nir_pop_if(&b_,test);
+        };
+        auto *valid=nir_imm_true(&b_);
+        for (unsigned i=10;i<=16;i++) valid=nir_iand(&b_,valid,nir_ieq_imm(&b_,param[i],i<12?0:1));
+        for (unsigned j=0;j<4;j++) {
+            valid=nir_iand(&b_,valid,nir_uge(&b_,t[0].dim[j],param[j+4]));
+            valid=nir_iand(&b_,valid,nir_uge(&b_,t[1].dim[j],param[j==0?0:j==1?4:j+6]));
+            valid=nir_iand(&b_,valid,nir_uge(&b_,t[2].dim[j],param[j]));
+        }
+        valid=nir_iand(&b_,valid,nir_uge(&b_,param[7],param[3]));
+        auto *guard=nir_push_if(&b_,valid);
+        auto *wg=nir_load_workgroup_size(&b_);
+        auto *step=nir_umin(&b_,nir_load_subgroup_size(&b_),nir_imul(&b_,nir_channel(&b_,wg,0),
+                     nir_imul(&b_,nir_channel(&b_,wg,1),nir_channel(&b_,wg,2))));
+        auto *index=create_temp_var(glsl_uint_type(),"conv_index");
+        auto *inner=create_temp_var(glsl_uint_type(),"conv_k");
+        auto *acc=create_temp_var(glsl_float_type(),"conv_sum");
+        nir_store_var(&b_,index,nir_load_subgroup_invocation(&b_),1);
+        auto *outer=nir_push_loop(&b_);
+        auto *i=nir_load_var(&b_,index);
+        auto *q=nir_udiv(&b_,i,param[0]),*row=nir_udiv(&b_,q,param[1]);
+        auto *n=nir_udiv(&b_,row,param[2]);
+        stop(nir_uge(&b_,n,param[3]));
+        auto *o=nir_umod(&b_,i,param[0]), *x=nir_umod(&b_,q,param[1]), *y=nir_umod(&b_,row,param[2]);
+        nir_store_var(&b_,acc,nir_imm_float(&b_,0),1);
+        nir_store_var(&b_,inner,nir_imm_int(&b_,0),1);
+        auto *loop=nir_push_loop(&b_);
+        auto *k=nir_load_var(&b_,inner);
+        auto *c=nir_umod(&b_,k,param[4]), *filter=nir_udiv(&b_,k,param[4]);
+        auto *kx=nir_umod(&b_,filter,param[8]), *ky=nir_udiv(&b_,filter,param[8]);
+        stop(nir_uge(&b_,ky,param[9]));
+        auto coord=[&](nir_def *pos,nir_def *ix,unsigned axis) {
+            return nir_isub(&b_,nir_iadd(&b_,nir_iadd(&b_,pos,ix),origin[axis]),nir_ushr_imm(&b_,param[8+axis],1));
+        };
+        auto *sx=coord(x,kx,0), *sy=coord(y,ky,1);
+        auto *inside=nir_push_if(&b_,nir_iand(&b_,nir_ult(&b_,sx,param[5]),nir_ult(&b_,sy,param[6])));
+        struct _nir_load_global_indices rd{}; rd.align_mul=2;
+        auto *u=_nir_build_load_global(&b_,1,16,addr(t[0],c,sx,sy,n),rd);
+        auto *v=_nir_build_load_global(&b_,1,16,addr(t[1],o,c,kx,ky),rd);
+        auto *val=nir_fmul(&b_,nir_f2f32(&b_,u),nir_f2f32(&b_,v));
+        nir_store_var(&b_,acc,nir_fadd(&b_,val,nir_load_var(&b_,acc)),1);
+        nir_pop_if(&b_,inside);
+        nir_store_var(&b_,inner,nir_iadd_imm(&b_,k,1),1);
+        nir_pop_loop(&b_,loop);
+        struct _nir_store_global_indices wr{}; wr.align_mul=4; wr.write_mask=1;
+        _nir_build_store_global(&b_,nir_load_var(&b_,acc),addr(t[2],o,x,y,n),wr);
+        nir_store_var(&b_,index,nir_iadd(&b_,i,step),1);
+        nir_pop_loop(&b_,outer);
+        nir_pop_if(&b_,guard);
+        return true;
+    }
     // Device tensor ABI v3, direct rank-two half inputs and float output.
     const bool bfloat=name=="__tensorops_impl_matmul2d_op_run_dv_b16_dv_b16_dv_f32_v3";
     if (bfloat || name=="__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32_v3") {
