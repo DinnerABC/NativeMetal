@@ -3664,6 +3664,22 @@ private:
                     mark_compact_slot_used(arg.location_index);
                     record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
                 }
+                if (arg.compute_stage_input) {
+                    // Direct grid-X stage-in. Layout is validated when creating the PSO.
+                    if (entry_.stage!=AirStage::Compute || !arg.has_location_index ||
+                        arg.type_name!="float2" || arg.location_index>=31)
+                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,"unsupported compute stage-in layout");
+                    auto *gid=nir_iadd(&b_,nir_imul(&b_,nir_load_workgroup_id(&b_),nir_load_workgroup_size(&b_)),
+                                       nir_load_local_invocation_id(&b_));
+                    auto address=av.ptr;
+                    address.byte_offset=nir_ishl_imm(&b_,nir_channel(&b_,gid,0),3);
+                    address.pointee_tid=tid;
+                    AirVal value{};
+                    if (!lower_load(address,tid,4,value) || !value.ssa) return false;
+                    av=value;
+                    av.type_id=tid;
+                    break;
+                }
                 // Object dispatches share one allocation. Each child dispatch
                 // rebinds its own payload and record range at the encoder.
                 if ((entry_.object_stage && arg.location_index>=14) ||

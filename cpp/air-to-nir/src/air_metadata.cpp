@@ -149,7 +149,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             key == "air.payload" || key == "air.primitive_id" || key == "air.curve_parameter" ||
             key == "air.min_distance" || key == "air.max_distance" || key == "air.geometry_id" ||
             key == "air.barycentric_coord") arg.intersection_semantic = key;
-        if (key == "air.buffer" || key == "air.tensor") {
+        if (key == "air.stage_in") {
+            arg.kind=AirArgKind::Buffer;
+            arg.compute_stage_input=true;
+            arg.address_space=1;
+            arg.access=1;
+        } else if (key == "air.buffer" || key == "air.tensor") {
             arg.kind = AirArgKind::Buffer;
         } else if (key == "air.constant") {
             arg.kind = AirArgKind::Buffer;

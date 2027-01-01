@@ -271,6 +271,7 @@ struct AirArgBufField {
 };
 
 struct AirArgMeta {
+    bool compute_stage_input = false;
     std::string intersection_semantic;
     uint32_t arg_index = 0;
     AirArgKind kind = AirArgKind::Unknown;

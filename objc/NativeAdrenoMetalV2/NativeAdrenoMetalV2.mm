@@ -34557,6 +34557,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     id passTextures[20] = {};
     NSUInteger passTextureCount = 0u;
     const uint32_t renderArrayLen = (uint32_t)desc.renderTargetArrayLength;
+    // GMEM tile resolve covers one slice. Layer exports require an array-pitched MRT.
+    if (renderArrayLen>1) rp.render_mode=NM_RENDER_MODE_SYSMEM;
     const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
     NMV2SingleSampleResolveCopy ssResolveCopies[10]{};
     uint32_t ssResolveCount = 0u;
@@ -53980,6 +53982,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     bool strict=(options & MTLPipelineOptionFailOnBinaryArchiveMiss)!=0;
     NSDictionary *tables=nm_classic_tables(descriptor.binaryArchives,self,strict);
     NMArchiveScope classic(false,strict ? tables:nil,(!strict && tables && !nmArchive) ? @[tables[@"shaders"]]:nil);
+    auto sio=descriptor.stageInputDescriptor;
+    if (sio) for (NSUInteger i=0;i<31;i++) {
+        auto attr=sio.attributes[i];
+        if (attr.format==MTLAttributeFormatInvalid) continue;
+        auto layout=sio.layouts[i];
+        if (attr.format!=MTLAttributeFormatFloat2 || attr.offset || attr.bufferIndex!=i ||
+            layout.stride!=8 || layout.stepFunction!=MTLStepFunctionThreadPositionInGridX || layout.stepRate!=1) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported compute stage input layout");
+            return nil;
+        }
+    }
     id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
                                                                  linkedFunctions:descriptor.linkedFunctions
                                                               preloadedLibraries:descriptor.preloadedLibraries
