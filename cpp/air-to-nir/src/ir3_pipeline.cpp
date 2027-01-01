@@ -11643,7 +11643,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return 0ULL;
     }();
     struct ir3_shader_options sh_opts{};
-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+    // Metal vote_t cannot represent all lanes of a double wave.
+    if (res.meta.uses_vote_mask || (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread

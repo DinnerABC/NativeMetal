@@ -10852,6 +10852,7 @@ private:
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
+            meta_.uses_vote_mask = true;
             if (func_uses_sgm_) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
@@ -10864,6 +10865,7 @@ private:
             return true;
         }
         if (starts_with(op, "air.simd_active_threads_mask")) {
+            meta_.uses_vote_mask = true;
             if (func_uses_sgm_) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
