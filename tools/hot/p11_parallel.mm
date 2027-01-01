@@ -18,6 +18,8 @@ int main(int argc, char **argv) {
         vs.name = @"vertexShader";
         fs.name = @"fragmentShader";
         bool msaa = getenv("NM_P20_MSAA") != nullptr;
+        bool depth=getenv("NM_P37_DEPTH"), stencil=getenv("NM_P37_STENCIL");
+        bool overlap=depth || stencil;
         bool layered = getenv("NM_P36_LAYERED") != nullptr;
         auto desc = [MTL4RenderPipelineDescriptor new];
         if (layered) desc.maxVertexAmplificationCount=2;
@@ -67,14 +69,43 @@ int main(int argc, char **argv) {
             rp.colorAttachments[0].resolveTexture = tex;
             rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
         }
+        id<MTLDepthStencilState> ds=nil;
+        if (overlap) {
+            td.storageMode=MTLStorageModeMemoryless;
+            td.pixelFormat=depth ? MTLPixelFormatDepth32Float : MTLPixelFormatStencil8;
+            auto transient=[d newTextureWithDescriptor:td];
+            REQUIRE(transient && transient.storageMode==MTLStorageModeMemoryless);
+            [rs addAllocation:transient];
+            auto state=[MTLDepthStencilDescriptor new];
+            if (depth) {
+                rp.depthAttachment.texture=transient;
+                rp.depthAttachment.loadAction=MTLLoadActionClear;
+                rp.depthAttachment.clearDepth=1;
+                rp.depthAttachment.storeAction=MTLStoreActionDontCare;
+                state.depthCompareFunction=MTLCompareFunctionLess;
+                state.depthWriteEnabled=YES;
+            } else {
+                rp.stencilAttachment.texture=transient;
+                rp.stencilAttachment.loadAction=MTLLoadActionClear;
+                rp.stencilAttachment.clearStencil=0;
+                rp.stencilAttachment.storeAction=MTLStoreActionDontCare;
+                auto sd=[MTLStencilDescriptor new];
+                sd.stencilCompareFunction=MTLCompareFunctionEqual;
+                sd.depthStencilPassOperation=MTLStencilOperationIncrementClamp;
+                state.frontFaceStencil=state.backFaceStencil=sd;
+            }
+            ds=[d newDepthStencilStateWithDescriptor:state];
+            REQUIRE(ds);
+        }
         [rs addAllocation:tex];
         [rs addAllocation:size];
         auto ad = [MTL4ArgumentTableDescriptor new];
         ad.maxBufferBindCount = 2;
         id<MTL4ArgumentTable> tables[3];
         for (int i=0; i<3; i++) {
-            float x = (i-1)*80;
+            float x = overlap ? 0 : (i-1)*80;
             VertexData verts[] = {{{x-32,-80},{1,0,0,1}},{{x+32,-80},{0,1,0,1}},{{x,80},{0,0,1,1}}};
+            if (overlap) for (auto &v:verts) v=VertexData{v.position,{float(i==0),float(i==1),float(i==2),1}};
             auto vb = [d newBufferWithBytes:verts length:sizeof(verts) options:MTLResourceStorageModeShared];
             tables[i] = [d newArgumentTableWithDescriptor:ad error:&err];
             REQUIRE(vb && tables[i]);
@@ -97,6 +128,7 @@ int main(int argc, char **argv) {
                 auto enc = [cb renderCommandEncoderWithDescriptor:rp options:flags];
                 REQUIRE(enc);
                 [enc setRenderPipelineState:pso];
+                if (ds) [enc setDepthStencilState:ds];
                 if (layered) {
                     MTLVertexAmplificationViewMapping views[2]={};
                     views[1].renderTargetArrayIndexOffset=1;
@@ -141,7 +173,9 @@ int main(int argc, char **argv) {
                     if (k%256>=128 || k/256>=128) REQUIRE(!(((uint32_t*)buf.contents)[k]&0xffffff));
                 continue;
             }
-            REQUIRE(covered[0]>4000 && covered[1]>4000 && covered[2]>4000);
+            if (overlap) {
+                REQUIRE(covered[1]>4000 && ((uint32_t*)buf.contents)[128*256+128]==0xffff0000u);
+            } else REQUIRE(covered[0]>4000 && covered[1]>4000 && covered[2]>4000);
             if (reference) REQUIRE([reference isEqual:data]);
             reference = data;
             }
