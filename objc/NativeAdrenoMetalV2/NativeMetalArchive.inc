@@ -265,6 +265,7 @@ static NMV2MTL4BinaryFunction *nm_binary_function(id<MTLDevice> device, MTL4Bina
 @end
 
 @interface NMV2MTL4Archive : NMV2Object <MTL4Archive> {
+@public
     NSDictionary *_data, *_byName, *_variants;
     id<MTL4Compiler> _compiler;
 }

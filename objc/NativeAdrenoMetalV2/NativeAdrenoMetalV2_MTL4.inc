@@ -4533,6 +4533,11 @@ static id<MTLFunction> nm_v2_mtl4_resolve_function(MTL4FunctionDescriptor *fd, N
 }
 
 #include "NativeMetalArchive.inc"
+static NSString *nm_classic_version(id<MTLDevice> dev) { return nm_archive_version(dev); }
+static NSDictionary *nm_classic_read(id<MTLDevice> dev, NSURL *url, NSError **err) {
+    auto archive=[[NMV2MTL4Archive alloc] initWithDevice:dev url:url error:err];
+    return archive ? archive->_data : nil;
+}
 
 @interface NMV2MTL4CompilerTask : NMV2Object <MTL4CompilerTask> {
 @public

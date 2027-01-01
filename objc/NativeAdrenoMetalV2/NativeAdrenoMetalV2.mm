@@ -14325,7 +14325,13 @@ static inline void nm_v2_note_sync_diag(std::atomic<uint64_t> &counter, bool for
     }
 }
 
+static NSDictionary *nm_classic_read(id<MTLDevice>,NSURL *,NSError **);
+static NSString *nm_classic_version(id<MTLDevice>);
 @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
+@public
+    NMV2Lock _lock;
+    NSMutableDictionary *_shaders, *_pipelines;
+    NSUInteger _bytes;
 @public
     __weak id<MTLDevice> _device;
 }
@@ -27909,21 +27915,51 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 - (id<MTLDevice>)device { return _device; }
 @end
 
+static NSDictionary *nm_classic_tables(NSArray *archives, id device, bool strict) {
+    if (!archives.count && !strict) return nil;
+    NSMutableDictionary *shaders=[NSMutableDictionary new], *psos=[NSMutableDictionary new];
+    for (NMV2BinaryArchive *archive in archives) {
+        if (![archive isKindOfClass:NMV2BinaryArchive.class] || archive.device!=device) continue;
+        NMV2_LOCK(archive) {
+            [shaders addEntriesFromDictionary:archive->_shaders];
+            [psos addEntriesFromDictionary:archive->_pipelines];
+        }
+    }
+    return @{@"pipelines":psos,@"shaders":shaders};
+}
 @implementation NMV2BinaryArchive
+- (BOOL)capture:(id)d compute:(BOOL)compute error:(NSError **)error {
+    NMArchiveScope scope(true);
+    if (compute ? ![_device newComputePipelineStateWithDescriptor:d error:error]
+                : ![_device newRenderPipelineStateWithDescriptor:d error:error]) return NO;
+    if (scope.overflow || !scope.pipeline || !scope.records.count) {
+        if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"No relocatable shader snapshot");
+        return NO;
+    }
+    NMV2_LOCK(self) {
+        NSUInteger extra=_pipelines[scope.pipeline]?0:scope.pipeline.length*2+128;
+        for (NSString *key in scope.records)
+            if (!_shaders[key]) extra+=[scope.records[key] length]+256;
+        if (extra>kNMArchiveLimit-_bytes) {
+            if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Archive size limit exceeded");
+            return NO;
+        }
+        _bytes+=extra;
+        [_shaders addEntriesFromDictionary:scope.records];
+        _pipelines[scope.pipeline]=@YES;
+    }
+    return YES;
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLBinaryArchive"; }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)options { return 0; }
 - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                             error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
+    return [self capture:descriptor compute:YES error:error];
 }
 - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                            error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
+    return [self capture:descriptor compute:NO error:error];
 }
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                           library:(id<MTLLibrary>)library
@@ -27933,9 +27969,19 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     return NO;
 }
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
-    (void)url;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
+    if (!url.isFileURL) {
+        if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected a file URL"); return NO;
+    }
+    NSMutableDictionary *state=[nm_classic_tables(@[self],_device,true) mutableCopy];
+    state[@"version"]=nm_classic_version(_device);
+    NSData *body=[NSPropertyListSerialization dataWithPropertyList:state format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
+    if (!body || body.length>kNMArchiveLimit-32 || ![state[@"pipelines"] count]) {
+        if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Empty or oversized archive"); return NO;
+    }
+    unsigned char digest[32]; CC_SHA256(body.bytes,(CC_LONG)body.length,digest);
+    NSMutableData *file=[NSMutableData dataWithBytes:digest length:32];
+    [file appendData:body];
+    return [file writeToURL:url options:NSDataWritingAtomic error:error];
 }
 @end
 
@@ -46913,7 +46959,7 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
 - (BOOL)supportsInt64 { return YES; }
 - (BOOL)supportsYCBCRFormats { return NO; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
-- (BOOL)supportsBinaryArchives { return NO; }
+- (BOOL)supportsBinaryArchives { return YES; }
 - (BOOL)supportsPipelineLibraries { return NO; }
 - (BOOL)supportsLargeFramebufferConfigs { return YES; }
 - (BOOL)isLargeMRTSupported { return YES; }
@@ -53594,7 +53640,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     NMV2_LOCK(st) {
-        id cached = nm4PrivateState ? nil : nm_v2_find_pipeline_locked(st, cacheKey);
+        id cached = (nm4PrivateState || nmArchive) ? nil : nm_v2_find_pipeline_locked(st, cacheKey);
         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
             return (id<MTLComputePipelineState>)cached;
         }
@@ -53827,6 +53873,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute pipeline descriptor is nil");
         return nil;
     }
+    bool strict=(options & MTLPipelineOptionFailOnBinaryArchiveMiss)!=0;
+    NSDictionary *tables=nm_classic_tables(descriptor.binaryArchives,self,strict);
+    NMArchiveScope classic(false,strict ? tables:nil,(!strict && tables && !nmArchive) ? @[tables[@"shaders"]]:nil);
     id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
                                                                  linkedFunctions:descriptor.linkedFunctions
                                                               preloadedLibraries:descriptor.preloadedLibraries
@@ -54494,7 +54543,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     NMV2_LOCK(st) {
-        id cached = nm4PrivateState ? nil : nm_v2_find_pipeline_locked(st, cacheKey);
+        id cached = (nm4PrivateState || nmArchive) ? nil : nm_v2_find_pipeline_locked(st, cacheKey);
         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
             return (id<MTLRenderPipelineState>)cached;
         }
@@ -55900,6 +55949,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                              error:(NSError **)error {
     (void)options;
     if (reflection) *reflection = nil;
+    bool strict=(options & MTLPipelineOptionFailOnBinaryArchiveMiss)!=0;
+    NSDictionary *tables=nm_classic_tables(descriptor.binaryArchives,self,strict);
+    NMArchiveScope classic(false,strict ? tables:nil,(!strict && tables && !nmArchive) ? @[tables[@"shaders"]]:nil);
     id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
     if (pso && reflection) *reflection = ((NMV2RenderPipelineState *)pso).reflection;
     return pso;
@@ -56156,12 +56208,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                  error:(NSError **)error {
-    (void)descriptor;
-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
-    if (error) {
-        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    }
-    return nil;
+    if (!descriptor) return nil;
+    NSDictionary *data=descriptor.url ? nm_classic_read((id<MTLDevice>)self,descriptor.url,error) : @{};
+    if (!data) return nil;
+    NMV2BinaryArchive *archive=[NMV2BinaryArchive new];
+    archive->_device=(id<MTLDevice>)self;
+    archive->_pipelines=[data[@"pipelines"] mutableCopy] ?: [NSMutableDictionary new];
+    archive->_shaders=[data[@"shaders"] mutableCopy] ?: [NSMutableDictionary new];
+    for (NSData *blob in archive->_shaders.allValues) archive->_bytes+=blob.length+256;
+    if (archive->_bytes>kNMArchiveLimit) return nil;
+    return archive;
 }
 
 // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /
