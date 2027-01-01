@@ -2527,6 +2527,7 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
 }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    if (state && state == _pso) return;
     _pso = state;
     if (_computeEnc) [_computeEnc setComputePipelineState:state];
 }
