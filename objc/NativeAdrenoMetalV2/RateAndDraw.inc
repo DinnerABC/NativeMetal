@@ -189,6 +189,7 @@ struct NMCPUCommand {
 @interface NMCPUICB : NSObject { std::mutex _arenaLock; }
 @property(atomic,strong) NMDrawRecords *gpuRecords;
 @property(atomic) BOOL cpuAuthored;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber *,id<MTLRenderPipelineState>> *pipelines;
 - (NMDrawRecords *)exposeRecords;
 @property(nonatomic,strong) id<MTLBuffer> storage;
 @property(nonatomic) MTLIndirectCommandType type;
@@ -201,7 +202,11 @@ struct NMCPUCommand {
 @property(nonatomic) NSUInteger index;
 @end
 @implementation NMCPUCommandSlot
-- (void)reset { _owner.commands[_index] = {}; }
+- (void)reset { [_owner resetWithRange:NSMakeRange(_index,1)]; }
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+    if (state.device!=_owner.storage.device) return;
+    _owner.pipelines[@(_index)]=state;
+}
 - (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n
          instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
     _owner.cpuAuthored = YES;
@@ -237,6 +242,11 @@ struct NMCPUCommand {
 - (NMCPUCommand *)commands { return (NMCPUCommand *)_storage.contents; }
 - (void)resetWithRange:(NSRange)range {
     if (!range.location && range.length == self.size) self.cpuAuthored = NO;
+    if (range.location>self.size || range.length>self.size-range.location) return;
+    if (_pipelines.count) {
+        for (NSNumber *i in _pipelines.allKeys)
+            if (NSLocationInRange(i.unsignedIntegerValue,range)) [_pipelines removeObjectForKey:i];
+    }
     [self.gpuRecords resetWithRange:range];
     if (range.location <= self.size && range.length <= self.size - range.location)
         memset(self.commands + range.location, 0, range.length * sizeof(NMCPUCommand));

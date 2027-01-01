@@ -44341,6 +44341,26 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
 // producer segment and replay the dependent render pass in an ordered segment
 // after the producer finishes on the GPU (zero fake draws, real GPU data).
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if ([(id)buffer isKindOfClass:NMCPUICB.class]) {
+        NMCPUICB *icb=(NMCPUICB *)buffer;
+        if (icb.pipelines) {
+            if (_ended || range.location>icb.size || range.length>icb.size-range.location) {
+                [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Invalid CPU draw range"]; return;
+            }
+            for (NSUInteger i=range.location;i<NSMaxRange(range);++i) {
+                auto cmd=icb.commands[i];
+                if (!cmd.kind) continue;
+                auto state=icb.pipelines[@(i)];
+                if (!state || cmd.kind!=MTLIndirectCommandTypeDraw) {
+                    [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Missing indirect pipeline"]; return;
+                }
+                [self setRenderPipelineState:state];
+                [self drawPrimitives:cmd.primitive vertexStart:cmd.first vertexCount:cmd.count
+                      instanceCount:cmd.instances baseInstance:cmd.base];
+            }
+            return;
+        }
+    }
     NMDrawRecords *records = nm_gpu_records(buffer, NO);
     if (_ended || !_slots || !records) return;
     if (range.location>records.size || range.length>records.size-range.location) {
@@ -56233,13 +56253,17 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {
-    if (descriptor.inheritBuffers && descriptor.inheritPipelineState && maxCount &&
+    const bool ownDraw = descriptor.commandTypes==MTLIndirectCommandTypeDraw &&
+        !descriptor.inheritPipelineState && !descriptor.maxVertexBufferBindCount &&
+        !descriptor.maxFragmentBufferBindCount;
+    if ((ownDraw || (descriptor.inheritBuffers && descriptor.inheritPipelineState)) && maxCount &&
         maxCount <= 1048576 && !(options & MTLResourceStorageModeMask) &&
         (descriptor.commandTypes == MTLIndirectCommandTypeDraw ||
          descriptor.commandTypes == MTLIndirectCommandTypeConcurrentDispatch ||
          descriptor.commandTypes == MTLIndirectCommandTypeConcurrentDispatchThreads)) {
         auto icb = [NMCPUICB new];
         icb.type = descriptor.commandTypes;
+        if (ownDraw) icb.pipelines=[NSMutableDictionary new];
         icb.storage = [(id<MTLDevice>)self newBufferWithLength:maxCount * sizeof(NMCPUCommand) options:options];
         if (!icb.storage.contents) return nil;
         [icb resetWithRange:NSMakeRange(0, maxCount)];
