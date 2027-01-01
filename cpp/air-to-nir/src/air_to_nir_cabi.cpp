@@ -616,7 +616,7 @@ const char *nm_air_compiler_revision(void) {
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
         // v136 includes a layer count header for guarded dynamic rate decoding.
-        std::string tag = "air-to-nir-v138-direct-mpp-ij-vote64-primitive-vft1-icb2-occ1-nulltex-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v139-direct-mpp-ij-vote64-primitive-vft1-icb2-occ1-nulltex-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         const char *leafOpt=std::getenv("NM_A740_HW_LEAF");

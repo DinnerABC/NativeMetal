@@ -8394,7 +8394,25 @@ private:
             return true;
         }
 
+        if (name=="air.mul_hi.u.i64" && args.size()==2 && args[0].ssa && args[1].ssa) {
+            // Base 2^32 schoolbook product. Both middle additions fit in 64 bits.
+            auto lo=[&](nir_def *v){return nir_unpack_64_2x32_split_x(&b_,v);};
+            auto hi=[&](nir_def *v){return nir_unpack_64_2x32_split_y(&b_,v);};
+            auto mul=[&](nir_def *x,nir_def *y){
+                return nir_pack_64_2x32_split(&b_,nir_imul(&b_,x,y),nir_umul_high(&b_,x,y));
+            };
+            auto *x=args[0].ssa, *y=args[1].ssa;
+            auto *t=nir_iadd(&b_,mul(hi(x),lo(y)),nir_u2u64(&b_,hi(mul(lo(x),lo(y)))));
+            auto *u=nir_iadd(&b_,mul(lo(x),hi(y)),nir_u2u64(&b_,lo(t)));
+            out.ssa=nir_iadd(&b_,mul(hi(x),hi(y)),nir_iadd(&b_,nir_u2u64(&b_,hi(t)),nir_u2u64(&b_,hi(u))));
+            return true;
+        }
         if (bf16_lowering_enabled()) {
+            if (args.size()==1 && args[0].ssa && (name=="air.convert.f.bf16.u.i32" || name=="air.convert.f.bf16.s.i32")) {
+                auto *v=args[0].ssa;
+                out.ssa=f32_to_bf16(name=="air.convert.f.bf16.u.i32" ? nir_u2f32(&b_,v) : nir_i2f32(&b_,v));
+                return true;
+            }
             bool any_bf16 = is_bf16_type(inst.type_id);
             for (size_t i = 0; !any_bf16 && i < args.size(); ++i) {
                 any_bf16 = is_bf16_type(args[i].type_id);
@@ -10857,6 +10875,7 @@ private:
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
             const bool all = op == "air.simd_all";
+            if (!func_uses_sgm_) meta_.uses_vote_mask = true;
             if (func_uses_sgm_) {
                 // Ballot only active invocations. Each word corresponds to one
                 // logical 32-lane group, even when the physical wave has 128 lanes.

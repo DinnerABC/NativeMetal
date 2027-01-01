@@ -94,7 +94,8 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         return nir_iadd(&b_,v.base,nir_u2u64(&b_,off));
     };
     // Device tensor ABI v3, direct rank-two half inputs and float output.
-    if (name=="__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32_v3") {
+    const bool bfloat=name=="__tensorops_impl_matmul2d_op_run_dv_b16_dv_b16_dv_f32_v3";
+    if (bfloat || name=="__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32_v3") {
         if (a.size()!=21 || !a[0].is_ptr || !a[1].is_ptr || !a[8].is_ptr || !a[15].is_ptr ||
             !constant(2,0) || !constant(3,0) || !constant(4,0) || !constant(5,0) ||
             !constant(9,0) || !constant(10,0) || !constant(11,0) || !constant(12,0) ||
@@ -130,7 +131,8 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         struct _nir_load_global_indices load{}; load.align_mul=2;
         auto *u=_nir_build_load_global(&b_,1,16,address(A,k,y),load);
         auto *v=_nir_build_load_global(&b_,1,16,address(B,x,k),load);
-        nir_store_var(&b_,acc,nir_fadd(&b_,nir_fmul(&b_,nir_f2f32(&b_,u),nir_f2f32(&b_,v)),nir_load_var(&b_,acc)),1);
+        auto widen=[&](nir_def *value){ return bfloat ? bf16_to_f32(value) : nir_f2f32(&b_,value); };
+        nir_store_var(&b_,acc,nir_fadd(&b_,nir_fmul(&b_,widen(u),widen(v)),nir_load_var(&b_,acc)),1);
         nir_store_var(&b_,inner,nir_iadd_imm(&b_,k,1),1);
         nir_pop_loop(&b_,dot);
         struct _nir_store_global_indices wr{}; wr.align_mul=4; wr.write_mask=1;
