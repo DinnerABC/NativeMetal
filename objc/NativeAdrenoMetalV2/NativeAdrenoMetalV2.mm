@@ -13982,6 +13982,7 @@ static id<MTLFunctionHandle> nm4_handle(id state, id binary, MTLRenderStages sta
 static char nm4TemplateKey, nm4InheritedMapKey;
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
+    BOOL _nm4InheritMap;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NMV2Function *_vertexFunction;
@@ -54745,8 +54746,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     tpl.alpha_blend_op = alphaOp;
 
     NMV2RenderPipelineState *pso = [[NMV2RenderPipelineState alloc] init];
-    if (inheritMap.boolValue)
-        objc_setAssociatedObject(pso, &nm4InheritedMapKey, inheritMap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    pso->_nm4InheritMap = inheritMap.boolValue;
     pso->_device = (id<MTLDevice>)self;
     pso->_backendBox = st->_backendBox;
     pso->_vertexFunction = vsFn;

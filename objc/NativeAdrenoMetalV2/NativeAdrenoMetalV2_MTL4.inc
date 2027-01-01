@@ -319,7 +319,7 @@ struct NMV2MTL4SmpBinding {
         return;
     }
     NMV2MTL4BufBinding &slot = _buffers[bindingIndex];
-    if (slot.gpuAddress != gpuAddress) slot.tensor = nil;
+    if (slot.tensor && slot.gpuAddress != gpuAddress) slot.tensor = nil;
     const uint64_t curEpoch = gNmV2Mtl4BufEpoch.load(std::memory_order_acquire);
     if (slot.gpuAddress == gpuAddress && slot.attributeStride == stride &&
         (gpuAddress == 0ULL || (slot.cachedBuf && slot.resolvedEpoch == curEpoch))) return;
@@ -1463,7 +1463,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     _meshPipeline=nil;
-    if ([pipelineState isKindOfClass:[NMV2MeshPipeline class]]) {
+    const bool raster = object_getClass(pipelineState) == NMV2RenderPipelineState.class;
+    if (!raster && [pipelineState isKindOfClass:[NMV2MeshPipeline class]]) {
         _tilePipeline=nil;
         if (pipelineState.device!=_device) {
             nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_INVALID_ARG,@"Foreign mesh pipeline");
@@ -1472,7 +1473,7 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         _meshPipeline=(NMV2MeshPipeline *)pipelineState;
         return;
     }
-    if ([pipelineState isKindOfClass:[NMV2TilePipeline class]]) {
+    if (!raster && [pipelineState isKindOfClass:[NMV2TilePipeline class]]) {
         if (pipelineState.device!=_device) {
             nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_INVALID_ARG,@"Foreign tile pipeline");
             return;
@@ -1482,7 +1483,8 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
     }
     _tilePipeline=nil;
     // Classic and default MTL4 PSOs use identity even if the encoder has a map.
-    BOOL inherit = [objc_getAssociatedObject(pipelineState, &nm4InheritedMapKey) boolValue];
+    BOOL inherit = (raster || [pipelineState isKindOfClass:NMV2RenderPipelineState.class]) &&
+        ((NMV2RenderPipelineState *)pipelineState)->_nm4InheritMap;
     if (_enc && !_colorMapIdentity && inherit != _inheritMap) [self _splitRenderPass];
     _inheritMap = inherit;
     _savedPso = pipelineState;
@@ -3378,7 +3380,7 @@ static void nm_v2_mtl4_fill_rpd(MTLRenderPassDescriptor *rpd,
     __strong id<MTLCommandBuffer> _underlyingCB;
     __strong NMV2MTL4CommandAllocator *_allocator;
     // Last encoder stage drives presentation eligibility at commit.
-    std::shared_ptr<MTLStages> _lastStage;
+    MTLStages _lastStage;
     __strong MTLRenderPassDescriptor *_reusedRpd;
     MTLRenderPassDescriptor *_parallelPass;
     MTL4RenderEncoderOptions _parallelFlags;
@@ -3505,7 +3507,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         ? (NMV2MTL4CommandAllocator *)allocator : nil;
     _ended = NO;
     _committed = NO;
-    _lastStage.reset();
+    _lastStage = (MTLStages)0;
     _parallelPass = nil;
     _parallelFlags = MTL4RenderEncoderOptionNone;
     _hasEncoder = NO;
@@ -3522,7 +3524,6 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         _ended = YES;
         return;
     }
-    _lastStage = _allocator->_arena.make<MTLStages>();
     if (_label) _underlyingCB.label = _label;
 }
 
@@ -3595,7 +3596,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         if (resume && _reusedRpd.visibilityResultBuffer)
             _reusedRpd.visibilityResultType = MTLVisibilityResultTypeAccumulate;
     }
-    *_lastStage = MTLStageFragment;
+    _lastStage = MTLStageFragment;
     if (_reusedRenderEnc && _reusedRenderEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedRenderEnc) == 1) {
         [_reusedRenderEnc _resetForCommandBuffer:self underlyingCB:_underlyingCB origRpd:_reusedRpd];
@@ -3618,7 +3619,7 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         return nil;
     }
     _hasEncoder = YES;
-    *_lastStage = MTLStageDispatch;
+    _lastStage = MTLStageDispatch;
     if (_reusedComputeEnc && _reusedComputeEnc->_ended &&
         CFGetRetainCount((__bridge CFTypeRef)_reusedComputeEnc) == 1) {
         [_reusedComputeEnc _resetForCommandBuffer:self underlyingCB:_underlyingCB];
@@ -3638,16 +3639,12 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
         return nil;
     }
     _hasEncoder = YES;
-    *_lastStage = MTLStageMachineLearning;
+    _lastStage = MTLStageMachineLearning;
     return [[NMV2MTL4MachineLearningCommandEncoder alloc] initWithDevice:_device commandBuffer:self];
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
-    if (residencySet) {
-        if ([_underlyingCB respondsToSelector:@selector(useResidencySet:)]) {
-            [_underlyingCB useResidencySet:residencySet];
-        }
-    }
+    if (residencySet) [_underlyingCB useResidencySet:residencySet];
 }
 
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count {
@@ -4076,7 +4073,7 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
         if (acquired && [acquired respondsToSelector:@selector(texture)]) {
             id tex = ((id (*)(id, SEL))objc_msgSend)(acquired, @selector(texture));
             auto recording = (NMV2MTL4CommandBuffer *)commandBuffers[0];
-            if (tex && recording->_lastStage && *recording->_lastStage == MTLStageFragment && tex == recording->_reusedRpd.colorAttachments[0].texture && [tex isKindOfClass:[NMV2Texture class]] &&
+            if (tex && recording->_lastStage == MTLStageFragment && tex == recording->_reusedRpd.colorAttachments[0].texture && [tex isKindOfClass:[NMV2Texture class]] &&
                 ((NMV2Texture *)tex)->_hasIosurfaceBacking && !((NMV2Texture *)tex)->_gpuRotMode) {
                 auto *render = (NMV2CommandBuffer *)single;
                 [render _enqueuePresentDrawable:acquired mode:kNMV2PrepareDrawableOnly param:0];
