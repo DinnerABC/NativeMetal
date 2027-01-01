@@ -13971,6 +13971,13 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
 
 // Keep unspecialized templates distinct from concrete states with the
 // same fallback formats in the device-wide cache.
+// Linkable pipeline states retain their source descriptors and libraries.
+// Keep these states outside the device-owned PSO cache to avoid a retain cycle.
+static thread_local bool nm4PrivateState = false;
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+static id nm4_extend(id state, id request, NSError **error);
+static id<MTLFunctionHandle> nm4_handle(id state, id binary, MTLRenderStages stage);
+#endif
 static char nm4TemplateKey, nm4InheritedMapKey;
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
@@ -27006,7 +27013,10 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     return refl;
 }
 - (id)debugInstrumentationData { return nil; }
-- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTLFunction>)function {
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)function {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (![function isKindOfClass:NMV2Function.class]) return nm4_handle(self, function, 0);
+#endif
     return [self functionHandleWithFunction:function];
 }
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name {
@@ -27260,11 +27270,15 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
 }
-- (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+- (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(id)functions
                                                                     error:(NSError **)error {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    return nm4_extend(self, functions, error);
+#else
     (void)functions;
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
+#endif
 }
 @end
 
@@ -27299,6 +27313,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (BOOL)usesMeshShaderEmulation { return NO; }
 - (id)vertexDebugInstrumentationData { return nil; }
 - (id)fragmentDebugInstrumentationData { return nil; }
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)function stage:(MTLRenderStages)stage {
+    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) return nil;
+    return nm4_handle(self, function, stage);
+}
+#endif
 - (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {
     return [self functionHandleWithFunction:function stage:MTLRenderStageVertex];
 }
@@ -27395,9 +27415,13 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     return nil;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(id)functions error:(NSError **)error {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    return nm4_extend(self, functions, error);
+#else
     (void)functions;
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
+#endif
 }
 @end
 
@@ -53381,7 +53405,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     NMV2_LOCK(st) {
-        id cached = nm_v2_find_pipeline_locked(st, cacheKey);
+        id cached = nm4PrivateState ? nil : nm_v2_find_pipeline_locked(st, cacheKey);
         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
             return (id<MTLComputePipelineState>)cached;
         }
@@ -53549,6 +53573,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
     pso->_globalAddrBufMask = globalAddrBufferMask;
+    if (nm4PrivateState) return pso;
     return nm_v2_publish_pipeline(st, cacheKey, pso);
 }
 
@@ -54280,7 +54305,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     NMV2_LOCK(st) {
-        id cached = nm_v2_find_pipeline_locked(st, cacheKey);
+        id cached = nm4PrivateState ? nil : nm_v2_find_pipeline_locked(st, cacheKey);
         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
             return (id<MTLRenderPipelineState>)cached;
         }
@@ -55676,6 +55701,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_rustCachedPso = nm_v2_cached_render_pipeline_create(&tplBnd);
         pso->_rustCachedPsoEpoch = pso->_sdsSlab ? pso->_sdsEpoch : (hasBinOverride ? pso->_binningSdsEpoch : 0ULL);
     }
+    if (nm4PrivateState) return pso;
     return nm_v2_publish_pipeline(st, cacheKey, pso);
 }
 

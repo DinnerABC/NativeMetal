@@ -11807,10 +11807,6 @@ static void test_metal4_dynamic_archive(id<MTLDevice> dev) {
     assert(![plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e] && e);
     cp.staticLinkingDescriptor = nil;
     rp.fragmentStaticLinkingDescriptor = [MTL4StaticLinkingDescriptor new];
-    cp.supportBinaryLinking = YES;
-    e = nil;
-    assert(![plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e] && e);
-    cp.supportBinaryLinking = NO;
 #if defined(__MAC_27_0)
     if (@available(macOS 27.0, *)) {
         cp.optimizeForPersistentKernel = YES;
@@ -11822,6 +11818,26 @@ static void test_metal4_dynamic_archive(id<MTLDevice> dev) {
     e = nil;
     auto binary = [c newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:&e];
     assert(binary && !e);
+    cp.supportBinaryLinking = YES;
+    rp.supportFragmentBinaryLinking = YES;
+    auto baseCS = [plain newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&e];
+    auto baseRS = [plain newRenderPipelineStateWithDescriptor:rp compilerTaskOptions:nil error:&e];
+    cp.supportBinaryLinking = NO;
+    rp.supportFragmentBinaryLinking = NO;
+    auto more = [MTL4RenderPipelineBinaryFunctionsDescriptor new];
+    more.fragmentAdditionalBinaryFunctions = @[binary];
+    auto cs2 = [baseCS newComputePipelineStateWithBinaryFunctions:@[binary] error:&e];
+    auto rs2 = [baseRS newRenderPipelineStateWithBinaryFunctions:more error:&e];
+    assert(cs2 && rs2 && cs2 != baseCS && rs2 != baseRS);
+    assert(![baseCS functionHandleWithBinaryFunction:binary]);
+    assert([cs2 functionHandleWithBinaryFunction:binary]);
+    assert([rs2 functionHandleWithBinaryFunction:binary stage:MTLRenderStageFragment]);
+    assert(![baseRS functionHandleWithBinaryFunction:binary stage:MTLRenderStageFragment]);
+    more.vertexAdditionalBinaryFunctions = @[binary];
+    assert(![baseRS newRenderPipelineStateWithBinaryFunctions:more error:&e] && e);
+    e = nil;
+    assert(![baseCS newComputePipelineStateWithBinaryFunctions:@[(id)[NSObject new]] error:&e] && e);
+    e = nil;
     link.binaryLinkedFunctions = @[binary];
     render.fragmentLinkingDescriptor.binaryLinkedFunctions = @[binary];
     assert([c newComputePipelineStateWithDescriptor:cp dynamicLinkingDescriptor:link compilerTaskOptions:nil error:&e]);

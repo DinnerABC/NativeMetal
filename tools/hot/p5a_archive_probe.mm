@@ -106,6 +106,24 @@ int main(int argc, char **argv) {
                         : [archive newBinaryFunctionWithDescriptor:bd error:&err];
     CHECK(binary && binary.functionType == MTLFunctionTypeVisible && [binary.name isEqual:bd.name]);
     CHECK([dev functionHandleWithBinaryFunction:binary]);
+    if (getenv("NM_P15_APPEND")) {
+        cp.supportBinaryLinking = YES;
+        rp.supportFragmentBinaryLinking = YES;
+        auto baseCS = [compiler newComputePipelineStateWithDescriptor:cp compilerTaskOptions:nil error:&err];
+        auto baseRS = [compiler newRenderPipelineStateWithDescriptor:rp compilerTaskOptions:nil error:&err];
+        CHECK(baseCS && baseRS);
+        auto extra = [MTL4RenderPipelineBinaryFunctionsDescriptor new];
+        extra.fragmentAdditionalBinaryFunctions = @[binary];
+        auto cs = [baseCS newComputePipelineStateWithBinaryFunctions:@[binary] error:&err];
+        CHECK(cs && [cs functionHandleWithBinaryFunction:binary]);
+        auto rs = [baseRS newRenderPipelineStateWithBinaryFunctions:extra error:&err];
+        CHECK(rs && [rs functionHandleWithBinaryFunction:binary stage:MTLRenderStageFragment]);
+        CHECK(![baseCS functionHandleWithBinaryFunction:binary]);
+        CHECK(![baseRS functionHandleWithBinaryFunction:binary stage:MTLRenderStageFragment]);
+        CHECK(!execute(dev,cs,rs));
+        puts("PASS Metal 4 additional binary functions and original PSO isolation");
+        return 0;
+    }
     auto link = [MTL4PipelineStageDynamicLinkingDescriptor new];
     auto stages = [MTL4RenderPipelineDynamicLinkingDescriptor new];
     link.binaryLinkedFunctions = @[binary];

@@ -4592,12 +4592,72 @@ static bool nm4_static_link(MTL4StaticLinkingDescriptor *desc, id<MTLDevice> dev
     return true;
 }
 
-static bool nm4_pipeline_options(MTL4PipelineDescriptor *desc, BOOL binary, NSError **error) {
+static char nm4LinkRecipeKey;
+struct NM4PrivateStateScope {
+    bool previous = nm4PrivateState;
+    explicit NM4PrivateStateScope(bool linkable) { nm4PrivateState = linkable; }
+    ~NM4PrivateStateScope() { nm4PrivateState = previous; }
+};
+
+static id<MTLFunctionHandle> nm4_handle(id state, id value, MTLRenderStages stage) {
+    if (![value isKindOfClass:NMV2MTL4BinaryFunction.class]) return nil;
+    auto binary = (NMV2MTL4BinaryFunction *)value;
+    auto fn = (NMV2Function *)binary->_function;
+    if (![fn isKindOfClass:NMV2Function.class]) return nil;
+    auto cs = (NMV2ComputePipelineState *)state;
+    auto rs = (NMV2RenderPipelineState *)state;
+    if (binary->_device != (stage ? rs->_device : cs->_device)) return nil;
+    NSArray *list = !stage ? cs->_linkedFunctions :
+        (stage == MTLRenderStageVertex ? rs->_vertexLinkedFunctions : rs->_fragmentLinkedFunctions);
+    for (NMV2Function *item in list) {
+        if (item == fn || ([item.name isEqual:fn.name] && [item->_metallibData isEqual:fn->_metallibData])) {
+            return stage ? [rs functionHandleWithFunction:item stage:stage] : [cs functionHandleWithFunction:item];
+        }
+    }
+    return nil;
+}
+
+static id nm4_extend(id state, id request, NSError **error) {
+    NSArray *recipe = objc_getAssociatedObject(state, &nm4LinkRecipeKey);
+    auto unsupported = [&]() -> id {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Pipeline or stage not enabled for binary linking");
+        return nil;
+    };
+    if (!recipe || !request) return unsupported();
+    id<MTLDevice> device = [state device];
+    auto compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:error];
+    if (!compiler) return nil;
+    auto append = [](MTL4PipelineStageDynamicLinkingDescriptor *stage, NSArray *items) {
+        if (items.count) stage.binaryLinkedFunctions = [(stage.binaryLinkedFunctions ?: @[]) arrayByAddingObjectsFromArray:items];
+    };
+    if ([recipe[0] isKindOfClass:MTL4ComputePipelineDescriptor.class]) {
+        if (![request isKindOfClass:NSArray.class]) return unsupported();
+        MTL4PipelineStageDynamicLinkingDescriptor *link = [recipe[1] copy];
+        append(link, request);
+        return [compiler newComputePipelineStateWithDescriptor:recipe[0] dynamicLinkingDescriptor:link
+                                          compilerTaskOptions:nil error:error];
+    }
+    if (![request isKindOfClass:MTL4RenderPipelineBinaryFunctionsDescriptor.class]) return unsupported();
+    auto extra = (MTL4RenderPipelineBinaryFunctionsDescriptor *)request;
+    MTL4RenderPipelineDescriptor *desc = recipe[0];
+    if (extra.tileAdditionalBinaryFunctions.count || extra.meshAdditionalBinaryFunctions.count ||
+        extra.objectAdditionalBinaryFunctions.count ||
+        (extra.vertexAdditionalBinaryFunctions.count && !desc.supportVertexBinaryLinking) ||
+        (extra.fragmentAdditionalBinaryFunctions.count && (!desc.supportFragmentBinaryLinking || !desc.fragmentFunctionDescriptor)))
+        return unsupported();
+    MTL4RenderPipelineDynamicLinkingDescriptor *link = [recipe[1] copy];
+    append(link.vertexLinkingDescriptor, extra.vertexAdditionalBinaryFunctions);
+    append(link.fragmentLinkingDescriptor, extra.fragmentAdditionalBinaryFunctions);
+    return [compiler newRenderPipelineStateWithDescriptor:desc dynamicLinkingDescriptor:link
+                                     compilerTaskOptions:nil error:error];
+}
+
+static bool nm4_pipeline_options(MTL4PipelineDescriptor *desc, NSError **error) {
     // Binding reflection is derived directly from AIR by the pipeline state.
-    if (binary || desc.options.shaderValidation == MTLShaderValidationEnabled ||
+    if (desc.options.shaderValidation == MTLShaderValidationEnabled ||
         (desc.options.shaderReflection & ~MTL4ShaderReflectionBindingInfo)) {
         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-            @"Additional binary linking, shader instrumentation or extended reflection unavailable");
+            @"Shader instrumentation or extended reflection unavailable");
         return false;
     }
     return true;
@@ -4681,7 +4741,7 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                                                      dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
                                                           compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                                         error:(NSError **)error {
-    if (!descriptor || !nm4_pipeline_options(descriptor, descriptor.supportBinaryLinking, error)) return nil;
+    if (!descriptor || !nm4_pipeline_options(descriptor, error)) return nil;
 #if defined(__MAC_27_0) || defined(__IPHONE_27_0)
     if (@available(macOS 27.0, iOS 27.0, *)) {
         if (descriptor.forwardProgressUsage != MTLForwardProgressUsageAutomatic ||
@@ -4718,7 +4778,12 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
         cpd.maxCallStackDepth = dynamicLinkingDescriptor.maxCallStackDepth;
     if (nmArchive && (cpd.linkedFunctions.binaryFunctions.count || cpd.preloadedLibraries.count))
         nmArchive->linkage = nm_stage_script(dynamicLinkingDescriptor);
+    NM4PrivateStateScope privateState(descriptor.supportBinaryLinking);
     auto built = [_device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:error];
+    if (built && nm4PrivateState) {
+        id link = [dynamicLinkingDescriptor copy] ?: [MTL4PipelineStageDynamicLinkingDescriptor new];
+        objc_setAssociatedObject(built, &nm4LinkRecipeKey, @[[descriptor copy], link], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (built && recording.records) [serializer record:&recording descriptor:@{
         @"kind":@"compute", @"function":fn.name, @"link":nm_stage_script(dynamicLinkingDescriptor),
         @"maxThreads":@(cpd.maxTotalThreadsPerThreadgroup)}];
@@ -4894,7 +4959,7 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
     NMArchiveScope recording(serializer && (serializer->_binaries || serializer->_descriptors), nil,
                              nm_task_tables(compilerTaskOptions, _device));
     MTL4RenderPipelineDescriptor *d4 = (MTL4RenderPipelineDescriptor *)descriptor;
-    if (!nm4_pipeline_options(d4, d4.supportVertexBinaryLinking || d4.supportFragmentBinaryLinking, error)) return nil;
+    if (!nm4_pipeline_options(d4, error)) return nil;
     id<MTLFunction> vs = nm_v2_mtl4_resolve_function(d4.vertexFunctionDescriptor, error);
     if (!vs) return nil;
     id<MTLFunction> fs = d4.fragmentFunctionDescriptor
@@ -4982,7 +5047,12 @@ static NSDictionary *nm_stage_script(MTL4PipelineStageDynamicLinkingDescriptor *
                                @"fragment":nm_stage_script(dynamicLinkingDescriptor.fragmentLinkingDescriptor)};
     if (d4.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited)
         objc_setAssociatedObject(rpd, &nm4InheritedMapKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NM4PrivateStateScope privateState(d4.supportVertexBinaryLinking || d4.supportFragmentBinaryLinking);
     auto built = [_device newRenderPipelineStateWithDescriptor:rpd error:error];
+    if (built && nm4PrivateState) {
+        id link = [dynamicLinkingDescriptor copy] ?: [MTL4RenderPipelineDynamicLinkingDescriptor new];
+        objc_setAssociatedObject(built, &nm4LinkRecipeKey, @[[d4 copy], link], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (built && base) {
         static std::mutex templateLock;
         {
