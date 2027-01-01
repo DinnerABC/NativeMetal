@@ -5,7 +5,7 @@ boot=$(sysctl -n kern.bootsessionuuid)
 echo "boot=$boot"
 verify(){
   test "$boot" = "$(sysctl -n kern.bootsessionuuid)"
-  echo 'b8d2dcb58638468fe06570a003ab8036b0f46fd0ff2cad0ec7ad203e29cfd3f2  /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
+  echo '9b2b8c30bcf0e870b5a5081009ba61e0b87b43f0e98a5c9e124b50d97d4966c6  /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
   shasum -a 256 -c checks >/dev/null
 }
 verify
@@ -38,7 +38,7 @@ if [[ $suite == all || $suite == focus || $suite == perf ]]; then
     esac
     for lane in $order; do
       path=$driver; api=metal4
-      if [[ $lane == base ]]; then path="$PWD/P35.bundle/$execpath"; fi
+      if [[ $lane == base ]]; then path="$PWD/P45.bundle/$execpath"; fi
       if [[ $lane == classic ]]; then api=classic; fi
       run "$i-$lane" env NM_TEST_PLUGIN="$path" NM_GPU_TIMESTAMPS=1 ./bench-arm64e --metallib ./paired.metallib --backend "$api" --warmup 30 --iters 300 --only draw_1,draw_64,draw_256,draw_1024 --json "result/$i-$lane.json"
     done
@@ -46,16 +46,18 @@ if [[ $suite == all || $suite == focus || $suite == perf ]]; then
 fi
 if [[ $suite == all || $suite == graphics ]]; then
   run triangle ./p11-arm64e "$driver"
-  run msaa env NM_P20_MSAA=1 NATIVE_METAL_SINGLE_SAMPLE=0 ./p11-arm64e "$driver"
-  run transient env NM_P28_TRANSIENT=1 NM_P20_MSAA=1 NATIVE_METAL_SINGLE_SAMPLE=0 ./p11-arm64e "$driver"
-  run layered env NM_V2_TEST_ENCODERS=1 NM_P36_LAYERED=1 ./p11-arm64e "$driver"
+  run msaa env NM_P20_MSAA=1 ./p11-arm64e "$driver"
+  run transient env NM_P28_TRANSIENT=1 NM_P20_MSAA=1 ./p11-arm64e "$driver"
+  run layered env NM_P36_LAYERED=1 ./p11-arm64e "$driver"
+  run indexed env NM_P36_LAYERED=1 NM_P55_INDEXED=1 ./p11-arm64e "$driver"
+  run combined env NM_P37_DEPTH=1 NM_P37_STENCIL=1 ./p11-arm64e "$driver"
   run zspill env NM_P37_DEPTH=1 ./p11-arm64e "$driver"
   run sspill env NM_P37_STENCIL=1 ./p11-arm64e "$driver"
   run mesh ./apple-mesh-arm64e "$driver"
   run tile ./stage-arm64e "$driver"
 fi
 if [[ $suite == all || $suite == sparse ]]; then
-  run sparse env NATIVE_METAL_EXPERIMENTAL_PLACEMENT=1 ./access-arm64e "$driver"
+  run sparse ./access-arm64e "$driver"
 fi
 if [[ $suite == all || $suite == link ]]; then
   run reflect ./apple-add-arm64e "$driver"
@@ -73,11 +75,11 @@ if [[ $suite == all || $suite == rate || $suite == focus ]]; then
 fi
 if [[ $suite == all || $suite == ml ]]; then
   run gpu env NM_MTL4_ML_GPU_UNARY=1 ./p9-arm64e "$driver" gpu-unary
-  for mode in auto fused; do run "$mode" env NM_MTL4_ML_GPU_UNARY=auto ./p9-arm64e "$driver" "$mode-unary"; done
+  for mode in auto fused; do run "$mode" ./p9-arm64e "$driver" "$mode-unary"; done
 fi
 if [[ $suite == all || $suite == rt ]]; then
-  run hwrt env NM_A740_HW_LEAF=1 NM_V2_TEST_RAYTRACING=1 NM_RT_FINE_CURVES=1 ./rt-arm64e rt_gpu_parity.metallib result/hw "$driver"
-  run rt env NM_V2_TEST_RAYTRACING=1 NM_RT_FINE_CURVES=1 ./rt-arm64e rt_gpu_parity.metallib result/sheng "$driver"
+  run hwrt ./rt-arm64e rt_gpu_parity.metallib result/hw "$driver"
+  run rt env NM_A740_HW_LEAF=0 ./rt-arm64e rt_gpu_parity.metallib result/sheng "$driver"
 fi
 if [[ $suite == all || $suite == regression ]]; then
   run time ./p3-arm64e "$driver"

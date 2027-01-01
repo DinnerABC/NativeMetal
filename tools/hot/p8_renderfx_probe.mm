@@ -363,7 +363,7 @@ int main(int argc,char **argv) {
  @autoreleasepool {
     setbuf(stdout,nullptr);
     if (argc==4 && !strcmp(argv[1],"--compare")) return compare(argv[2],argv[3]);
-    
+
     setenv("NATIVE_METAL_SINGLE_SAMPLE","0",1);
     void *dl=nullptr;
     auto d=create_device(argc>1?argv[1]:nullptr,&dl);
@@ -373,7 +373,7 @@ int main(int argc,char **argv) {
         auto imp=class_getMethodImplementation(object_getClass(d),@selector(newCommandQueue));
         if (!dladdr((void*)imp,&info) || !info.dli_fname || strcmp(info.dli_fname,argv[1])) return 3;
     }
-    printf("device=%s NM_V2_TEST_ENCODERS=1 NATIVE_METAL_SINGLE_SAMPLE=0\n",d.name.UTF8String);
+    printf("device=%s NATIVE_METAL_SINGLE_SAMPLE=0\n",d.name.UTF8String);
     NSError *err=nil;
     auto lib=[d newLibraryWithURL:[NSURL fileURLWithPath:@"p8.metallib"] error:&err];
     if (!lib) { NSLog(@"%@",err); return 4; }

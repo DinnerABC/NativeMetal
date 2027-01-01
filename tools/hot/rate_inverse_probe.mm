@@ -7,7 +7,7 @@
 int main(int argc,char **argv) {
     @autoreleasepool {
         CHECK(argc==2);
-        
+
         void *dl=nullptr;
         auto d=create_device(argv[1],&dl);
         CHECK(d && dl);
