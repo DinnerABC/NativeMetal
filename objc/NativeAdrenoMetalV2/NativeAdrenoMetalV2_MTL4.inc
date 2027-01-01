@@ -2048,7 +2048,8 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
         auto tex=color.texture;
         const auto rw=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
         if (!_colorMapIdentity || !tex || tex.textureType!=MTLTextureType2D ||
-            tex.pixelFormat!=p->_implicitColor || (tex.usage && (tex.usage&rw)!=rw) ||
+            tex.pixelFormat!=p->_implicitColor ||
+            (tex.usage && !(tex.usage&MTLTextureUsageRenderTarget) && (tex.usage&rw)!=rw) ||
             color.level || color.slice || color.depthPlane ||
             ((w%tw || h%th) && (w!=tex.width || h!=tex.height)) ||
             t.width!=tw || t.height!=th) {
@@ -4892,11 +4893,57 @@ static id<MTLRenderPipelineState> nm_classic_mesh(id<MTLDevice> device, MTLMeshR
     if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported classic mesh stages or attachments");
     return nil;
 }
-static BOOL nm_is_mesh(id p) { return object_getClass(p)==NMV2MeshPipeline.class; }
-static void nm_draw_mesh(NMV2RenderCommandEncoder *e, MTLSize grid, MTLSize os, MTLSize ms) {
-    NMV2MTL4RenderCommandEncoder *wrapper=(NMV2MTL4RenderCommandEncoder *)e->_meshDelegate;
+static id<MTLRenderPipelineState> nm_build_tile(id<MTLDevice> _device, MTL4TileRenderPipelineDescriptor *tile,
+        id<MTLFunction> fn, NSError **error) {
+        if (fn.functionType!=MTLFunctionTypeKernel || fn.device!=_device) {
+            if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected a tile kernel from this device");
+            return nil;
+        }
+        auto kernel=[_device newComputePipelineStateWithFunction:fn error:error];
+        if (!kernel) return nil;
+        auto state=[[NMV2TilePipeline alloc] init];
+        state->_device=_device;
+        state->_kernel=kernel;
+#if NM_V2_HAS_AIR_COMPILER
+        auto tileFn=(NMV2Function *)fn;
+        uint32_t implicit=0;
+        if (nm_air_tile_color0((const uint8_t *)tileFn->_metallibData.bytes,tileFn->_metallibData.length,
+                               tileFn.name.UTF8String,&implicit)!=NM_AIR_OK) {
+            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Cannot inspect tile layout");
+            return nil;
+        }
+        if (implicit) {
+            if (tile.colorAttachments[0].pixelFormat!=MTLPixelFormatRGBA8Unorm) {
+                if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Expected RGBA8 color(0)");
+                return nil;
+            }
+            state->_implicitColor=tile.colorAttachments[0].pixelFormat;
+        }
+#endif
+        state->_matches=tile.threadgroupSizeMatchesTileSize;
+        state->_required=tile.requiredThreadsPerThreadgroup;
+        state->_limit=kernel.maxTotalThreadsPerThreadgroup;
+        if (tile.maxTotalThreadsPerThreadgroup)
+            state->_limit=std::min(state->_limit,tile.maxTotalThreadsPerThreadgroup);
+        return state;
+}
+static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice> device, MTLTileRenderPipelineDescriptor *d, NSError **error) {
+    if (d.rasterSampleCount>1 || ![d.tileFunction isKindOfClass:NMV2Function.class]) {
+        if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Expected single-sample tile function");
+        return nil;
+    }
+    auto t=[MTL4TileRenderPipelineDescriptor new];
+    t.colorAttachments[0].pixelFormat=d.colorAttachments[0].pixelFormat;
+    t.threadgroupSizeMatchesTileSize=d.threadgroupSizeMatchesTileSize;
+    t.maxTotalThreadsPerThreadgroup=d.maxTotalThreadsPerThreadgroup;
+    t.requiredThreadsPerThreadgroup=d.requiredThreadsPerThreadgroup;
+    return nm_build_tile(device,t,d.tileFunction,error);
+}
+static BOOL nm_is_mesh_or_tile(id p) { return object_getClass(p)==NMV2MeshPipeline.class || object_getClass(p)==NMV2TilePipeline.class; }
+static void nm_mesh_or_tile_dispatch(NMV2RenderCommandEncoder *e, MTLSize grid, MTLSize os, MTLSize ms) {
+    NMV2MTL4RenderCommandEncoder *wrapper=(NMV2MTL4RenderCommandEncoder *)e->_specialDelegate;
     if (!wrapper) {
-        if (e->_ended || !e->_passDesc || !e->_classicMesh || e->_ownsSlots) {
+        if (e->_ended || !e->_passDesc || !e->_classicSpecialPSO || e->_ownsSlots) {
             [e _recordError:NM_V2_ERR_UNSUPPORTED message:@"Invalid classic mesh draw"];
             return;
         }
@@ -4904,10 +4951,11 @@ static void nm_draw_mesh(NMV2RenderCommandEncoder *e, MTLSize grid, MTLSize os, 
             underlyingCB:e->_cmdBuf origRpd:e->_passDesc];
         wrapper->_enc=e;
         wrapper->_rawEnc=e;
-        [wrapper setRenderPipelineState:e->_classicMesh];
+        [wrapper setRenderPipelineState:e->_classicSpecialPSO];
     }
-    [wrapper drawMeshThreadgroups:grid threadsPerObjectThreadgroup:os threadsPerMeshThreadgroup:ms];
-    if (wrapper->_enc!=e) e->_meshDelegate=wrapper;
+    if (wrapper->_tilePipeline) [wrapper dispatchThreadsPerTile:grid];
+    else [wrapper drawMeshThreadgroups:grid threadsPerObjectThreadgroup:os threadsPerMeshThreadgroup:ms];
+    if (wrapper->_enc!=e) e->_specialDelegate=wrapper;
     else { wrapper->_enc=nil; wrapper->_rawEnc=nil; }
 }
 
@@ -5055,37 +5103,7 @@ static void nm_draw_mesh(NMV2RenderCommandEncoder *e, MTLSize grid, MTLSize os, 
         }
         auto fn=nm_v2_mtl4_resolve_function(tile.tileFunctionDescriptor,error);
         if (!fn) return nil;
-        if (fn.functionType!=MTLFunctionTypeKernel || fn.device!=_device) {
-            if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected a tile kernel from this device");
-            return nil;
-        }
-        auto kernel=[_device newComputePipelineStateWithFunction:fn error:error];
-        if (!kernel) return nil;
-        auto state=[[NMV2TilePipeline alloc] init];
-        state->_device=_device;
-        state->_kernel=kernel;
-#if NM_V2_HAS_AIR_COMPILER
-        auto tileFn=(NMV2Function *)fn;
-        uint32_t implicit=0;
-        if (nm_air_tile_color0((const uint8_t *)tileFn->_metallibData.bytes,tileFn->_metallibData.length,
-                               tileFn.name.UTF8String,&implicit)!=NM_AIR_OK) {
-            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Cannot inspect tile layout");
-            return nil;
-        }
-        if (implicit) {
-            if (tile.colorAttachments[0].pixelFormat!=MTLPixelFormatRGBA8Unorm) {
-                if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Expected RGBA8 color(0)");
-                return nil;
-            }
-            state->_implicitColor=tile.colorAttachments[0].pixelFormat;
-        }
-#endif
-        state->_matches=tile.threadgroupSizeMatchesTileSize;
-        state->_required=tile.requiredThreadsPerThreadgroup;
-        state->_limit=kernel.maxTotalThreadsPerThreadgroup;
-        if (tile.maxTotalThreadsPerThreadgroup)
-            state->_limit=std::min(state->_limit,tile.maxTotalThreadsPerThreadgroup);
-        return state;
+        return nm_build_tile(_device, tile, fn, error);
     }
     if (![descriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
