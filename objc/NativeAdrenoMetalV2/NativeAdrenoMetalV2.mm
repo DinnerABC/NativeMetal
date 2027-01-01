@@ -46658,6 +46658,18 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
     if (!file) return nil;
     NMIOFile *h=[NMIOFile new]; h.file=file; return h;
 }
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url compressionMethod:(MTLIOCompressionMethod)method error:(NSError **)error {
+    if (method!=MTLIOCompressionMethodLZFSE) {
+        if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported I/O compression");
+        return nil;
+    }
+    NMIOFile *h=(NMIOFile *)[self newIOFileHandleWithURL:url error:error];
+    h.lzfse=YES;
+    return h;
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url compressionMethod:(MTLIOCompressionMethod)method error:(NSError **)error {
+    return [self newIOFileHandleWithURL:url compressionMethod:method error:error];
+}
 - (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url error:(NSError **)error {
     return [self newIOFileHandleWithURL:url error:error];
 }

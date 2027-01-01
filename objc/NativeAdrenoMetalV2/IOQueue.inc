@@ -2,8 +2,50 @@
 // Metal.framework's default I/O backend which expects an Apple GPU service.
 #include <unistd.h>
 #include <sys/stat.h>
+#include <compression.h>
+// MTLIO uses a header followed by 24-byte records (compressed, offset, size).
+// Bound both the index and the decoder output before reading an individual chunk.
+static bool nm_io_lzfse(int fd, NSUInteger pos, NSUInteger n, uint8_t *dst) {
+    static auto decode=(decltype(&compression_decode_buffer))dlsym(
+        dlopen("/usr/lib/libcompression.dylib",RTLD_LAZY|RTLD_LOCAL),"compression_decode_buffer");
+    struct stat st{};
+    if (!decode || fstat(fd,&st) || st.st_size<24) return false;
+    const uint64_t size=st.st_size;
+    auto read=[&](void *p,uint64_t off,uint64_t len) {
+        if (off>size || len>size-off) return false;
+        for (uint64_t i=0;i<len;) {
+            auto k=pread(fd,(char *)p+i,len-i,off+i);
+            if (k<0 && errno==EINTR) continue;
+            if (k<=0) return false;
+            i+=k;
+        }
+        return true;
+    };
+    uint64_t h[3];
+    if (!read(h,0,24) || h[0]!=0xbadc0fee || !h[1] || h[1]>(64u<<20) || h[2]>(size-24)/24) return false;
+    NSMutableData *tmp=[NSMutableData dataWithLength:h[1]+1];
+    if (!tmp) return false;
+    while (n) {
+        uint64_t i=pos/h[1], start=pos%h[1], e[3];
+        if (i>=h[2] || !read(e,24+24*i,24) || e[0]>1 || e[1]<24+24*h[2] || !e[2] || e[2]>h[1]+65536) return false;
+        auto data=[NSMutableData dataWithLength:e[2]];
+        if (!data || !read(data.mutableBytes,e[1],e[2])) return false;
+        auto raw=(const uint8_t *)data.bytes;
+        size_t got=e[2];
+        if (e[0]) {
+            got=decode((uint8_t *)tmp.mutableBytes,tmp.length,raw,got,nullptr,COMPRESSION_LZFSE);
+            raw=(const uint8_t *)tmp.bytes;
+        }
+        auto take=std::min<uint64_t>(n,h[1]-start);
+        if (got>h[1] || start+take>got) return false;
+        memcpy(dst,raw+start,take);
+        n-=take; pos+=take; dst+=take;
+    }
+    return true;
+}
 @interface NMIOFile : NSObject <MTLIOFileHandle>
 @property(nonatomic,strong) NSFileHandle *file;
+@property(nonatomic) BOOL lzfse;
 @property(copy) NSString *label;
 @end
 @implementation NMIOFile
@@ -45,6 +87,8 @@
         if (!ptr || ![src isKindOfClass:NMIOFile.class] || pos>INT64_MAX || n>INT64_MAX-pos)
             return nm_make_error(NM_V2_ERR_INVALID_ARG,@"Invalid I/O file or destination range");
         int fd=((NMIOFile *)src).file.fileDescriptor;
+        if (((NMIOFile *)src).lzfse)
+            return nm_io_lzfse(fd,pos,n,(uint8_t *)ptr) ? nil : nm_make_error(NM_V2_ERR_INVALID_ARG,@"Invalid compressed I/O range");
         for (NSUInteger i=0;i<n;) {
             ssize_t got=pread(fd,(char *)ptr+i,MIN(n-i,1048576u),pos+i);
             if (got<0 && errno==EINTR) continue;

@@ -1136,6 +1136,18 @@ static inline id<MTLRenderCommandEncoder> nm_v2_mtl4_ensure_render_enc(NMV2MTL4R
     if (self->_ended || !self->_underlyingCB || !self->_origRpd) return nil;
     MTLRenderPassDescriptor *rpd = self->_origRpd;
     if (self->_inheritMap && !self->_colorMapIdentity) {
+        // Load actions belong to the physical pass even for unmapped clear-only targets.
+        for (NSUInteger p=0;p<8;p++) {
+            auto a=self->_origRpd.colorAttachments[p];
+            if (self->_physicalToLogical[p]<8 || !a.texture || a.loadAction!=MTLLoadActionClear ||
+                a.storeAction!=MTLStoreActionStore || a.texture.storageMode==MTLStorageModeMemoryless) continue;
+            auto clear=[MTLRenderPassDescriptor renderPassDescriptor];
+            clear.colorAttachments[0]=a;
+            auto enc=[self->_underlyingCB renderCommandEncoderWithDescriptor:clear];
+            if (!enc) return nil;
+            [enc endEncoding];
+            a.loadAction=MTLLoadActionLoad;
+        }
         rpd = [self->_origRpd copy];
         rpd.rasterizationRateMap = self->_origRpd.rasterizationRateMap;
         for (NSUInteger l = 0u; l < 8u; ++l) {
