@@ -3559,6 +3559,12 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     _hasEncoder = NO;
     if ([options isKindOfClass:MTL4CommandBufferOptions.class] && options.logState) {
         auto desc=[MTLCommandBufferDescriptor new];
+        if (![options.logState respondsToSelector:@selector(addLogHandler:)]) {
+            _underlyingCB = [_backingQueue commandBuffer];
+            nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Invalid shader log state");
+            _ended=YES;
+            return;
+        }
         desc.logState=options.logState;
         _underlyingCB=[_backingQueue commandBufferWithDescriptor:desc];
     } else _underlyingCB = [_backingQueue commandBuffer];

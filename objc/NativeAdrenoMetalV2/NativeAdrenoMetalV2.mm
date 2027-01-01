@@ -15287,6 +15287,7 @@ static bool nm_breadcrumb_enabled() {
     BOOL _sharedIndirectionTable;
     uint64_t _protectionOptions;
     id _logs;
+    id<MTLLogState> _logState;
     id _privateData;
     NSUInteger _privateDataOffset;
     id _privateLoggingBuffer;
@@ -29265,6 +29266,7 @@ static id<MTLResourceStateCommandEncoder> nm_resource_encoder(NMV2CommandBuffer 
     if (!descriptor) return;
     _retainedReferences = descriptor.retainedReferences;
     _errorOptions = descriptor.errorOptions;
+    _logState = descriptor.logState;
 }
 - (id)logs { return _logs ? _logs : @[]; }
 - (void)setLogs:(id)logs { _logs = logs; }
