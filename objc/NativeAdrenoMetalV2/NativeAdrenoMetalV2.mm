@@ -1470,6 +1470,7 @@ static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
+static bool nm_placement_active();
 static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
     const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
     if (e != nullptr && e[0] != '\0') {
@@ -1482,6 +1483,7 @@ static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
                                                BOOL isFragment,
                                                uint32_t rasterSampleCount) {
     uint32_t flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+    if (nm_placement_active()) flags |= NM_AIR_FLAG_PLACEMENT;
     const BOOL singleSampleMode = nm_v2_single_sample_enabled(chipId);
     if (singleSampleMode) {
         flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
@@ -12869,6 +12871,16 @@ static void nm_v2_register_spi_protocols(void);
 @class NMV2Heap;
 
 // Opt in to placement buffers for direct AIR compute bindings only.
+// Only processes using placement need the extended VA table. Pin the
+// choice per compile request so background compiles and AIR keys agree.
+static std::atomic<bool> nm_placement_used{false};
+static bool nm_placement_active() {
+    static const bool force = [] {
+        const char *v = getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
+        return v && !strcmp(v, "1");
+    }();
+    return force || nm_placement_used.load(std::memory_order_acquire);
+}
 static bool nm_placement_enabled() {
     const char *flag = getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
     return !flag || !strcmp(flag, "1");
@@ -39726,7 +39738,7 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
     // Slot 31 is reserved for the VA table. Its specialization bit
     // selects the extended layout for direct placement arguments.
     uint32_t sparseMask = 0;
-    if (nm_placement_enabled()) {
+    if (nm_placement_active()) {
         for (unsigned slot = 0; slot < 31 && slot < kNMV2MaxComputeBufferSlots; ++slot) {
             if (!(_csBufMask & (1u << slot))) continue;
             auto *b = _boundBuffers[slot];
@@ -40504,8 +40516,8 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                 NmSparseBindings sparse;
             } vaTable = {};
             static_assert(offsetof(decltype(vaTable), sparse)==400);
-            const uint32_t tableBytes = nm_placement_enabled() ? sizeof(vaTable) : (_pipeline->_imageblockSampleBytes ? 400u : 384u);
-            if (nm_placement_enabled()) {
+            const uint32_t tableBytes = nm_placement_active() ? sizeof(vaTable) : (_pipeline->_imageblockSampleBytes ? 400u : 384u);
+            if (nm_placement_active()) {
                 auto *st = nm_v2_cb_device_state(_cmdBuf);
                 auto *map = nm_sparse_directory(st);
                 if (!map) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"sparse directory allocation failed"); return; }
@@ -43001,7 +43013,7 @@ static inline __attribute__((always_inline)) void nm4_set_scissor(
                     NmSparseBindings sparse;
                 } vaTable = {};
                 static_assert(offsetof(decltype(vaTable), sparse)==400);
-                const bool placement = nm_placement_enabled();
+                const bool placement = nm_placement_active();
                 const uint32_t tableBytes = placement ? sizeof(vaTable) : 384u;
                 if (placement) {
                     auto *st = nm_v2_cb_device_state(_cmdBuf);
@@ -47448,6 +47460,7 @@ static NSUInteger nm_q2_texture_count(bool owners);
     buf->_placementMap = nm_sparse_directory(st);
     if (!buf->_placementMap) return nil;
     memset(nm_sparse_flags(buf), 0, length / 4096);
+    nm_placement_used.store(true, std::memory_order_release);
     buf->_placementBytes = page;
     buf->_length = length;
     buf->_options = options;
@@ -50832,6 +50845,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         if (!heap || nm_v2_placement_alloc(st->_dev, 1, descriptor.size, page, &heap->_res)) return nil;
         heap->_device = (id<MTLDevice>)self;
         heap->_backendBox = st->_backendBox;
+        nm_placement_used.store(true, std::memory_order_release);
         heap->_placementBytes = page;
         heap->_desc = [descriptor copy];
         return heap;

@@ -877,11 +877,10 @@ private:
         }
     }
 
-    static bool disable_argbuf_tp_promote() {
+    bool disable_argbuf_tp_promote() const {
+        // Promoted loads bypass the global address residency check.
+        if (opts_.placement) return true;
         static const bool sOff = []() {
-            // Promoted SSBO/UBO loads bypass the global address residency check.
-            const char *sparse = std::getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
-            if (!sparse || !std::strcmp(sparse,"1")) return true;
             const char *e1 = std::getenv("NM_AIR_DISABLE_ARGBUF_TP_PROMOTE");
             const char *e2 = std::getenv("NM_AIR_DISABLE_ARGBUF_UBO_PROMOTE");
             return (e1 && e1[0] != '\0' && e1[0] != '0') ||
@@ -898,11 +897,10 @@ private:
         return sOff;
     }
 
-    static bool disable_as1_ubo_promote() {
+    bool disable_as1_ubo_promote() const {
+        // Promoted loads bypass the global address residency check.
+        if (opts_.placement) return true;
         static const bool sOff = []() {
-            // Promoted SSBO/UBO loads bypass the global address residency check.
-            const char *sparse = std::getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
-            if (!sparse || !std::strcmp(sparse,"1")) return true;
             const char *e = std::getenv("NM_AIR_DISABLE_AS1_UBO_PROMOTE");
             return e && e[0] != '\0' && e[0] != '0';
         }();
@@ -3074,11 +3072,7 @@ private:
     }
 
     bool placement_enabled() const {
-        static const bool enabled = [] {
-            const char *v = std::getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
-            return !v || std::strcmp(v, "1") == 0;
-        }();
-        return enabled && opts_.bindless;
+        return opts_.placement && opts_.bindless;
     }
     bool placement_arg(uint32_t slot) const {
         return placement_enabled() && slot < 31 && (entry_.stage != AirStage::Compute ||

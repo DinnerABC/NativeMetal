@@ -55,6 +55,7 @@ struct LoweringOptions {
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
+    bool placement = false;
     uint32_t global_addr_buffer_mask = 0u;
     struct UboScalarSpec {
         uint32_t slot = 0u;
