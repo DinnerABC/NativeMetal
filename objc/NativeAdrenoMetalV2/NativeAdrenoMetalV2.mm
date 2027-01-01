@@ -35910,6 +35910,15 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 
 static void nm_classic_sample(id,id,NSUInteger);
 @implementation NMV2BlitCommandEncoder
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (_cmdBuf && buffer.device==self.device && [(id)buffer isKindOfClass:NMCPUICB.class])
+        [(NMCPUICB *)buffer resetWithRange:range];
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    // CPU snapshots already omit empty slots. Optimization is optional.
+    if (!buffer || buffer.device!=self.device || range.location>buffer.size || range.length>buffer.size-range.location)
+        if (_cmdBuf) NMV2_LOCK(_cmdBuf) { _cmdBuf->_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Invalid ICB range"); }
+}
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)i withBarrier:(BOOL)barrier {
     if (_cmdBuf) nm_classic_sample(_cmdBuf,sampleBuffer,i);
 }
@@ -38958,6 +38967,33 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 @end
 
 @implementation NMV2ComputeCommandEncoder
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (!_cmdBuf) return;
+    auto invalid=[&] { NMV2_LOCK(_cmdBuf) {
+        if (!_cmdBuf->_error) _cmdBuf->_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Invalid indirect dispatch");
+    }};
+    if (![(id)buffer isKindOfClass:NMCPUICB.class] || buffer.device!=self.device ||
+        range.location>buffer.size || range.length>buffer.size-range.location) { invalid(); return; }
+    NMCPUICB *icb=(NMCPUICB *)buffer;
+    for (NSUInteger i=range.location;i<NSMaxRange(range);++i) {
+        auto cmd=icb.commands[i];
+        if (!cmd.kind) continue;
+        NMKernelCommand *item=icb.kernels[@(i)];
+        if (cmd.kind!=icb.type || (icb.kernels && !item.pipeline)) { invalid(); return; }
+        if (item) {
+            [self setComputePipelineState:item.pipeline];
+            for (NSUInteger slot=0;slot<icb.kernelSlots;slot++) {
+                NSArray *pair=item.bindings[@(slot)];
+                [self setBuffer:pair[0] offset:[pair[1] unsignedIntegerValue] atIndex:slot];
+            }
+        }
+        if (cmd.kind==MTLIndirectCommandTypeConcurrentDispatch)
+            [self dispatchThreadgroups:cmd.grid threadsPerThreadgroup:cmd.group];
+        else if (cmd.kind==MTLIndirectCommandTypeConcurrentDispatchThreads)
+            [self dispatchThreads:cmd.grid threadsPerThreadgroup:cmd.group];
+        else { invalid(); return; }
+    }
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
 - (MTLDispatchType)dispatchType { return _dispatchType; }
@@ -44443,7 +44479,7 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
     if ([(id)buffer isKindOfClass:NMCPUICB.class]) {
         NMCPUICB *icb=(NMCPUICB *)buffer;
-        if (icb.pipelines) {
+        if (icb.pipelines || icb.cpuAuthored) {
             if (_ended || range.location>icb.size || range.length>icb.size-range.location) {
                 [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Invalid CPU draw range"]; return;
             }
@@ -44451,10 +44487,10 @@ static inline BOOL nm_v2_emit_icb_range(id<MTLRenderCommandEncoder> enc,
                 auto cmd=icb.commands[i];
                 if (!cmd.kind) continue;
                 auto state=icb.pipelines[@(i)];
-                if (!state || cmd.kind!=MTLIndirectCommandTypeDraw) {
+                if ((!state && icb.pipelines) || cmd.kind!=MTLIndirectCommandTypeDraw) {
                     [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Missing indirect pipeline"]; return;
                 }
-                [self setRenderPipelineState:state];
+                if (state) [self setRenderPipelineState:state];
                 [self drawPrimitives:cmd.primitive vertexStart:cmd.first vertexCount:cmd.count
                       instanceCount:cmd.instances baseInstance:cmd.base];
             }
@@ -56366,13 +56402,22 @@ static void nm_v2_fill_base_limits(id device);
     const bool ownDraw = descriptor.commandTypes==MTLIndirectCommandTypeDraw &&
         !descriptor.inheritPipelineState && !descriptor.maxVertexBufferBindCount &&
         !descriptor.maxFragmentBufferBindCount;
-    if ((ownDraw || (descriptor.inheritBuffers && descriptor.inheritPipelineState)) && maxCount &&
+    const bool plainDraw = descriptor.commandTypes==MTLIndirectCommandTypeDraw &&
+        !descriptor.maxVertexBufferBindCount && !descriptor.maxFragmentBufferBindCount;
+    const bool ownCompute = (descriptor.commandTypes==MTLIndirectCommandTypeConcurrentDispatch ||
+        descriptor.commandTypes==MTLIndirectCommandTypeConcurrentDispatchThreads) &&
+        !descriptor.inheritBuffers && !descriptor.inheritPipelineState && descriptor.maxKernelBufferBindCount<=31;
+    if ((plainDraw || ownCompute || (descriptor.inheritBuffers && descriptor.inheritPipelineState)) && maxCount &&
         maxCount <= 1048576 && !(options & MTLResourceStorageModeMask) &&
         (descriptor.commandTypes == MTLIndirectCommandTypeDraw ||
          descriptor.commandTypes == MTLIndirectCommandTypeConcurrentDispatch ||
          descriptor.commandTypes == MTLIndirectCommandTypeConcurrentDispatchThreads)) {
         auto icb = [NMCPUICB new];
         icb.type = descriptor.commandTypes;
+        if (ownCompute) {
+            icb.kernelSlots=descriptor.maxKernelBufferBindCount;
+            icb.kernels=[NSMutableDictionary new];
+        }
         if (ownDraw) icb.pipelines=[NSMutableDictionary new];
         icb.storage = [(id<MTLDevice>)self newBufferWithLength:maxCount * sizeof(NMCPUCommand) options:options];
         if (!icb.storage.contents) return nil;

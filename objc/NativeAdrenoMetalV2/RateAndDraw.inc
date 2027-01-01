@@ -186,7 +186,16 @@ struct NMCPUCommand {
     MTLPrimitiveType primitive;
     NSUInteger first, count, instances, base;
 };
+@interface NMKernelCommand : NSObject
+@property(nonatomic,strong) id<MTLComputePipelineState> pipeline;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber *,NSArray *> *bindings;
+@end
+@implementation NMKernelCommand
+@end
 @interface NMCPUICB : NSObject { std::mutex _arenaLock; }
+@property(nonatomic) NSUInteger kernelSlots;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber *,NMKernelCommand *> *kernels;
+- (NMKernelCommand *)kernelAt:(NSUInteger)i;
 @property(atomic,strong) NMDrawRecords *gpuRecords;
 @property(atomic) BOOL cpuAuthored;
 @property(nonatomic,strong) NSMutableDictionary<NSNumber *,id<MTLRenderPipelineState>> *pipelines;
@@ -202,6 +211,13 @@ struct NMCPUCommand {
 @property(nonatomic) NSUInteger index;
 @end
 @implementation NMCPUCommandSlot
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    if (state.device==_owner.storage.device) [_owner kernelAt:_index].pipeline=state;
+}
+- (void)setKernelBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)i {
+    if (i>=_owner.kernelSlots || (buffer && (buffer.device!=_owner.storage.device || offset>=buffer.length))) return;
+    [_owner kernelAt:_index].bindings[@(i)] = buffer ? @[buffer,@(offset)] : nil;
+}
 - (void)reset { [_owner resetWithRange:NSMakeRange(_index,1)]; }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
     if (state.device!=_owner.storage.device) return;
@@ -220,6 +236,17 @@ struct NMCPUCommand {
 }
 @end
 @implementation NMCPUICB
+- (NMKernelCommand *)kernelAt:(NSUInteger)i {
+    std::lock_guard guard(_arenaLock);
+    if (!_kernels) return nil;
+    NMKernelCommand *item=_kernels[@(i)];
+    if (!item) {
+        item=[NMKernelCommand new];
+        item.bindings=[NSMutableDictionary new];
+        _kernels[@(i)]=item;
+    }
+    return item;
+}
 // CPU-only ICBs keep their compact slots. Exposing an ICB to shaders
 // establishes the separate pointer-free AIR ABI for GPU production.
 - (NMDrawRecords *)exposeRecords {
@@ -243,6 +270,8 @@ struct NMCPUCommand {
 - (void)resetWithRange:(NSRange)range {
     if (!range.location && range.length == self.size) self.cpuAuthored = NO;
     if (range.location>self.size || range.length>self.size-range.location) return;
+    for (NSNumber *i in _kernels.allKeys)
+        if (NSLocationInRange(i.unsignedIntegerValue,range)) [_kernels removeObjectForKey:i];
     if (_pipelines.count) {
         for (NSNumber *i in _pipelines.allKeys)
             if (NSLocationInRange(i.unsignedIntegerValue,range)) [_pipelines removeObjectForKey:i];
