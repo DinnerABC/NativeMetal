@@ -3122,7 +3122,9 @@ private:
         auto *remap = nir_vec2(&b_, px, nir_ushr(&b_, segment, cols));
         coord = nir_bcsel(&b_, dense, coord, resize_vec(remap, coord->num_components));
         auto *map = nir_pack_64_2x32(&b_, nir_channels(&b_, placement_info(400), 12));
-        auto *page = nir_iand_imm(&b_, nir_iadd(&b_, nir_channel(&b_, info, 0), tile), 0x3ffff);
+        // The residency directory always uses 16 KiB entries.
+        auto *shift = nir_ushr_imm(&b_, nir_channel(&b_, info, 3), 16);
+        auto *page = nir_iand_imm(&b_, nir_iadd(&b_, nir_channel(&b_, info, 0), nir_ishl(&b_, tile, shift)), 0x3ffff);
         if (opaque) *opaque = nir_ine_imm(&b_, nir_iand_imm(&b_, nir_channel(&b_, info, 3), 1), 0);
         return nir_ior(&b_, dense, resident_word(map, page));
     }
@@ -8135,7 +8137,7 @@ private:
                 if (!filter) filter = placement_info(2464 + 16 * (smp_ptr.metal_index & 15));
                 auto *linear = nir_ine_imm(&b_, nir_channel(&b_, filter, 0), 0);
                 auto *size = nir_vec2(&b_, nir_ishl(&b_, nir_imm_int(&b_, 256), nir_channel(&b_, sparse_info, 1)),
-                                     nir_ushr_imm(&b_, nir_channel(&b_, sparse_info, 3), 1));
+                                     nir_ushr_imm(&b_, nir_iand_imm(&b_, nir_channel(&b_, sparse_info, 3), 0xffff), 1));
                 auto *pixel = nir_bcsel(&b_, nir_ine_imm(&b_, nir_channel(&b_, filter, 1), 0), coord,
                                         nir_fmul(&b_, coord, nir_u2f32(&b_, size)));
                 pixel = nir_bcsel(&b_, linear, nir_fadd_imm(&b_, pixel, -0.5f), pixel);

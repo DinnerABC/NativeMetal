@@ -16745,8 +16745,9 @@ struct NmSparseBindings {
         auto &v = textures[t];
         v.first = (uint32_t)tex->_parentBuffer->_res.gpu_va >> 14;
         v.logCols = __builtin_ctz((unsigned)tex->_desc.width / 256);
-        v.logRows = __builtin_ctz((unsigned)(16384 * tex->_desc.width / tex->_bytesPerRow / 256));
-        v.alpha = ((uint32_t)tex->_desc.height << 1) |
+        const auto page=tex->_parentBuffer->_placementBytes;
+        v.logRows = __builtin_ctz((unsigned)(page * tex->_desc.width / tex->_bytesPerRow / 256));
+        v.alpha = (page==65536 ? 2u<<16 : 0u) | ((uint32_t)tex->_desc.height << 1) |
             (fmt == MTLPixelFormatR8Unorm || fmt == MTLPixelFormatRG8Unorm);
     }
 };
@@ -46600,12 +46601,13 @@ static id<MTLRenderPipelineState> nm_classic_mesh(id<MTLDevice>, MTLMeshRenderPi
                              sampleCount:(NSUInteger)sampleCount
                           sparsePageSize:(MTLSparsePageSize)sparsePageSize {
     if (nm_placement_enabled() && textureType == MTLTextureType2D &&
-        sampleCount == 1 && sparsePageSize == MTLSparsePageSize16) {
+        sampleCount == 1 && (sparsePageSize == MTLSparsePageSize16 || sparsePageSize == MTLSparsePageSize64)) {
+        const auto scale=sparsePageSize==MTLSparsePageSize64 ? 4u : 1u;
         switch (pixelFormat) {
             case MTLPixelFormatRGBA8Unorm:
-            case MTLPixelFormatBGRA8Unorm: return MTLSizeMake(256,16,1);
-            case MTLPixelFormatRG8Unorm: return MTLSizeMake(256,32,1);
-            case MTLPixelFormatR8Unorm: return MTLSizeMake(256,64,1);
+            case MTLPixelFormatBGRA8Unorm: return MTLSizeMake(256,16*scale,1);
+            case MTLPixelFormatRG8Unorm: return MTLSizeMake(256,32*scale,1);
+            case MTLPixelFormatR8Unorm: return MTLSizeMake(256,64*scale,1);
             default: break;
         }
     }
@@ -47824,7 +47826,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             desc.mipmapLevelCount != 1 || desc.depth != 1 || desc.arrayLength != 1 ||
             desc.storageMode != MTLStorageModePrivate ||
             (desc.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) return nil;
-        NSUInteger pitch = desc.width * (16384 / tile.width / tile.height);
+        NSUInteger pitch = desc.width * ([self sparseTileSizeInBytesForSparsePageSize:desc.placementSparsePageSize] / tile.width / tile.height);
         id<MTLBuffer> storage = [self newBufferWithLength:pitch * desc.height options:desc.resourceOptions
                                   placementSparsePageSize:desc.placementSparsePageSize];
         return [storage newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];

@@ -4275,7 +4275,9 @@ static bool nm4_same_pass(MTLRenderPassDescriptor *a, MTLRenderPassDescriptor *b
 
 static bool nm_sparse_region(id<MTLTexture> tex, MTLRegion r) {
     NSUInteger cols = tex.width / 256;
-    NSUInteger rows = tex.buffer.length / 16384 / cols;
+    auto page=((NMV2Buffer *)tex.buffer)->_placementBytes;
+    if (!cols || !page) return false;
+    NSUInteger rows = tex.buffer.length / page / cols;
     return !r.origin.z && r.size.depth == 1 && r.size.width && r.size.height &&
            r.origin.x < cols && r.size.width <= cols-r.origin.x &&
            r.origin.y < rows && r.size.height <= rows-r.origin.y;
