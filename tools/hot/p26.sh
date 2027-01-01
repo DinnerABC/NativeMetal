@@ -10,8 +10,8 @@ py=/opt/homebrew/opt/python@3.14/bin/python3.14
 suite=${1:-all}
 case "$suite" in
   report) exec "$py" -B "$src/p26-report.py" "$2" "${3:-all}";;
-  all|perf|graphics|sparse|link|rate|ml|rt|regression|steady) ;;
-  *) echo 'usage: bash tools/hot/p26.sh [all|perf|graphics|sparse|link|rate|ml|rt|regression|steady|report DIR [SUITE]]'; exit 2;;
+  all|focus|perf|graphics|sparse|link|rate|ml|rt|regression|steady) ;;
+  *) echo 'usage: bash tools/hot/p26.sh [all|focus|perf|graphics|sparse|link|rate|ml|rt|regression|steady|report DIR [SUITE]]'; exit 2;;
 esac
 cd "$driver"
 test "$driver" = "$root/.worktrees/metal4-p27"

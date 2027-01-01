@@ -10,16 +10,22 @@ r=out/'result'
 suite=sys.argv[2]
 status=dict(line.split() for line in (r/'status').read_text().splitlines())
 issues=[k for k,v in status.items() if v!='0']
-groups=dict(graphics='triangle msaa transient mesh tile',sparse='sparse',link='link reflect',rate='rate',
+groups=dict(graphics='triangle msaa transient mesh tile',sparse='sparse',link='link reflect',rate='oldrate rate warm',
             ml='gpu auto fused',rt='rt',regression='time write read queue depth gmem sysmem steady',steady='steady')
 for group,names in groups.items():
-    if suite==group or (suite=='all' and group!='steady'):
+    if suite==group or (suite=='focus' and group=='rate') or (suite=='all' and group!='steady'):
         issues.extend(k for k in names.split() if k not in status)
 live=(out/'live.log').read_text().splitlines()
 if not live or not live[0].startswith('boot=') or live[-1]!='end='+live[0][5:]:
     issues.append('boot verification')
 report={'status':status,'issues':issues}
-if suite in ('all','perf'):
+if suite in ('all','rate','focus') and (r/'old.keys').exists():
+    old=set((r/'old.keys').read_text().splitlines())
+    new=set((r/'new.keys').read_text().splitlines())
+    warm=(r/'warm.log').read_text().count('NM writable AIR hit ')
+    print('AIR prior files, added files, warm hits',len(old),len(new-old),warm)
+    if not old or not old<new or warm<6: issues.append('cache migration')
+if suite in ('all','perf','focus'):
     lanes=['base','new','classic']
     draws=['draw_'+str(i) for i in [1,64,256,1024]]
     metrics=('encode_ms','submit_ms','wait_ms','feedback_ms','wake_ms','wall_ms','end_to_end_ms')

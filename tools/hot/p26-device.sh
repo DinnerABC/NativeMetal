@@ -28,7 +28,7 @@ run(){
 }
 q1(){ (cd "$1" && "$OLDPWD/q1-arm64e" "$driver" "$2"); }
 suite=${1:-all}
-if [[ $suite == all || $suite == perf ]]; then
+if [[ $suite == all || $suite == focus || $suite == perf ]]; then
   for i in {1..6}; do
     # Rotate three lanes and reverse order, balancing thermal and start effects.
     case $i in
@@ -58,8 +58,15 @@ if [[ $suite == all || $suite == link ]]; then
   run reflect ./apple-add-arm64e "$driver"
   run link env NM_P15_APPEND=1 ./p5a-arm64e write append.archive "$driver"
 fi
-if [[ $suite == all || $suite == rate ]]; then
-  run rate ./inverse-arm64e "$driver"
+if [[ $suite == all || $suite == rate || $suite == focus ]]; then
+  mkdir air
+  cache=(env NATIVE_METAL_DISABLE_DISK_CACHE=0 NATIVE_METAL_DISABLE_SEED_CACHE=1
+         NATIVE_METAL_DISABLE_PSO_DISK_CACHE=1 NATIVE_METAL_CACHE_DIR="$PWD/air" NATIVE_METAL_LOG_CACHE=1)
+  run oldrate "${cache[@]}" ./old-arm64e "$base"
+  find air -type f -print | sort >result/old.keys
+  run rate "${cache[@]}" ./inverse-arm64e "$driver"
+  find air -type f -print | sort >result/new.keys
+  run warm "${cache[@]}" ./inverse-arm64e "$driver"
 fi
 if [[ $suite == all || $suite == ml ]]; then
   run gpu env NM_MTL4_ML_GPU_UNARY=1 ./p9-arm64e "$driver" gpu-unary

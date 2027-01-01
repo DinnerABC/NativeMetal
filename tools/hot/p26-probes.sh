@@ -11,7 +11,7 @@ test -z "$(git -C "$bench" status --porcelain)"
 cd "$1"
 mkdir -p stage
 suite=${2:-all}
-want() { [[ $suite == all || $suite == "$1" ]]; }
+want() { [[ $suite == all || $suite == "$1" || ($suite == focus && ($1 == perf || $1 == rate)) ]]; }
 if want graphics; then
 for item in p11 p12-apple; do
     if ! test -d "$item"; then bash "$src/build-$item.sh" "$apple" "$item"; fi
@@ -43,7 +43,11 @@ fi
 if want rate || want regression; then
     if [[ -f mesh.metallib ]]; then cp mesh.metallib p6.metallib; else shader p6 "$src/p6.metal"; fi
 fi
-if want rate; then build inverse rate_inverse_probe; fi
+if want rate; then
+    build inverse rate_inverse_probe
+    cp "$root/inputs/logs/sheng-metal4-p26/run.hCsdoeMZ/stage/inverse-arm64e" old-arm64e
+    echo 'a675ea39632710d25ac7d690a10dfdb6b070872ce05a37284b92d9deccaa4942  old-arm64e' | shasum -a 256 -c -
+fi
 if want sparse; then shader access "$src/access.metal"; build access access_probe; fi
 if want link; then
     shader p5a "$src/p5a.metal"

@@ -3,14 +3,14 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$src/../../../.." && pwd)
 suite=${2:-all}
-case "$suite" in all|perf|graphics|sparse|link|rate|ml|rt|regression|steady) ;; *) exit 2;; esac
+case "$suite" in all|focus|perf|graphics|sparse|link|rate|ml|rt|regression|steady) ;; *) exit 2;; esac
 cd "$1"
 test ! -e remote
 base="$root/inputs/logs/sheng-metal4-p26/run.Nz12XsGq"
 cd stage
 cp -R ../NativeAdrenoMetal.bundle .
 cp "$src/p26-device.sh" run.sh
-if [[ $suite == all || $suite == perf ]]; then
+if [[ $suite == all || $suite == focus || $suite == rate || $suite == perf ]]; then
 cp -R "$base/NativeAdrenoMetal.bundle" Base.bundle
 echo 'f68ec2bf2275f6b8d0ae77848fa3ca424e769a5cb721644c6a2c31f442cb4685  Base.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
 fi
