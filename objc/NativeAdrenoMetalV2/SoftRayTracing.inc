@@ -292,7 +292,11 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
         bool sawMotion = false, sawCurve = false;
         NSArray<MTLAccelerationStructureGeometryDescriptor *> *geoms = pdesc.geometryDescriptors;
         if ([geoms.firstObject isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class]) {
-            std::vector<uint8_t> bytes(32,0);
+            const char *opt=getenv("NM_A740_HW_LEAF");
+            const bool hw=!opt || !strcmp(opt,"1");
+            if (hw && (as->_storage.gpuAddress & 63u)) return false;
+            const size_t prefix=hw?64:32, record=hw?64:48;
+            std::vector<uint8_t> bytes(prefix,0);
             for (NSUInteger gi=0;gi<geoms.count;++gi) {
                 if (![geoms[gi] isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class]) return false;
                 auto g=(MTLAccelerationStructureBoundingBoxGeometryDescriptor *)geoms[gi];
@@ -302,17 +306,29 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
                     g.intersectionFunctionTableOffset>UINT32_MAX) return false;
                 auto left=g.boundingBoxBuffer.length-off;
                 if (g.boundingBoxCount && (left<24 || g.boundingBoxCount-1>(left-24)/stride ||
-                    g.boundingBoxCount>(UINT32_MAX-bytes.size())/48)) return false;
+                    g.boundingBoxCount>(UINT32_MAX-bytes.size())/record)) return false;
                 for (NSUInteger i=0;i<g.boundingBoxCount;++i) {
                     size_t base=bytes.size();
-                    bytes.resize(base+48,0);
+                    bytes.resize(base+record,0);
+                    if (hw) {
+                        // A7xx uncompressed procedural leaf. Metadata lives outside the bound coordinates.
+                        nm::rt::A740Leaf leaf{};
+                        leaf.primitive=uint32_t(i);
+                        memcpy(leaf.vertices,data+off+i*stride,24);
+                        leaf.geometry=uint32_t(gi);
+                        leaf.reserved[0]=uint32_t(g.intersectionFunctionTableOffset);
+                        leaf.flags=(1u<<25)|(1u<<27)|(g.opaque?0u:1u<<26);
+                        memcpy(bytes.data()+base,&leaf,sizeof(leaf));
+                        continue;
+                    }
                     memcpy(bytes.data()+base,data+off+i*stride,12);
                     memcpy(bytes.data()+base+16,data+off+i*stride+12,12);
                     uint32_t ids[]={uint32_t(i),uint32_t(gi),uint32_t(g.intersectionFunctionTableOffset)};
                     memcpy(bytes.data()+base+32,ids,sizeof(ids));
                 }
             }
-            uint32_t header[]={0x584f4241u,uint32_t((bytes.size()-32)/48)};
+            uint32_t header[]={hw?0x58423741u:0x584f4241u,uint32_t((bytes.size()-prefix)/record)};
+            if (hw && getenv("NM_A740_LOG_LEAVES")) fprintf(stderr,"A740 procedural hardware leaves=%u\n",header[1]);
             memcpy(bytes.data(),header,sizeof(header));
             return nm_rt_store(as,bytes);
         }

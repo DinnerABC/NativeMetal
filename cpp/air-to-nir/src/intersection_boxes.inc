@@ -1,10 +1,11 @@
-// Candidate-time software intersection for primitive bounding-box geometry.
-// The box header occupies 32 bytes, followed by 48-byte (lo,hi,ids) records.
+// A740 filters procedural candidates. The linked intersection shader still decides acceptance.
 if (args[5].is_ptr && can_materialize_buffer_va(args[5].ptr) && !opts_.linked_functions.empty()) {
     auto *table=materialize_buffer_va(args[5].ptr);
     if (!table) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid primitive IFT address");
     auto *header=load_u4(tlasVa);
-    auto *boxes=nir_ieq_imm(&b_,nir_channel(&b_,header,0),0x584f4241u);
+    const char *mode=std::getenv("NM_A740_HW_LEAF");
+    const bool hwBox=!mode || !std::strcmp(mode,"1");
+    auto *boxes=nir_ieq_imm(&b_,nir_channel(&b_,header,0),hwBox?0x58423741u:0x584f4241u);
     nir_push_if(&b_,nir_iand(&b_,boxes,nir_ine_imm(&b_,table,0)));
     auto *capacity=nir_channel(&b_,load_u4(table),0);
     nir_store_var(&b_,vTriI,nir_imm_int(&b_,0),1);
@@ -13,11 +14,26 @@ if (args[5].is_ptr && can_materialize_buffer_va(args[5].ptr) && !opts_.linked_fu
     nir_push_if(&b_,nir_uge(&b_,idx,nir_channel(&b_,header,1)));
     nir_jump(&b_,nir_jump_break);
     nir_pop_if(&b_,nullptr);
-    auto *ptr=nir_iadd(&b_,tlasVa,nir_u2u64(&b_,nir_iadd_imm(&b_,nir_imul_imm(&b_,idx,48),32)));
-    auto *ids=load_u4(nir_iadd_imm(&b_,ptr,32));
-    auto *slot=nir_channel(&b_,ids,2);
     auto *far=nir_load_var(&b_,vBestDist);
-    auto *candidate=test_aabb(load_u4(ptr),load_u4(nir_iadd_imm(&b_,ptr,16)),rayOrig,rayInvDir,tmin,far);
+    nir_def *candidate, *ids;
+    if (hwBox) {
+        auto *base=nir_iadd_imm(&b_,tlasVa,64);
+        auto *ray=nir_vec8(&b_,nir_channel(&b_,rayOrig,0),nir_channel(&b_,rayOrig,1),
+            nir_channel(&b_,rayOrig,2),tmin,nir_channel(&b_,rayDir,0),
+            nir_channel(&b_,rayDir,1),nir_channel(&b_,rayDir,2),far);
+        auto *hit=nir_ray_intersection_ir3(&b_,32,nir_unpack_64_2x32(&b_,base),idx,ray,nir_imm_int(&b_,0xff000f));
+        auto *flags=nir_channel(&b_,hit,0);
+        candidate=nir_iand(&b_,nir_ine_imm(&b_,nir_iand_imm(&b_,flags,0xf0),0),
+            nir_ieq_imm(&b_,nir_iand_imm(&b_,flags,0xb00),0xa00));
+        auto *ptr=nir_iadd(&b_,base,nir_u2u64(&b_,nir_ishl_imm(&b_,idx,6)));
+        auto *meta=load_u4(nir_iadd_imm(&b_,ptr,32));
+        ids=nir_vec3(&b_,nir_channel(&b_,hit,1),nir_channel(&b_,meta,2),nir_channel(&b_,meta,3));
+    } else {
+        auto *ptr=nir_iadd(&b_,tlasVa,nir_u2u64(&b_,nir_iadd_imm(&b_,nir_imul_imm(&b_,idx,48),32)));
+        ids=load_u4(nir_iadd_imm(&b_,ptr,32));
+        candidate=test_aabb(load_u4(ptr),load_u4(nir_iadd_imm(&b_,ptr,16)),rayOrig,rayInvDir,tmin,far);
+    }
+    auto *slot=nir_channel(&b_,ids,2);
     nir_push_if(&b_,nir_iand(&b_,candidate,nir_ult(&b_,slot,capacity)));
     auto *record=load_u4(nir_iadd(&b_,table,nir_u2u64(&b_,nir_iadd_imm(&b_,nir_ishl_imm(&b_,slot,4),512))));
     std::unordered_set<std::string> seen;
