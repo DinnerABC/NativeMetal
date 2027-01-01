@@ -9088,9 +9088,12 @@ private:
                         nir_def *bCnt = nir_channel(&b_, bn1, 3);
                         nir_def *bNext = nir_iadd_imm(&b_, bnIdx, 1);
 
-                        nir_push_if(&b_, test_aabb(bn0, bn1, objOrig, objInvDir, tmin, nir_load_var(&b_, vBestDist)));
+                        // DFS escape offsets let interior nodes advance without a divergent branch.
+                        auto *overlap=test_aabb(bn0,bn1,objOrig,objInvDir,tmin,nir_load_var(&b_,vBestDist));
+                        auto *leaf=nir_ugt_imm(&b_,bCnt,0);
+                        nir_store_var(&b_,vBlasIdx,nir_bcsel(&b_,nir_ior(&b_,overlap,leaf),bNext,bLeft),1);
+                        nir_push_if(&b_,nir_iand(&b_,overlap,leaf));
                         {
-                            nir_push_if(&b_, nir_ugt_imm(&b_, bCnt, 0));
                             {
                                 nir_store_var(&b_, vTriI, nir_imm_int(&b_, 0), 1);
                                 nir_push_loop(&b_);
@@ -9303,13 +9306,6 @@ private:
                                 }
                                 nir_pop_loop(&b_, nullptr);
                             }
-                            nir_pop_if(&b_, nullptr);
-                            nir_store_var(&b_, vBlasIdx, bNext, 1);
-                        }
-                        nir_push_else(&b_, nullptr);
-                        {
-                            nir_store_var(&b_, vBlasIdx,
-                                nir_bcsel(&b_, nir_ugt_imm(&b_, bCnt, 0), bNext, bLeft), 1);
                         }
                         nir_pop_if(&b_, nullptr);
                     }
