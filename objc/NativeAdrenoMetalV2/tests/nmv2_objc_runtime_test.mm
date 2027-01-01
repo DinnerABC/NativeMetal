@@ -483,7 +483,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
                                                     sampleCount:1];
-    NMV2_CAP_CHECK(sparseSz.width == 0 && sparseSz.height == 0 && sparseSz.depth == 0);
+    NMV2_CAP_CHECK(sparseSz.width == 256 && sparseSz.height == 16 && sparseSz.depth == 1);
 #undef NMV2_CAP_CHECK
     if (failures != 0) {
         fprintf(stderr, "FAIL: %u device capability answers wrong\n", failures);
@@ -1442,21 +1442,21 @@ static void test_unified_log_errors_and_unsupported_notes_once(id<MTLDevice> dev
         id rs = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, rsSel, nil, &err);
         assert(rs == nil && err != nil);
     }
-    // Metal 4 queues are implemented. Exercise the still-unsupported resource-state encoder.
+    // A valid sparse encoder must not emit an unsupported-selector diagnostic.
     id<MTLCommandBuffer> probe = [[dev newCommandQueue] commandBuffer];
     assert(probe != nil);
-    for (int i = 0; i < 3; ++i) assert([probe resourceStateCommandEncoder] == nil);
+    for (int i = 0; i < 3; ++i) [[probe resourceStateCommandEncoder] endEncoding];
 
     NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
     const NSUInteger errLines = nmv2_count_containing(msgs, @"MTLResidencySetDescriptor is nil");
     const NSUInteger noteLines = nmv2_count_containing(msgs, @"unsupported: -[NMV2CommandBuffer resourceStateCommandEncoder]");
-    if (errLines != 1 || noteLines != 1) {
-        fprintf(stderr, "FAIL: org.unixnu.nativemetal: %lu error lines, %lu unsupported notes (want 1 and 1) of %lu\n",
+    if (errLines != 1 || noteLines != 0) {
+        fprintf(stderr, "FAIL: org.unixnu.nativemetal: %lu error lines, %lu unsupported notes (want 1 and 0) of %lu\n",
                 (unsigned long)errLines, (unsigned long)noteLines, (unsigned long)msgs.count);
         for (NSString *m in msgs) fprintf(stderr, "  log: %s\n", m.UTF8String);
         std::abort();
     }
-    printf("PASS: driver errors and unsupported entry points logged once to org.unixnu.nativemetal\n");
+    printf("PASS: driver errors logged once and sparse encoder supported to org.unixnu.nativemetal\n");
 }
 
 // MTLLinkedFunctions.groups must be collected like functions / binaryFunctions / privateFunctions, in an
@@ -15556,7 +15556,8 @@ static void test_metal4_totk_fixes(id<MTLDevice> dev) {
     assert(cb != nil);
     assert([cb respondsToSelector:@selector(resourceStateCommandEncoderWithDescriptor:)]);
     MTLResourceStatePassDescriptor *rsDesc = [[MTLResourceStatePassDescriptor alloc] init];
-    assert([cb resourceStateCommandEncoderWithDescriptor:rsDesc] == nil);
+    auto stateEncoder=[cb resourceStateCommandEncoderWithDescriptor:rsDesc];
+    assert(stateEncoder); [stateEncoder endEncoding];
 
     // 4. Layered render pass setVertexAmplificationCount:1 viewMappings: must switch
     //    renderTargetArrayIndexOffset cleanly across array slices without failing CB.

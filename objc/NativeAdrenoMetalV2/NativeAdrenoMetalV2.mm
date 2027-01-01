@@ -13131,6 +13131,7 @@ struct NMV2QuarantinedHeapPins {
 
 @interface NMV2Heap : NMV2Object <MTLHeap> {
 @public
+    NSMutableIndexSet *_sparsePages;
     NSUInteger _placementBytes;
     NMV2Lock _lock;
     __weak id<MTLDevice> _device;
@@ -15259,6 +15260,7 @@ static bool nm_breadcrumb_enabled() {
     BOOL _finished;
     BOOL _countedDeferredPresent;
     std::vector<uint32_t> _scheduledPresentTokens;
+    NSMutableArray *_mappingOps;
     BOOL _hasGpuCommands;
     BOOL _hasDirectCaptureWrite;
     BOOL _hasExternalIosurfaceWrite;
@@ -20971,6 +20973,21 @@ static void nm_v2_heap_reserve_locked(NMV2Heap *heap, uint64_t start, uint64_t e
 
 // A retained object cannot own a heap before the first heap initialization.
 static std::atomic<bool> nmHasCreatedHeap{false};
+static char nmSparseLease;
+@interface NMPageLease:NSObject {
+@public
+    NMV2Heap *_owner;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_pages;
+}
+@end
+@implementation NMPageLease
+- (void)dealloc {
+    NMV2Heap *h=_owner;
+    if (h) { NMV2_LOCK(h) {
+        for (NSNumber *n in _pages.allValues) [h->_sparsePages removeIndex:n.unsignedIntegerValue];
+    } }
+}
+@end
 @implementation NMV2Heap
 - (instancetype)init {
     if ((self=[super init])) nmHasCreatedHeap.store(true,std::memory_order_release);
@@ -21934,6 +21951,18 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     return tex;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    if (_placementBytes && _desc.type==MTLHeapTypeSparse) {
+        MTLTextureDescriptor *d=[desc copy];
+        d.placementSparsePageSize=_placementBytes==65536 ? MTLSparsePageSize64:MTLSparsePageSize16;
+        if (_placementBytes!=16384 && _placementBytes!=65536) return nil;
+        id<MTLTexture> texture=[_device newTextureWithDescriptor:d];
+        if (!texture || !texture.isSparse) return nil;
+        NMPageLease *lease=[NMPageLease new];
+        lease->_owner=self;
+        lease->_pages=[NSMutableDictionary new];
+        objc_setAssociatedObject(texture,&nmSparseLease,lease,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return texture;
+    }
     return [self _newHeapTextureWithDescriptor:desc explicitOffset:0 hasExplicitOffset:NO];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
@@ -28475,7 +28504,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                                        cb->_curBatchDeferredUboCopies.count == 0 &&
                                        cb->_pendingEventWaits.count == 0 &&
                                        cb->_presentedDrawables.count == 0 &&
-                                       cb->_scheduledHandlers.count == 0);
+                                       cb->_scheduledHandlers.count == 0 && !cb->_mappingOps.count);
             cb->_canCoalesceFollowerAtCommit = baseCoalesce;
             cb->_canCoalesceLeaderAtCommit = baseCoalesce && !cb->_hasTailSignalsAtCommit;
         }
@@ -29201,6 +29230,7 @@ static int32_t nm_instrument(NMV2CommandBuffer *cb, NmV2CommandBatch *batch) {
 }
 static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_roots_one(id res);
 
+static id<MTLResourceStateCommandEncoder> nm_resource_encoder(NMV2CommandBuffer *);
 @implementation NMV2CommandBuffer
 // Completion drops _deviceState. Publish only immutable data to observers.
 - (NSDictionary *)nmBreadcrumbSnapshot {
@@ -31266,6 +31296,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
     NM_CPUPROF_SCOPE(kNmProfCommit);
+    if (_mappingOps) {
+        for (int32_t (^op)(void) in _mappingOps) {
+            if (_error) break;
+            int32_t rc=op();
+            if (rc) { NMV2_LOCK(self) { _error=nm_make_error(rc,@"Sparse texture mapping failed"); } }
+        }
+        _mappingOps=nil;
+    }
     NSArray<NMV2PendingEventOp *> *waits = nil;
     NSArray<NMV2CmdSegment *> *segs = nil;
     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
@@ -33355,8 +33393,7 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
     return [self parallelRenderCommandEncoderWithDescriptor:descriptor];
 }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
-    NM_V2_NOTE_UNSUPPORTED("");
-    return nil;
+    return nm_placement_enabled() ? nm_resource_encoder(self) : nil;
 }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
     (void)descriptor;
@@ -46633,6 +46670,7 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 // Region conversion is independent of residency. Do not advertise sparse
 // heaps or fabricate dense backing for a placement sparse allocation.
+- (NSUInteger)sparseTileSizeInBytes { return nm_placement_enabled() ? 16384:0; }
 - (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)size {
     switch (size) {
         case MTLSparsePageSize16: return 16u << 10;
@@ -46681,8 +46719,8 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount {
-    (void)textureType; (void)pixelFormat; (void)sampleCount;
-    return MTLSizeMake(0, 0, 0);
+    return [self sparseTileSizeWithTextureType:textureType pixelFormat:pixelFormat
+        sampleCount:sampleCount sparsePageSize:MTLSparsePageSize16];
 }
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
                              pixelFormat:(MTLPixelFormat)pixelFormat
@@ -50971,7 +51009,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (nm_placement_enabled() && (descriptor.type == MTLHeapTypeSparse ||
         (descriptor.type == MTLHeapTypePlacement && descriptor.maxCompatiblePlacementSparsePageSize))) {
         NSUInteger page = [self sparseTileSizeInBytesForSparsePageSize:
-            descriptor.type == MTLHeapTypeSparse ? descriptor.sparsePageSize : descriptor.maxCompatiblePlacementSparsePageSize];
+            descriptor.type == MTLHeapTypeSparse ? (descriptor.sparsePageSize ?: MTLSparsePageSize16) : descriptor.maxCompatiblePlacementSparsePageSize];
         if (!page || descriptor.size % page || descriptor.storageMode != MTLStorageModePrivate) return nil;
         NMV2Heap *heap = [[NMV2Heap alloc] init];
         if (!heap || nm_v2_placement_alloc(st->_dev, 1, descriptor.size, page, &heap->_res)) return nil;

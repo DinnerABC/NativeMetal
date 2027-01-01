@@ -5449,6 +5449,7 @@ static void nm_mesh_or_tile_dispatch(NMV2RenderCommandEncoder *e, MTLSize grid, 
 
 #include "TextureViewPool.inc"
 
+#include "ClassicSparse.inc"
 @interface NMTimestampCounter:NSObject<MTLCounter>
 @end
 @implementation NMTimestampCounter
