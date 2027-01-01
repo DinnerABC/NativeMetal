@@ -13301,7 +13301,8 @@ private:
             }
             return true;
         }
-        if ((t.kind == TypeKind::Array || is_non_nir_vector_type(tid)) && t.count > 0 && t.count <= 256) {
+        // A matrix PHI carries the two lane-local values, not a 64-scalar aggregate.
+        if ((t.kind == TypeKind::Array || (is_non_nir_vector_type(tid) && !is_simdgroup_matrix_type(tid))) && t.count > 0 && t.count <= 256) {
             out.is_agg = true;
             out.agg_children.resize(static_cast<size_t>(t.count));
             for (size_t ei = 0; ei < static_cast<size_t>(t.count); ++ei) {
