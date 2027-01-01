@@ -9131,7 +9131,7 @@ private:
                                             nir_def *bPrimsOff = nir_channel(&b_, bh1, 0);
                                             nir_def *bExtraOff = nir_channel(&b_, bh1, 1);
                                             const char *leafOpt=std::getenv("NM_A740_HW_LEAF");
-                                            const bool hwLeaf=leafOpt && !std::strcmp(leafOpt,"1");
+                                            const bool hwLeaf=!leafOpt || !std::strcmp(leafOpt,"1");
                                             nir_def *isStaticTri = nir_ieq_imm(&b_, bMagic, hwLeaf ? 0x30343741u : 0x53414C42u);
                                             nir_def *isMotionTri = hasPrimMotion ? nir_ieq_imm(&b_, bMagic, 0x4952544Du) : nir_imm_false(&b_);
                                             nir_def *isCurveBlas = hasCurves ? nir_ieq_imm(&b_, bMagic, 0x56525543u) : nir_imm_false(&b_);
@@ -9329,7 +9329,7 @@ private:
 
                                                                         nir_store_var(&b_, vPrevPt, eval_curve_pt(cp0, cp1, cp2, cp3, cBasis, nir_imm_float(&b_, 0.f)), 0xF);
                                                                         nir_store_var(&b_, vSubI, nir_imm_int(&b_, 1), 1);
-                                                                        const uint32_t kSubdivs = std::getenv("NM_RT_FINE_CURVES") && !std::strcmp(std::getenv("NM_RT_FINE_CURVES"), "1") ? 128u : 64u;
+                                                                        const uint32_t kSubdivs = !std::getenv("NM_RT_FINE_CURVES") || !std::strcmp(std::getenv("NM_RT_FINE_CURVES"), "1") ? 128u : 64u;
                                                                         auto test_curve_sphere = [&](nir_def *spCenter, nir_def *spRadius, nir_def *spParam) {
                                                                             nir_def *so = nir_fsub(&b_, objOrig, spCenter);
                                                                             nir_def *sb = dot3(so, objDir);

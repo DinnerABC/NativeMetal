@@ -12921,9 +12921,9 @@ extern "C" bool nm_v2_soft_rt_trace_tlas(id<MTLAccelerationStructure> tlas,
                                          void *ctx);
 
 static void test_metal4_soft_rt_bvh_instancing_motion_and_curves(id<MTLDevice> dev) {
-    // Default capability must remain NO unless NM_V2_TEST_RAYTRACING=1 is opted in.
-    assert(!dev.supportsRaytracing);
-    assert(!dev.supportsPrimitiveMotionBlur);
+    assert(dev.supportsRaytracing && dev.supportsPrimitiveMotionBlur);
+
+
 
     const char *prevRt = getenv("NM_V2_TEST_RAYTRACING");
     std::string savedRt = prevRt ? prevRt : "";
@@ -13146,7 +13146,7 @@ static void test_metal4_as_encoder_ops(id<MTLDevice> dev) {
     char *savedEnv = oldEnv ? strdup(oldEnv) : nullptr;
     assert(!oldEnv || savedEnv);
 
-    unsetenv("NM_V2_TEST_RAYTRACING");
+    setenv("NM_V2_TEST_RAYTRACING","0",1);
 
     @autoreleasepool {
         assert(!dev.supportsRaytracing);

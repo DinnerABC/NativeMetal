@@ -1,13 +1,12 @@
 // SoftRayTracing.inc
-// Opt-in software ray tracing acceleration structure & command encoder prototype
-// (enabled only when NM_V2_TEST_RAYTRACING=1; default supportsRaytracing == NO).
+// Static triangle hardware leaves, software traversal and motion/curve fallback.
 // Included inside NativeAdrenoMetalV2.mm right after RateAndDraw.inc.
 
 #include "SoftRayTracing.h"
 
 static bool nm_soft_rt_enabled() {
     const char *flag = getenv("NM_V2_TEST_RAYTRACING");
-    return flag && strcmp(flag, "1") == 0;
+    return !flag || strcmp(flag, "1") == 0;
 }
 
 @interface NMV2AccelerationStructure : NMV2Object <MTLAccelerationStructure> {
@@ -325,7 +324,7 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
         } else {
             nm::rt::build_triangle_blas(as->_blas);
             const char *opt=getenv("NM_A740_HW_LEAF");
-            const bool hw=opt && !strcmp(opt,"1");
+            const bool hw=!opt || !strcmp(opt,"1");
             if (hw && (as->_storage.gpuAddress & 63u)) return false;
             nm::rt::serialize_triangle_blas_gpu(as->_blas, gpuBytes, hw);
             if (hw) fprintf(stderr,"A740 static hardware leaves=%zu\n",as->_blas.primIndices.size());

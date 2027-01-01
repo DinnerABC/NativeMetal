@@ -620,13 +620,13 @@ const char *nm_air_compiler_revision(void) {
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         const char *leafOpt=std::getenv("NM_A740_HW_LEAF");
-        if (leafOpt && !std::strcmp(leafOpt,"1")) tag += "-a740leaf1";
+        if (!leafOpt || !std::strcmp(leafOpt,"1")) tag += "-a740leaf1";
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
         if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
         if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
         if (env_off("NM_IR3_HOIST_MUL")) tag += "-nohoistmul";
         if (env_off("NM_IR3_SIMPLIFY_CONST_MUL")) tag += "-nosimpcmul";
-        if (const char *fine = std::getenv("NM_RT_FINE_CURVES"); fine && !std::strcmp(fine,"1")) tag += "-curve128";
+        if (const char *fine = std::getenv("NM_RT_FINE_CURVES"); !fine || !std::strcmp(fine,"1")) tag += "-curve128";
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
