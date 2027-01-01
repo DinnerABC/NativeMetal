@@ -10912,13 +10912,24 @@ private:
             }
             return true;
         }
+        // Select the active ballot word for this logical matrix group, including
+        // divergent control flow where logical lane zero may be inactive.
+        auto sgm_word = [&](nir_def *predicate) {
+            auto *bits = _nir_build_ballot(&b_, 4, 32, predicate);
+            auto *group = nir_ushr_imm(&b_,nir_load_subgroup_invocation(&b_),5);
+            auto *word = nir_channel(&b_,bits,0);
+            for (unsigned i=1;i<4;++i)
+                word=nir_bcsel(&b_,nir_ieq_imm(&b_,group,i),nir_channel(&b_,bits,i),word);
+            return word;
+        };
+        auto first_active = [&](nir_def *value) {
+            if (!func_uses_sgm_) return _nir_build_read_first_invocation(&b_,value);
+            auto *lane = nir_find_lsb(&b_,sgm_word(nir_imm_true(&b_)));
+            return _nir_build_shuffle(&b_,value,sgm_mask_lane(lane));
+        };
         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
+            out.ssa = apply_per_comp(a0(), first_active);
             return true;
         }
         // 4. Subgroup votes, ballot, active_threads_mask, elect
@@ -10928,13 +10939,7 @@ private:
             const bool all = op == "air.simd_all";
             if (!func_uses_sgm_) meta_.uses_vote_mask = true;
             if (func_uses_sgm_) {
-                // Ballot only active invocations. Each word corresponds to one
-                // logical 32-lane group, even when the physical wave has 128 lanes.
-                auto *bits = _nir_build_ballot(&b_, 4, 32, all ? nir_inot(&b_,cond) : cond);
-                auto *group = nir_ushr_imm(&b_,nir_load_subgroup_invocation(&b_),5);
-                auto *word = nir_channel(&b_,bits,0);
-                for (unsigned i=1;i<4;++i)
-                    word=nir_bcsel(&b_,nir_ieq_imm(&b_,group,i),nir_channel(&b_,bits,i),word);
+                auto *word = sgm_word(all ? nir_inot(&b_,cond) : cond);
                 out.ssa = all ? nir_ieq_imm(&b_,word,0) : nir_ine_imm(&b_,word,0);
             } else {
                 out.ssa = all ? _nir_build_vote_all(&b_,1,cond) : _nir_build_vote_any(&b_,1,cond);
@@ -10985,10 +10990,6 @@ private:
             return true;
         }
         if (starts_with(op, "air.is_uniform.") && a0()) {
-            if (func_uses_sgm_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
-            }
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const unsigned nc = std::min<unsigned>(v->num_components, 16u);
@@ -10996,11 +10997,14 @@ private:
             for (unsigned ci = 0; ci < nc; ++ci) {
                 nir_def *c = nir_channel(&b_, v, ci);
                 if (c->bit_size == 1) c = nir_b2i32(&b_, c);
-                nir_def *first = _nir_build_read_first_invocation(&b_, c);
+                nir_def *first = first_active(c);
                 nir_def *eq = nir_ieq(&b_, c, first);
                 all_eq = all_eq ? nir_iand(&b_, all_eq, eq) : eq;
             }
-            nir_def *voted = _nir_build_vote_all(&b_, 1, all_eq ? all_eq : nir_imm_true(&b_));
+            if (!all_eq) all_eq = nir_imm_true(&b_);
+            nir_def *voted = func_uses_sgm_
+                ? nir_ieq_imm(&b_,sgm_word(nir_inot(&b_,all_eq)),0)
+                : _nir_build_vote_all(&b_,1,all_eq);
             uint32_t dnc = 1, dbs = 1; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
