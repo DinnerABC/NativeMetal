@@ -46887,11 +46887,11 @@ static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPi
 - (BOOL)areBarycentricCoordsSupported { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
-- (BOOL)supportsDynamicLibraries { return NO; }
+- (BOOL)supportsDynamicLibraries { return YES; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
 - (BOOL)supportsRaytracing { return nm_soft_rt_enabled() ? YES : NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsFunctionPointers { return YES; }
 - (BOOL)supportsFunctionPointersFromRender { return NO; }
 - (BOOL)supportsPrimitiveMotionBlur { return nm_soft_rt_enabled() ? YES : NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
@@ -56411,10 +56411,9 @@ static void nm_v2_fill_base_limits(id device);
 
 // A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
 // insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
-// compile time like MTLLinkedFunctions. (supportsDynamicLibraries stays NO: there is no separate
-// dynamic-library binary or runtime symbol resolution.)
+// compile time like MTLLinkedFunctions. Resolution is performed when building the pipeline.
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
-    if (![library isKindOfClass:[NMV2Library class]]) {
+    if (![library isKindOfClass:[NMV2Library class]] || library.device!=(id<MTLDevice>)self) {
         if (error) {
             *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
                                          code:MTLDynamicLibraryErrorUnsupported
