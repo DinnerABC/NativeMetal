@@ -9371,9 +9371,14 @@ static void test_metal4_argtable_unbinding_and_compute_cache(id<MTLDevice> dev) 
     [t1 setAddress:buf1.gpuAddress atIndex:4];
     [t1 setTexture:tex.gpuResourceID atIndex:4];
     [t1 setSamplerState:smp.gpuResourceID atIndex:4];
+    MTL4ArgumentTableDescriptor *limit = [MTL4ArgumentTableDescriptor new];
+    limit.maxBufferBindCount = 31;
+    limit.maxTextureBindCount = 128;
+    limit.maxSamplerStateBindCount = 16;
+    assert([dev newArgumentTableWithDescriptor:limit error:nil]);
     for (unsigned kind = 0; kind < 3; ++kind) {
         MTL4ArgumentTableDescriptor *bad = [MTL4ArgumentTableDescriptor new];
-        if (kind == 0) bad.maxBufferBindCount = 33;
+        if (kind == 0) bad.maxBufferBindCount = 32;
         if (kind == 1) bad.maxTextureBindCount = 129;
         if (kind == 2) bad.maxSamplerStateBindCount = 17;
         NSError *failure = nil;

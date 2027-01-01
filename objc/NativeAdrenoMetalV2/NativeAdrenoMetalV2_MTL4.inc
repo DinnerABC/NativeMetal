@@ -344,7 +344,8 @@ struct NMV2MTL4SmpBinding {
     _bufCount = descriptor.maxBufferBindCount;
     _texCount = descriptor.maxTextureBindCount;
     _smpCount = descriptor.maxSamplerStateBindCount;
-    if (!descriptor || _bufCount > kNmV2Mtl4MaxBufs ||
+    // MTL4ArgumentTableDescriptor limits buffer bindings to 31.
+    if (!descriptor || _bufCount > 31u ||
         _texCount > kNmV2Mtl4MaxTexs || _smpCount > kNmV2Mtl4MaxSmps) return nil;
     _bufMask = 0u;
     _texMask[0] = 0ULL;
