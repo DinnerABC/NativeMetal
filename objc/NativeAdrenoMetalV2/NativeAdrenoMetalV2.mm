@@ -46463,7 +46463,25 @@ static inline Class nm_v2_device_superclass(void) {
     return devCls ? class_getSuperclass(devCls) : Nil;
 }
 
+#include "IOQueue.inc"
 @implementation NMV2DeviceMethods
+- (id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)d error:(NSError **)error {
+    if (!d) { if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Missing I/O descriptor"); return nil; }
+    NMIOQueue *q=[NMIOQueue new];
+    q->_worker=dispatch_queue_create("org.unixnu.metal.io",d.type==MTLIOCommandQueueTypeConcurrent ?
+                                    DISPATCH_QUEUE_CONCURRENT : DISPATCH_QUEUE_SERIAL);
+    return q;
+}
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error {
+    if (!url.isFileURL) { if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected file URL"); return nil; }
+    NSFileHandle *file=[NSFileHandle fileHandleForReadingFromURL:url error:error];
+    if (!file) return nil;
+    NMIOFile *h=[NMIOFile new]; h.file=file; return h;
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url error:(NSError **)error {
+    return [self newIOFileHandleWithURL:url error:error];
+}
+
 
 - (BOOL)respondsToSelector:(SEL)selector {
     if (selector == sel_registerName("targetDeviceInfo")) return NO;
