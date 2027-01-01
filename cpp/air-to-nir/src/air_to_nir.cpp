@@ -9130,7 +9130,9 @@ private:
                                             nir_def *bNodesOff = nir_channel(&b_, bh0, 3);
                                             nir_def *bPrimsOff = nir_channel(&b_, bh1, 0);
                                             nir_def *bExtraOff = nir_channel(&b_, bh1, 1);
-                                            nir_def *isStaticTri = nir_ieq_imm(&b_, bMagic, 0x53414C42u);
+                                            const char *leafOpt=std::getenv("NM_A740_HW_LEAF");
+                                            const bool hwLeaf=leafOpt && !std::strcmp(leafOpt,"1");
+                                            nir_def *isStaticTri = nir_ieq_imm(&b_, bMagic, hwLeaf ? 0x30343741u : 0x53414C42u);
                                             nir_def *isMotionTri = hasPrimMotion ? nir_ieq_imm(&b_, bMagic, 0x4952544Du) : nir_imm_false(&b_);
                                             nir_def *isCurveBlas = hasCurves ? nir_ieq_imm(&b_, bMagic, 0x56525543u) : nir_imm_false(&b_);
                                             nir_def *bValid = nir_iand(&b_, nir_ior(&b_, isStaticTri, nir_ior(&b_, isMotionTri, isCurveBlas)),
@@ -9230,13 +9232,53 @@ private:
                                                                 nir_push_if(&b_, isStaticTri);
                                                                 {
                                                                     nir_def *triVa = nir_iadd(&b_, bPrimsVa, nir_u2u64(&b_, nir_ishl_imm(&b_, primSlot, 6)));
-                                                                    nir_def *tv0 = load_u4(triVa);
-                                                                    nir_def *tv1 = load_u4(nir_iadd_imm(&b_, triVa, 16));
-                                                                    nir_def *tv2 = load_u4(nir_iadd_imm(&b_, triVa, 32));
-                                                                    nir_def *v0 = nir_vec3(&b_, nir_channel(&b_, tv0, 0), nir_channel(&b_, tv0, 1), nir_channel(&b_, tv0, 2));
-                                                                    nir_def *v1 = nir_vec3(&b_, nir_channel(&b_, tv1, 0), nir_channel(&b_, tv1, 1), nir_channel(&b_, tv1, 2));
-                                                                    nir_def *v2 = nir_vec3(&b_, nir_channel(&b_, tv2, 0), nir_channel(&b_, tv2, 1), nir_channel(&b_, tv2, 2));
-                                                                    test_tri_hit(v0, v1, v2, nir_channel(&b_, tv0, 3), nir_channel(&b_, tv1, 3));
+                                                                    if (hwLeaf) {
+                                                                        // One uncompressed 64-byte leaf, all four candidate lanes enabled.
+                                                                        auto *ray=nir_vec8(&b_,nir_channel(&b_,objOrig,0),nir_channel(&b_,objOrig,1),
+                                                                            nir_channel(&b_,objOrig,2),tmin,nir_channel(&b_,objDir,0),
+                                                                            nir_channel(&b_,objDir,1),nir_channel(&b_,objDir,2),nir_load_var(&b_,vBestDist));
+                                                                        auto *hit=nir_ray_intersection_ir3(&b_,32,nir_unpack_64_2x32(&b_,bPrimsVa),
+                                                                            primSlot,ray,nir_imm_int(&b_,0xff000f));
+                                                                        auto *flags=nir_channel(&b_,hit,0);
+                                                                        auto *t=nir_channel(&b_,hit,2);
+                                                                        auto *valid=nir_iand(&b_,nir_ine_imm(&b_,nir_iand_imm(&b_,flags,0xf0),0),
+                                                                            nir_ieq_imm(&b_,nir_iand_imm(&b_,flags,0xb00),0x200));
+                                                                        nir_push_if(&b_,nir_iand(&b_,valid,nir_iand(&b_,nir_fge(&b_,t,tmin),
+                                                                            nir_flt(&b_,t,nir_load_var(&b_,vBestDist)))));
+                                                                        {
+                                                                            auto *geomIdx=nir_channel(&b_,load_u4(nir_iadd_imm(&b_,triVa,32)),2);
+                                                                            auto *primIdx=nir_channel(&b_,hit,1);
+                                                                            auto *u=nir_channel(&b_,hit,3);
+                                                                            auto *v=nir_channel(&b_,hit,4);
+                                                                            nir_store_var(&b_, vBestType, nir_imm_int(&b_, 1), 1);
+                                                                            nir_store_var(&b_, vBestDist, t, 1);
+                                                                            nir_store_var(&b_, vBestGeom, geomIdx, 1);
+                                                                            nir_store_var(&b_, vBestPrim, primIdx, 1);
+                                                                            nir_store_var(&b_, vBestInst, instId, 1);
+                                                                            if (withIft) saveIftHit();
+                                                                            nir_store_var(&b_, vBestU, u, 1);
+                                                                            nir_store_var(&b_, vBestV, v, 1);
+                                                                            nir_store_var(&b_,vBestFront,nir_b2i32(&b_,
+                                                                                nir_ieq_imm(&b_,nir_iand_imm(&b_,flags,1<<12),0)),1);
+                                                                            if (hasWorldSpace) {
+                                                                            nir_store_var(&b_, vBestInv0, nir_load_var(&b_, vCurInv0), 0xF);
+                                                                            nir_store_var(&b_, vBestInv1, nir_load_var(&b_, vCurInv1), 0xF);
+                                                                            nir_store_var(&b_, vBestInv2, nir_load_var(&b_, vCurInv2), 0xF);
+                                                                            nir_store_var(&b_, vBestFwd0, nir_load_var(&b_, vCurFwd0), 0xF);
+                                                                            nir_store_var(&b_, vBestFwd1, nir_load_var(&b_, vCurFwd1), 0xF);
+                                                                            nir_store_var(&b_, vBestFwd2, nir_load_var(&b_, vCurFwd2), 0xF);
+                                                                            }
+                                                                        }
+                                                                        nir_pop_if(&b_,nullptr);
+                                                                    } else {
+                                                                        nir_def *tv0 = load_u4(triVa);
+                                                                        nir_def *tv1 = load_u4(nir_iadd_imm(&b_, triVa, 16));
+                                                                        nir_def *tv2 = load_u4(nir_iadd_imm(&b_, triVa, 32));
+                                                                        nir_def *v0 = nir_vec3(&b_, nir_channel(&b_, tv0, 0), nir_channel(&b_, tv0, 1), nir_channel(&b_, tv0, 2));
+                                                                        nir_def *v1 = nir_vec3(&b_, nir_channel(&b_, tv1, 0), nir_channel(&b_, tv1, 1), nir_channel(&b_, tv1, 2));
+                                                                        nir_def *v2 = nir_vec3(&b_, nir_channel(&b_, tv2, 0), nir_channel(&b_, tv2, 1), nir_channel(&b_, tv2, 2));
+                                                                        test_tri_hit(v0, v1, v2, nir_channel(&b_, tv0, 3), nir_channel(&b_, tv1, 3));
+                                                                    }
                                                                 }
                                                                 nir_pop_if(&b_, nullptr);
 

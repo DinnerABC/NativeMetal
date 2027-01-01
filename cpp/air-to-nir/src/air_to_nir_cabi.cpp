@@ -619,6 +619,8 @@ const char *nm_air_compiler_revision(void) {
         std::string tag = "air-to-nir-v136-rateDynamic-vft1-icb2-occ1-nulltex-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
+        const char *leafOpt=std::getenv("NM_A740_HW_LEAF");
+        if (leafOpt && !std::strcmp(leafOpt,"1")) tag += "-a740leaf1";
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
         if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
         if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";

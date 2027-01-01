@@ -875,16 +875,27 @@ struct alignas(16) GpuInstance {
 };
 static_assert(sizeof(GpuInstance) == 160, "GpuInstance must be 160 bytes");
 
-static inline void serialize_triangle_blas_gpu(const Blas &blas, std::vector<uint8_t> &out) {
+// A7xx uncompressed BLAS leaf, matching the locked freedreno tu_leaf_node.
+// Only the primitive intersection is hardware assisted. Traversal stays in NIR.
+struct A740Leaf {
+    uint32_t primitive;
+    float vertices[9];
+    uint32_t geometry;
+    uint32_t reserved[4];
+    uint32_t flags;
+};
+static_assert(sizeof(A740Leaf)==64 && offsetof(A740Leaf,flags)==60);
+static inline void serialize_triangle_blas_gpu(const Blas &blas, std::vector<uint8_t> &out, bool hw=false) {
     const uint32_t nodeCount = static_cast<uint32_t>(blas.nodes.size());
     const uint32_t triCount = static_cast<uint32_t>(blas.primIndices.size());
     const uint32_t nodesOff = sizeof(GpuBlasHeader);
-    const uint32_t trisOff = nodesOff + nodeCount * static_cast<uint32_t>(sizeof(BvhNode));
+    const uint32_t end = nodesOff + nodeCount * static_cast<uint32_t>(sizeof(BvhNode));
+    const uint32_t trisOff = hw ? (end+63u)&~63u : end;
     const size_t total = trisOff + static_cast<size_t>(triCount) * sizeof(GpuTri);
     out.assign(total, 0u);
 
     GpuBlasHeader hdr{};
-    hdr.magic = kGpuBlasMagic;
+    hdr.magic = hw ? 0x30343741u : kGpuBlasMagic;
     hdr.nodeCount = nodeCount;
     hdr.triCount = triCount;
     hdr.nodesOffset = nodesOff;
@@ -897,6 +908,13 @@ static inline void serialize_triangle_blas_gpu(const Blas &blas, std::vector<uin
     auto *dstTris = reinterpret_cast<GpuTri *>(out.data() + trisOff);
     for (uint32_t i = 0; i < triCount; ++i) {
         const auto &src = blas.triangles[blas.primIndices[i]];
+        if (hw) {
+            A740Leaf leaf{src.primIndex,
+                {src.v0.x,src.v0.y,src.v0.z,src.v1.x,src.v1.y,src.v1.z,src.v2.x,src.v2.y,src.v2.z},
+                src.geomIndex, {}, (1u<<25) | (src.opaque ? 0u : 1u<<26)};
+            memcpy(out.data()+trisOff+size_t(i)*64,&leaf,sizeof leaf);
+            continue;
+        }
         GpuTri &gt = dstTris[i];
         gt.v0x = src.v0.x; gt.v0y = src.v0.y; gt.v0z = src.v0.z; gt.geomIndex = src.geomIndex;
         gt.v1x = src.v1.x; gt.v1y = src.v1.y; gt.v1z = src.v1.z; gt.primIndex = src.primIndex;
