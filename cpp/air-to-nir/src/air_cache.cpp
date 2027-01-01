@@ -585,7 +585,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     const char *placement = std::getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
-    if (placement && placement[0] == '1' && !placement[1]) put_u32(buf, 0x53505232u);
+    if (!placement || (placement[0] == '1' && !placement[1])) put_u32(buf, 0x53505232u);
     put_u32(buf, req->global_addr_buffer_mask);
     if (req->global_addr_buffer_mask != 0u) put_u8(buf, 1u); // v504: RO GlobalAddr ACCESS_CAN_REORDER
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {

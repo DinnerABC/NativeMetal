@@ -12871,7 +12871,7 @@ static void nm_v2_register_spi_protocols(void);
 // Opt in to placement buffers for direct AIR compute bindings only.
 static bool nm_placement_enabled() {
     const char *flag = getenv("NATIVE_METAL_EXPERIMENTAL_PLACEMENT");
-    return flag && !strcmp(flag, "1");
+    return !flag || !strcmp(flag, "1");
 }
 
 @interface NMV2Buffer : NMV2Object <MTLBuffer> {
