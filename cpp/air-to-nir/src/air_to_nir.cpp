@@ -8366,7 +8366,7 @@ private:
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid tensor access");
             uint64_t rank=0, flags=0, extra=0;
             if (!args[1].ssa || !eval_const_u64(args[1].ssa,rank) || !rank || rank>8 ||
-                !args[3].ssa || !eval_const_u64(args[3].ssa,flags) || flags!=1 ||
+                !args[3].ssa || !eval_const_u64(args[3].ssa,flags) || (flags!=1 && flags!=4 && flags!=5) ||
                 !args[4].ssa || !eval_const_u64(args[4].ssa,extra) || extra)
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported tensor access layout");
             uint32_t tid=0;
@@ -8411,6 +8411,11 @@ private:
             if (args.size()==1 && args[0].ssa && (name=="air.convert.f.bf16.u.i32" || name=="air.convert.f.bf16.s.i32")) {
                 auto *v=args[0].ssa;
                 out.ssa=f32_to_bf16(name=="air.convert.f.bf16.u.i32" ? nir_u2f32(&b_,v) : nir_i2f32(&b_,v));
+                return true;
+            }
+            if (args.size()==1 && args[0].ssa && (name=="air.convert.f.v4f32.f.v4bf16" ||
+                name=="air.convert.f.v2f32.f.v2bf16" || name=="air.convert.f.f32.f.bf16")) {
+                out.ssa=bf16_to_f32(args[0].ssa);
                 return true;
             }
             bool any_bf16 = is_bf16_type(inst.type_id);
@@ -8807,7 +8812,8 @@ private:
             }
             return true;
         }
-        const bool primitiveAS = name == "air.intersect.triangle_data";
+        const bool curveOnly = name=="air.intersect.curve_data";
+        const bool primitiveAS = curveOnly || name == "air.intersect.triangle_data";
         if (primitiveAS || name == "air.intersect.instancing.triangle_data" ||
             name == "air.intersect.instancing.triangle_data.world_space_data.instance_motion" ||
             name == "air.intersect.instancing.triangle_data.world_space_data.primitive_motion.instance_motion" ||
@@ -9509,7 +9515,7 @@ private:
 
             // Build return aggregate (9 fields for 44, 17 for 47 world_space_data, 10 for 48 curve_data)
             out.is_agg = true;
-            const size_t nFields = primitiveAS ? 7u : hasWorldSpace ? 17u : (hasCurves ? 10u : 9u);
+            const size_t nFields = curveOnly ? 6u : primitiveAS ? 7u : hasWorldSpace ? 17u : (hasCurves ? 10u : 9u);
             out.agg.resize(nFields);
             out.agg[0].ssa = nir_load_var(&b_, vBestType);
             out.agg[1].ssa = nir_load_var(&b_, vBestDist);
@@ -9522,6 +9528,10 @@ private:
             if (!primitiveAS) {
                 out.agg[5].ssa = nir_load_var(&b_, vBestInst);
                 out.agg[6].ssa = nir_load_var(&b_, vBestInst);
+            }
+            if (curveOnly) {
+                out.agg[5].ssa=nir_load_var(&b_,vBestCurve);
+                return true;
             }
             out.agg[primitiveAS ? 5 : 7].ssa = nir_vec2(&b_, nir_load_var(&b_, vBestU), nir_load_var(&b_, vBestV));
             out.agg[primitiveAS ? 6 : 8].ssa = nir_ine_imm(&b_, nir_load_var(&b_, vBestFront), 0);
