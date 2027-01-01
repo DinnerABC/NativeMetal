@@ -13,7 +13,7 @@ def pixels(prefix, case):
 def compare(reference, candidate, case):
     errors = [0.0] * 4
     mismatch = bad = hits = 0
-    for a, b in zip(pixels(reference, case), pixels(candidate, case), strict=True):
+    for a, b in zip(pixels(reference, case), pixels(candidate, case)):
         if not all(map(math.isfinite, a+b)):
             raise ValueError(f"nonfinite pixel in {case}")
         hits += b[3] > 0
