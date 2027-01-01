@@ -21065,12 +21065,27 @@ static char nmSparseLease;
             const uint64_t end = off + size;
             // Explicit placement views share live bytes in the same BO.
             // Creating a view neither changes its memory domain nor transfers data.
-            // Never take a deferred free or alias a quarantined submission.
+            // Reject quarantined access before changing any deferred accounting.
             for (const auto *pin : _fencePins) {
                 if (off >= pin->end || pin->start >= end) continue;
                 if (!allowView || pin->quarantined) return NO;
-                for (const auto &range : pin->deferred)
-                    if (off < range.second && range.first < end) return NO;
+            }
+            // The explicit alias takes ownership of the overlap. Keep each GPU
+            // pin alive and remove only the bytes it would otherwise return
+            // when retired. If the new alias is released early, the merge path
+            // reserves those bytes again against all outstanding fences.
+            for (auto *pin : _fencePins) {
+                if (off >= pin->end || pin->start >= end || pin->deferred.empty()) continue;
+                std::vector<std::pair<uint64_t,uint64_t>> keep;
+                for (auto [lo, hi] : pin->deferred) {
+                    if (hi <= off || lo >= end) {
+                        keep.emplace_back(lo,hi);
+                        continue;
+                    }
+                    if (lo < off) keep.emplace_back(lo,off);
+                    if (hi > end) keep.emplace_back(end,hi);
+                }
+                pin->deferred.swap(keep);
             }
             nm_v2_heap_reserve_locked(self, off, end, nullptr);
             *outOffset = off;
