@@ -14,8 +14,8 @@ if len(sys.argv)>2 and sys.argv[2] and sys.argv[2]!=suite:
 legacy=(out/'head').read_text().strip()=='d4f81529e545f622cc4eb6bf3d524ca87274cb5a'
 status=dict(line.split() for line in (r/'status').read_text().splitlines())
 issues=[k for k,v in status.items() if v!='0']
-groups=dict(graphics='triangle msaa transient mesh tile',sparse='sparse',link='link reflect',rate='oldrate rate warm',
-            ml='gpu auto fused',rt='rt',regression='time write read queue depth gmem sysmem steady',steady='steady')
+groups=dict(graphics='triangle msaa transient layered zspill sspill mesh tile',sparse='sparse',link='link reflect',rate='oldrate rate warm',
+            ml='gpu auto fused',rt='rt hwrt',regression='time write read queue depth gmem sysmem steady',steady='steady')
 if suite not in (*groups, 'all', 'perf', 'focus'):
     sys.exit('Unknown saved suite')
 if legacy:
@@ -68,7 +68,7 @@ if suite in ('all','perf','focus'):
                     times.setdefault((row['name'],metric,lane),[]).append(1000*statistics.median(samples))
     report['performance']={}
     report['slower_vs_base']=[]
-    print('microseconds P26 / new / classic, paired change vs P26 / classic')
+    print('microseconds P35 / new / classic, paired change vs P35 / classic')
     for name in draws:
         report['performance'][name]={}
         for metric in metrics:
@@ -80,6 +80,11 @@ if suite in ('all','perf','focus'):
                 report['slower_vs_base'].append(name)
             print(name,metric,*[round(t,2) for t in means+changes],f'{wins}/6')
             report['performance'][name][metric]={'rounds_us':dict(zip(lanes,series)),'change_pct':changes,'wins':wins}
+if suite in ('all','rt') and status.get('hwrt')=='0':
+    if 'A740 static hardware leaves=' not in (r/'hwrt.log').read_text():
+        issues.append('missing A740 hardware leaf evidence')
+    rc=subprocess.run([sys.executable,here/'check-rt-parity.py',logs/'sheng-panels/p7/mac',r/'hw'])
+    if rc.returncode: issues.append('hardware ray parity')
 if suite in ('all','rt') and status.get('rt')=='0':
     rc=subprocess.run([sys.executable,here/'check-rt-parity.py',logs/'sheng-panels/p7/mac',r/'sheng'])
     if rc.returncode: issues.append('ray parity')
@@ -100,5 +105,5 @@ if suite in ('all','regression','steady') and status.get('steady')=='0':
     print('18 frames, late bytes per round', report['slopes'])
 (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
 print('Functional or evidence failures:',issues)
-if 'performance' in report: print('Higher paired end-to-end time vs P26:',report['slower_vs_base'])
+if 'performance' in report: print('Higher paired end-to-end time vs P35:',report['slower_vs_base'])
 sys.exit(bool(issues))

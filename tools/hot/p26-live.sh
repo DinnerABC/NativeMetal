@@ -10,7 +10,11 @@ base="$root/inputs/logs/sheng-metal4-p26/run.Nz12XsGq"
 cd stage
 cp -R ../NativeAdrenoMetal.bundle .
 cp "$src/p26-device.sh" run.sh
-if [[ $suite == all || $suite == focus || $suite == rate || $suite == perf ]]; then
+if [[ $suite == all || $suite == focus || $suite == perf ]]; then
+cp -R "$root/inputs/logs/sheng-metal4-p35/run.iTAndIMx/NativeAdrenoMetal.bundle" P35.bundle
+echo 'd87354478dcf8811d722a6a38bb21b3434ba9e079563d8d2b0cc8e13bee19a16  P35.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
+fi
+if [[ $suite == all || $suite == focus || $suite == rate ]]; then
 cp -R "$base/NativeAdrenoMetal.bundle" Base.bundle
 echo 'f68ec2bf2275f6b8d0ae77848fa3ca424e769a5cb721644c6a2c31f442cb4685  Base.bundle/Contents/MacOS/NativeAdrenoMetal' | shasum -a 256 -c -
 fi
