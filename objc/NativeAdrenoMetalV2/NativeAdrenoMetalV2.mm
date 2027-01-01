@@ -30724,6 +30724,39 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     return YES;
 }
+// MetalFX can enqueue work on a second engine and wait for its event in the
+// same command buffer. Deliver its notification at this point in the stream,
+// before processing any later wait and outside all command-buffer locks.
+- (void)addSynchronizationNotification:(id)notification {
+    if (!notification || !_batch) return;
+    using Signature = const char *(*)(const void *);
+    static auto signature = (Signature)dlsym(RTLD_DEFAULT, "_Block_signature");
+    const char *types = signature ? signature((__bridge const void *)notification) : nullptr;
+    NSMethodSignature *sig = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
+    BOOL noArgs = sig && sig.numberOfArguments == 1 && sig.methodReturnType[0] == 'v';
+    BOOL withCB = sig && sig.numberOfArguments == 2 && sig.methodReturnType[0] == 'v' &&
+                  [sig getArgumentTypeAtIndex:1][0] == '@';
+    if (getenv("NM_LOG_SYNC_BLOCK")) fprintf(stderr,"sync notification signature %s\n",types ?: "unknown");
+    if (!noArgs && !withCB) {
+        NMV2_LOCK(self) {
+            if (!_error) _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported synchronization notification signature");
+        }
+        return;
+    }
+    id copied = [notification copy];
+    __weak NMV2CommandBuffer *weakCB = self;
+    BOOL queued = [self _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *, uint64_t, NSError **) {
+        if (noArgs) ((void (^)(void))copied)();
+        else ((MTLCommandBufferHandler)copied)(weakCB);
+        return YES;
+    }];
+    if (!queued) {
+        NMV2_LOCK(self) {
+            if (!_error) _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"cannot enqueue synchronization notification");
+        }
+    }
+}
+
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
     NMV2_LOCK(self) {
