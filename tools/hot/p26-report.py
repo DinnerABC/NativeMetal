@@ -7,11 +7,19 @@ here=Path(__file__).resolve().parent
 logs=here.parents[3]/'inputs/logs'
 out=Path(sys.argv[1]).resolve()
 r=out/'result'
-suite=sys.argv[2]
+suite=(out/'suite').read_text().strip()
+if len(sys.argv)>2 and sys.argv[2] and sys.argv[2]!=suite:
+    sys.exit('Requested suite does not match saved run')
+# The original full P35 run predates the private cache upgrade probe.
+legacy=(out/'head').read_text().strip()=='d4f81529e545f622cc4eb6bf3d524ca87274cb5a'
 status=dict(line.split() for line in (r/'status').read_text().splitlines())
 issues=[k for k,v in status.items() if v!='0']
 groups=dict(graphics='triangle msaa transient mesh tile',sparse='sparse',link='link reflect',rate='oldrate rate warm',
             ml='gpu auto fused',rt='rt',regression='time write read queue depth gmem sysmem steady',steady='steady')
+if suite not in (*groups, 'all', 'perf', 'focus'):
+    sys.exit('Unknown saved suite')
+if legacy:
+    groups['rate']='rate'
 for group,names in groups.items():
     if suite==group or (suite=='focus' and group=='rate') or (suite=='all' and group!='steady'):
         issues.extend(k for k in names.split() if k not in status)
@@ -19,7 +27,15 @@ live=(out/'live.log').read_text().splitlines()
 if not live or not live[0].startswith('boot=') or live[-1]!='end='+live[0][5:]:
     issues.append('boot verification')
 report={'status':status,'issues':issues}
-if suite in ('all','rate','focus') and (r/'old.keys').exists():
+if suite in ('all','rate','focus') and not legacy:
+    missing=[name for name in ('old.keys','new.keys','warm.log','rate.log') if not (r/name).is_file()]
+    if missing:
+        sys.exit('Missing cache evidence: '+', '.join(missing))
+    for name in ('rate.log','warm.log'):
+        lines=(r/name).read_text().splitlines()
+        if not any(line.startswith('fragment dual decoder 4096 pixels ') and
+                   line.endswith('callback_order=123') for line in lines):
+            issues.append('missing fragment or callback evidence in '+name)
     old=set((r/'old.keys').read_text().splitlines())
     new=set((r/'new.keys').read_text().splitlines())
     warm=(r/'warm.log').read_text().count('NM writable AIR hit ')
