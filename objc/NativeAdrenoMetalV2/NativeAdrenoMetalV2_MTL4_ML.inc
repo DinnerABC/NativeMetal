@@ -2231,7 +2231,7 @@ static bool nm4_gpu_unary(id<MTLDevice> device, id<MTLCommandBuffer> cb, const N
     if (op < NM_V2_ML_OP_SOFTPLUS || op > NM_V2_ML_OP_EXP ||
         d.pso->_postOps.size() > 4 || d.tensors.size() != 2) return false;
     const char *flag = getenv("NM_MTL4_ML_GPU_UNARY");
-    bool automatic = flag && !strcmp(flag,"auto");
+    bool automatic = !flag || !strcmp(flag,"auto");
     if (!automatic && (!flag || strcmp(flag,"1"))) return false;
     uint32_t chain = 0, shift = 0;
     for (auto next : d.pso->_postOps) {
@@ -2246,7 +2246,7 @@ static bool nm4_gpu_unary(id<MTLDevice> device, id<MTLCommandBuffer> cb, const N
     if (!x || !y || x->_backingBuffer == y->_backingBuffer) return false;
     NSInteger cols = x->_dims[0], rows = x->_dims[1];
     if (cols < 1 || rows < 1 || cols > 4096 || rows > 65535 || cols*rows > 65535*128) return false;
-    // Conservative opt-in policy based on the 128x128 paired workload.
+    // Automatic policy based on the 128x128 paired workload.
     if (automatic && (cols*rows < 16384 || (!chain && op != NM_V2_ML_OP_SOFTPLUS))) return false;
     for (auto t : d.tensors) {
         if (!t->_backingBuffer || t->_rank != 2 || t->_dataType != MTLTensorDataTypeFloat16 ||

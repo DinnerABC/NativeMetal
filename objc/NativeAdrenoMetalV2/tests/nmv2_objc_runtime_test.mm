@@ -12743,6 +12743,9 @@ static void test_metal4_sparse_regions(id<MTLDevice> dev) {
 }
 
 static void test_metal4_rate_map_invariants(id<MTLDevice> dev) {
+    assert([dev supportsRasterizationRateMapWithLayerCount:1]);
+    assert([dev supportsRasterizationRateMapWithLayerCount:2]);
+    assert(![dev supportsRasterizationRateMapWithLayerCount:3]);
     const char *prevEnc = getenv("NM_V2_TEST_ENCODERS");
     std::string savedEnc = prevEnc ? prevEnc : "";
     setenv("NM_V2_TEST_ENCODERS", "1", 1);

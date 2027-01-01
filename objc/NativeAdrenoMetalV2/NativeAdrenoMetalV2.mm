@@ -46635,8 +46635,7 @@ static inline Class nm_v2_device_superclass(void) {
     return [[NMRateMap alloc] initWithDevice:(id<MTLDevice>)self descriptor:desc];
 }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount {
-    (void)layerCount;
-    return NO;
+    return layerCount >= 1 && layerCount <= 2 && nm_partial_encoders_enabled();
 }
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
     if (!positions || count == 0) return;

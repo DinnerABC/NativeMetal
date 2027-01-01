@@ -7,7 +7,7 @@
 int main(int argc,char **argv) {
     @autoreleasepool {
         CHECK(argc==2);
-        setenv("NM_V2_TEST_ENCODERS","1",1);
+        
         void *dl=nullptr;
         auto d=create_device(argv[1],&dl);
         CHECK(d && dl);

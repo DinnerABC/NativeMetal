@@ -1,8 +1,7 @@
-// Experimental parameter encoding only. Keep capability queries disabled
-// until render attachments and GPU command execution are implemented.
+// Shared switch for rate maps and the supported indirect encoder paths.
 static bool nm_partial_encoders_enabled() {
     const char *flag=getenv("NM_V2_TEST_ENCODERS");
-    return flag && strcmp(flag,"1")==0;
+    return !flag || strcmp(flag,"1")==0;
 }
 #include "RateClip.h"
 @interface NMRateMap : NSObject <MTLRasterizationRateMap> {

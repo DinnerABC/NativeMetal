@@ -363,7 +363,7 @@ int main(int argc,char **argv) {
  @autoreleasepool {
     setbuf(stdout,nullptr);
     if (argc==4 && !strcmp(argv[1],"--compare")) return compare(argv[2],argv[3]);
-    setenv("NM_V2_TEST_ENCODERS","1",1);
+    
     setenv("NATIVE_METAL_SINGLE_SAMPLE","0",1);
     void *dl=nullptr;
     auto d=create_device(argc>1?argv[1]:nullptr,&dl);
