@@ -26,6 +26,7 @@ run(){
   if ((rc)); then tail -6 "result/$name.log"; failed=1; fi
   if ((rc>=128)); then exit "$rc"; fi
 }
+q1(){ (cd "$1" && "$OLDPWD/q1-arm64e" "$driver" "$2"); }
 suite=${1:-all}
 if [[ $suite == all || $suite == perf ]]; then
   for i in {1..6}; do
@@ -70,10 +71,13 @@ if [[ $suite == all || $suite == regression ]]; then
   for phase in write read; do run "$phase" ./p6-arm64e "$phase" test.archive "$driver"; done
   run queue ./p7-arm64e "$driver"
   run depth ./p8-arm64e "$driver"
-  mkdir result/frames gmem sysmem
-  q1(){ (cd "$1" && "$OLDPWD/q1-arm64e" "$driver" "$2"); }
+  mkdir gmem sysmem
   NM_V2_BREADCRUMB=1 run gmem q1 gmem breadcrumb
   NATIVE_METAL_FORCE_SYSMEM=1 NM_V2_BREADCRUMB=1 run sysmem q1 sysmem breadcrumb
+fi
+if [[ $suite == all || $suite == regression || $suite == steady ]]; then
+  mkdir result/frames
+  cp q1.metallib result/
   run steady q1 result/frames installed
 fi
 test -s result/status

@@ -3,7 +3,7 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$src/../../../.." && pwd)
 suite=${2:-all}
-case "$suite" in all|perf|graphics|sparse|link|rate|ml|rt|regression) ;; *) exit 2;; esac
+case "$suite" in all|perf|graphics|sparse|link|rate|ml|rt|regression|steady) ;; *) exit 2;; esac
 cd "$1"
 test ! -e remote
 base="$root/inputs/logs/sheng-metal4-p17/fix1"
