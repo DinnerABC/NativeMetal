@@ -1519,6 +1519,10 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count
                        viewMappings:(nullable const MTLVertexAmplificationViewMapping *)viewMappings {
+    if (count == 0 || count > 16) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid amplification count");
+        return;
+    }
     _savedState.ampCount = (uint32_t)count;
     _savedState.ampHasMappings = (viewMappings != nullptr && count > 0u);
     if (_savedState.ampHasMappings) {

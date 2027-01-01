@@ -15485,6 +15485,8 @@ struct NMV2SingleSampleResolveCopy {
     MTLRenderPassDescriptor *_layeredOrigRpd;
     uint32_t _layeredArrayLen;
     uint32_t _rtArrayIndexOffset;
+    uint32_t _rateViewCount;
+    MTLVertexAmplificationViewMapping _rateViews[16];
     BOOL _deferredSameCbIcb;
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
@@ -41489,9 +41491,27 @@ static inline __attribute__((always_inline)) void nm4_dispatch_threads(
     if (_ended || !_cmdBuf || !_cmdBuf->_batch || _layeredArrayLen <= 1u || !_layeredOrigRpd) {
         return;
     }
-    const uint32_t newOff = (count >= 1u && viewMappings != nullptr)
-        ? viewMappings[0].renderTargetArrayIndexOffset
-        : 0u;
+    _rateViewCount = 0;
+    if (_rateAttachment && _rateAttachment.layerCount > 1) {
+        if (!count || count > 16 || count > _layeredArrayLen ||
+            _rateAttachment.layerCount != _layeredArrayLen) {
+            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Invalid rate-map view count"];
+            return;
+        }
+        for (NSUInteger i=0; i<count; ++i) {
+            const auto v = viewMappings ? viewMappings[i] : MTLVertexAmplificationViewMapping{};
+            if (v.viewportArrayIndexOffset || v.renderTargetArrayIndexOffset >= _layeredArrayLen) {
+                [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"Invalid rate-map view offset"];
+                return;
+            }
+            _rateViews[i] = v;
+        }
+        _rateViewCount = (uint32_t)count;
+        return;
+    }
+    [self _selectRenderLayer:(count && viewMappings) ? viewMappings[0].renderTargetArrayIndexOffset : 0u];
+}
+- (void)_selectRenderLayer:(uint32_t)newOff {
     if (newOff == _rtArrayIndexOffset || newOff >= _layeredArrayLen) {
         return;
     }
@@ -43729,14 +43749,29 @@ static inline __attribute__((always_inline)) void nm4_set_scissor(
 }
 
 - (void)_commitRateMappedDraw:(const NMV2DrawTail *)drawTail {
+    // Replay explicit render-target offsets with an independent physical
+    // viewport per slice. A shader-visible amplification ID is not synthesized.
+    const uint32_t views = _rateViewCount ? _rateViewCount : 1;
+    for (uint32_t i=0; i<views; ++i) {
+        if (_rateViewCount) [self _selectRenderLayer:_rateViews[i].renderTargetArrayIndexOffset];
+        if (_cmdBuf->_error) return;
+        [self _commitRateLayer:drawTail];
+    }
+}
+- (void)_commitRateLayer:(const NMV2DrawTail *)drawTail {
     // Opt-in, single viewport, direct/indexed draws. Each
     // physical tile gets its own affine viewport and disjoint scissor.
     NMRateMap *map = (NMRateMap *)_rateAttachment;
     const auto vp = _slots->viewports[0];
     const auto sc = _slots->scissors[0];
-    auto phys = [map physicalSizeForLayer:0];
+    const NSUInteger layer = map.layerCount == 1 ? 0 : _rtArrayIndexOffset;
+    if (layer >= map.layerCount || (map.layerCount > 1 && map.layerCount != _layeredArrayLen)) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"Rate-map layers do not match attachment"];
+        return;
+    }
+    auto phys = [map physicalSizeForLayer:layer];
     const auto screen = map.screenSize;
-    if (map.layerCount != 1 || _viewportCount != 1 || _scissorCount != 1 ||
+    if (_viewportCount != 1 || _scissorCount != 1 ||
         sc.x > screen.width || sc.width > screen.width-sc.x ||
         sc.y > screen.height || sc.height > screen.height-sc.y ||
         phys.width > _renderWidth || phys.height > _renderHeight) {
@@ -43744,15 +43779,15 @@ static inline __attribute__((always_inline)) void nm4_set_scissor(
         return;
     }
     for (NSUInteger y = 0, h; y < phys.height; y += h) {
-        h = nm_rate_run(map->_layers[0][1],y,phys.height);
-        const auto *v = map->_layers[0][1] + 2 + y / 32;
+        h = nm_rate_run(map->_layers[layer][1],y,phys.height);
+        const auto *v = map->_layers[layer][1] + 2 + y / 32;
         double sy = std::min<NSUInteger>(32,h) / double(v[1]-v[0]);
         auto top = nm_rate_edge(sc.y,v[0],sy,h);
         auto bottom = nm_rate_edge(sc.y+sc.height,v[0],sy,h);
         if (top >= bottom) continue;
         for (NSUInteger x = 0, w; x < phys.width; x += w) {
-            w = nm_rate_run(map->_layers[0][0],x,phys.width);
-            const auto *u = map->_layers[0][0] + 2 + x / 32;
+            w = nm_rate_run(map->_layers[layer][0],x,phys.width);
+            const auto *u = map->_layers[layer][0] + 2 + x / 32;
             double sx = std::min<NSUInteger>(32,w) / double(u[1]-u[0]);
             auto left = nm_rate_edge(sc.x,u[0],sx,w);
             auto right = nm_rate_edge(sc.x+sc.width,u[0],sx,w);

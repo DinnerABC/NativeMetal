@@ -18,7 +18,9 @@ int main(int argc, char **argv) {
         vs.name = @"vertexShader";
         fs.name = @"fragmentShader";
         bool msaa = getenv("NM_P20_MSAA") != nullptr;
+        bool layered = getenv("NM_P36_LAYERED") != nullptr;
         auto desc = [MTL4RenderPipelineDescriptor new];
+        if (layered) desc.maxVertexAmplificationCount=2;
         desc.rasterSampleCount = msaa ? 4 : 1;
         desc.vertexFunctionDescriptor = vs;
         desc.fragmentFunctionDescriptor = fs;
@@ -30,6 +32,20 @@ int main(int argc, char **argv) {
                                                                     width:256 height:256 mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget;
         td.storageMode = MTLStorageModePrivate;
+        if (layered) {
+            td.textureType=MTLTextureType2DArray;
+            td.arrayLength=2;
+            rp.renderTargetArrayLength=2;
+            float full=1, half=.5f;
+            auto layer=[](float *rate) {
+                return [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(1,1,1)
+                    horizontal:rate vertical:rate];
+            };
+            auto md=[MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(256,256,1) layer:layer(&full)];
+            [md setLayer:layer(&half) atIndex:1];
+            rp.rasterizationRateMap=[d newRasterizationRateMapWithDescriptor:md];
+            REQUIRE(rp.rasterizationRateMap.layerCount==2 && [rp.rasterizationRateMap physicalSizeForLayer:1].width==128);
+        }
         auto tex = [d newTextureWithDescriptor:td];
         rp.colorAttachments[0].texture = tex;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -70,6 +86,7 @@ int main(int argc, char **argv) {
         [q addResidencySet:rs];
         NSData *reference = nil;
         for (int count : {1,3}) {
+            if (layered && count>1) break;
             id<MTL4CommandBuffer> batch[3];
             for (int i=0; i<count; i++) {
                 auto cb = [d newCommandBuffer];
@@ -80,6 +97,11 @@ int main(int argc, char **argv) {
                 auto enc = [cb renderCommandEncoderWithDescriptor:rp options:flags];
                 REQUIRE(enc);
                 [enc setRenderPipelineState:pso];
+                if (layered) {
+                    MTLVertexAmplificationViewMapping views[2]={};
+                    views[1].renderTargetArrayIndexOffset=1;
+                    [enc setVertexAmplificationCount:2 viewMappings:views];
+                }
                 for (int j=0; j<3; j++) if (count==1 || j==i) {
                     [enc setArgumentTable:tables[j] atStages:MTLRenderStageVertex];
                     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -95,10 +117,11 @@ int main(int argc, char **argv) {
             REQUIRE(!dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,10LL*NSEC_PER_SEC)));
             err = failure;
             REQUIRE(!failure);
+            for (unsigned slice=0;slice<(layered?2:1);slice++) {
             auto buf = [d newBufferWithLength:256*256*4 options:MTLResourceStorageModeShared];
             auto copy = [[d newCommandQueue] commandBuffer];
             auto blit = [copy blitCommandEncoder];
-            [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+            [blit copyFromTexture:tex sourceSlice:slice sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
                 sourceSize:MTLSizeMake(256,256,1) toBuffer:buf destinationOffset:0
                 destinationBytesPerRow:1024 destinationBytesPerImage:buf.length];
             [blit endEncoding];
@@ -110,10 +133,20 @@ int main(int argc, char **argv) {
             for (int k=0; k<65536; k++)
                 if (((uint32_t*)buf.contents)[k]&0xffffff) covered[(k%256)*3/256]++;
             printf("passes=%d coverage=%d/%d/%d\n",count,covered[0],covered[1],covered[2]);
+            if (layered) {
+                int pixels=covered[0]+covered[1]+covered[2];
+                printf("mapped slice=%u pixels=%d\n",slice,pixels);
+                REQUIRE(slice ? (pixels>3600 && pixels<4200) : (pixels>14700 && pixels<16000));
+                if (slice) for (int k=0;k<65536;k++)
+                    if (k%256>=128 || k/256>=128) REQUIRE(!(((uint32_t*)buf.contents)[k]&0xffffff));
+                continue;
+            }
             REQUIRE(covered[0]>4000 && covered[1]>4000 && covered[2]>4000);
             if (reference) REQUIRE([reference isEqual:data]);
             reference = data;
+            }
         }
+        if (layered) { puts("PASS Apple mapped slices"); return 0; }
         puts("PASS Apple triangle single vs suspended/resumed 65536 pixels");
     }
 }
