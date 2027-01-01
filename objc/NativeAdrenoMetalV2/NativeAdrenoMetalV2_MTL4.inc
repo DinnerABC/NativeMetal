@@ -4660,7 +4660,7 @@ static id nm4_extend(id state, id request, NSError **error) {
 static bool nm4_pipeline_options(MTL4PipelineDescriptor *desc, NSError **error) {
     // Binding reflection is derived directly from AIR by the pipeline state.
     if (desc.options.shaderValidation == MTLShaderValidationEnabled ||
-        (desc.options.shaderReflection & ~MTL4ShaderReflectionBindingInfo)) {
+        (desc.options.shaderReflection & ~(MTL4ShaderReflectionBindingInfo | MTL4ShaderReflectionBufferTypeInfo))) {
         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
             @"Shader instrumentation or extended reflection unavailable");
         return false;
