@@ -5881,10 +5881,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
 }
 
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
-    // 1. Verify current v137 AIR cache revision string prefix (A740 & A750).
+    // 1. Verify current v138 AIR cache revision string prefix (A740 & A750).
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v137-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v137-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, "air-to-nir-v138-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v138-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 

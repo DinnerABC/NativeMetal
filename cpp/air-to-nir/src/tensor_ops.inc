@@ -76,6 +76,69 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         }
         return get ? lower_load(p,out.type_id,2,out) : lower_store(p,a[5],2);
     }
+    struct View { nir_def *base,*x,*y,*sx,*sy,*w,*h; };
+    auto view=[&](PointerRef p, View &v, bool direct=false) {
+        AirVal desc{};
+        nir_def *lo,*hi;
+        if (direct) v.x=v.y=nir_imm_int(&b_,0);
+        if ((!direct && (!read(p,0,v.x) || !read(p,4,v.y))) ||
+            !lower_load(at(p,direct?0:8),device,8,desc) || !desc.is_ptr ||
+            !read(desc.ptr,0,lo) || !read(desc.ptr,4,hi) ||
+            !read(desc.ptr,8,v.sx) || !read(desc.ptr,12,v.sy) ||
+            !read(desc.ptr,40,v.w) || !read(desc.ptr,44,v.h)) return false;
+        v.base=nir_pack_64_2x32_split(&b_,lo,hi);
+        return true;
+    };
+    auto address=[&](View &v,nir_def *x,nir_def *y) {
+        auto *off=nir_iadd(&b_,nir_imul(&b_,v.sx,x),nir_imul(&b_,v.sy,y));
+        return nir_iadd(&b_,v.base,nir_u2u64(&b_,off));
+    };
+    // Device tensor ABI v3, direct rank-two half inputs and float output.
+    if (name=="__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32_v3") {
+        if (a.size()!=21 || !a[0].is_ptr || !a[1].is_ptr || !a[8].is_ptr || !a[15].is_ptr ||
+            !constant(2,0) || !constant(3,0) || !constant(4,0) || !constant(5,0) ||
+            !constant(9,0) || !constant(10,0) || !constant(11,0) || !constant(12,0) ||
+            !constant(16,0)) return unsupported();
+        View A{},B{},C{};
+        nir_def *m,*n,*depth;
+        if (!view(a[1].ptr,A,true) || !view(a[8].ptr,B,true) || !view(a[15].ptr,C,true) ||
+            !read(a[0].ptr,0,m) || !read(a[0].ptr,4,n) || !read(a[0].ptr,8,depth)) return false;
+        auto *rows=nir_umin(&b_,m,nir_umin(&b_,A.h,C.h));
+        auto *cols=nir_umin(&b_,n,nir_umin(&b_,B.w,C.w));
+        auto *limit=nir_umin(&b_,depth,nir_umin(&b_,A.w,B.h));
+        auto *wg=nir_load_workgroup_size(&b_);
+        auto *threads=nir_imul(&b_,nir_channel(&b_,wg,0),nir_imul(&b_,nir_channel(&b_,wg,1),nir_channel(&b_,wg,2)));
+        auto *step=nir_umin(&b_,threads,nir_load_subgroup_size(&b_));
+        auto *index=create_temp_var(glsl_uint_type(),"output_index");
+        auto *inner=create_temp_var(glsl_uint_type(),"reduction_index");
+        auto *acc=create_temp_var(glsl_float_type(),"dot_sum");
+        nir_store_var(&b_,index,nir_load_subgroup_invocation(&b_),1);
+        auto stop=[&](nir_def *cond) {
+            auto *test=nir_push_if(&b_,cond);
+            nir_jump(&b_,nir_jump_break);
+            nir_pop_if(&b_,test);
+        };
+        auto *outer=nir_push_loop(&b_);
+        auto *i=nir_load_var(&b_,index);
+        stop(nir_uge(&b_,i,nir_imul(&b_,cols,rows)));
+        auto *x=nir_umod(&b_,i,cols),*y=nir_udiv(&b_,i,cols);
+        nir_store_var(&b_,inner,nir_imm_int(&b_,0),1);
+        nir_store_var(&b_,acc,nir_imm_float(&b_,0),1);
+        auto *dot=nir_push_loop(&b_);
+        auto *k=nir_load_var(&b_,inner);
+        stop(nir_uge(&b_,k,limit));
+        struct _nir_load_global_indices load{}; load.align_mul=2;
+        auto *u=_nir_build_load_global(&b_,1,16,address(A,k,y),load);
+        auto *v=_nir_build_load_global(&b_,1,16,address(B,x,k),load);
+        nir_store_var(&b_,acc,nir_ffma(&b_,nir_f2f32(&b_,u),nir_f2f32(&b_,v),nir_load_var(&b_,acc)),1);
+        nir_store_var(&b_,inner,nir_iadd_imm(&b_,k,1),1);
+        nir_pop_loop(&b_,dot);
+        struct _nir_store_global_indices wr{}; wr.align_mul=4; wr.write_mask=1;
+        _nir_build_store_global(&b_,nir_load_var(&b_,acc),address(C,x,y),wr);
+        nir_store_var(&b_,index,nir_iadd(&b_,i,step),1);
+        nir_pop_loop(&b_,outer);
+        return true;
+    }
     const std::string prefix="__tensorops_impl_matmul2d_op_cooperative_tensor_";
     const bool run=name=="__tensorops_impl_matmul2d_op_run_cooperative_dv_f16_dv_f16_f16_v3";
     const bool store=name==prefix+"store_dv_f16_v3";
@@ -128,22 +191,6 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
             constant(9,1) && constant(10,0) && constant(11,0) && constant(12,0) &&
             constant(7,64) && constant(13,64) :
             store && a.size()==16 && fp16_layout(11) && a[8].is_ptr && a[9].is_ptr && constant(10,1))) return unsupported();
-    struct View { nir_def *base,*x,*y,*sx,*sy,*w,*h; };
-    auto view=[&](PointerRef p, View &v) {
-        AirVal desc{};
-        nir_def *lo,*hi;
-        if (!read(p,0,v.x) || !read(p,4,v.y) ||
-            !lower_load(at(p,8),device,8,desc) || !desc.is_ptr ||
-            !read(desc.ptr,0,lo) || !read(desc.ptr,4,hi) ||
-            !read(desc.ptr,8,v.sx) || !read(desc.ptr,12,v.sy) ||
-            !read(desc.ptr,40,v.w) || !read(desc.ptr,44,v.h)) return false;
-        v.base=nir_pack_64_2x32_split(&b_,lo,hi);
-        return true;
-    };
-    auto address=[&](View &v,nir_def *x,nir_def *y) {
-        auto *off=nir_iadd(&b_,nir_imul(&b_,v.sx,x),nir_imul(&b_,v.sy,y));
-        return nir_iadd(&b_,v.base,nir_u2u64(&b_,off));
-    };
     View A{},B{};
     if (!view(a[run?1:9].ptr,A) || (run && !view(a[8].ptr,B))) return false;
     auto *iVar=create_temp_var(glsl_uint_type(),"coop_element");
