@@ -1124,6 +1124,43 @@ struct NMV2MLConcreteBinding {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Cannot load MPSGraph executable");
             return nil;
         }
+        // Pre-specialize static input shapes at pipeline creation time so first-frame
+        // encodeToCommandBuffer: does not stall the render/compute thread on MLIR/AIR compilation.
+        if (!_bindings.empty() && !_bindings[0].isOutput && _bindings[0].rank > 0) {
+            bool allStatic = true;
+            NSMutableArray<NSNumber *> *mpsShape = [NSMutableArray arrayWithCapacity:_bindings[0].rank];
+            for (NSUInteger ax = 0; ax < _bindings[0].rank; ++ax) {
+                const NSInteger ext = _bindings[0].dims[_bindings[0].rank - 1u - ax];
+                if (ext <= 0) { allStatic = false; break; }
+                [mpsShape addObject:@(ext)];
+            }
+            if (allStatic) {
+                Class mpsDevCls = NSClassFromString(@"MPSGraphDevice");
+                Class shapedCls = NSClassFromString(@"MPSGraphShapedType");
+                SEL devSel = NSSelectorFromString(@"deviceWithMTLDevice:");
+                SEL initTypeSel = NSSelectorFromString(@"initWithShape:dataType:");
+                SEL specSel = NSSelectorFromString(@"specializeWithDevice:forTypes:compilationDescriptor:");
+                if (mpsDevCls && shapedCls &&
+                    [mpsDevCls respondsToSelector:devSel] &&
+                    [_graph respondsToSelector:specSel]) {
+                    MPSDataType mpsDt = MPSDataTypeInvalid;
+                    switch (_bindings[0].dataType) {
+                        case MTLTensorDataTypeFloat16: mpsDt = MPSDataTypeFloat16; break;
+                        case MTLTensorDataTypeFloat32: mpsDt = MPSDataTypeFloat32; break;
+                        case MTLTensorDataTypeInt8:    mpsDt = MPSDataTypeInt8;    break;
+                        case MTLTensorDataTypeUInt8:   mpsDt = MPSDataTypeUInt8;   break;
+                        default: break;
+                    }
+                    if (mpsDt != MPSDataTypeInvalid) {
+                        id mpsDev = ((id (*)(id, SEL, id))objc_msgSend)(mpsDevCls, devSel, device);
+                        id shaped = ((id (*)(id, SEL, id, MPSDataType))objc_msgSend)([shapedCls alloc], initTypeSel, mpsShape, mpsDt);
+                        if (mpsDev && shaped) {
+                            ((void (*)(id, SEL, id, id, id))objc_msgSend)(_graph, specSel, mpsDev, @[shaped], nil);
+                        }
+                    }
+                }
+            }
+        }
         // The package owns intermediate storage. Output extents are
         // resolved by the executable from the bound output tensor.
         for (NSUInteger i = 0; i < _bindings.back().rank; ++i)

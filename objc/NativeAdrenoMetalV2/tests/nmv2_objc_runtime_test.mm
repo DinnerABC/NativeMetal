@@ -14970,8 +14970,8 @@ static void p9Run(id<MTLDevice> dev, int rc, unsigned version) {
     nm_v2_test_session(p9Invoke,version);
     uint64_t a[3], b[3], totals[3], end[3], alloc, reuse;
     assert(!nm_v2_mtl4_ml_backend_counts(17,a)); // emit is not a dispatch
-    for (unsigned k=18; k<=23; ++k) assert(nm_v2_mtl4_ml_backend_counts(k,a));
-    assert(!nm_v2_mtl4_ml_backend_counts(24,a));
+    for (unsigned k=18; k<=24; ++k) assert(nm_v2_mtl4_ml_backend_counts(k,a));
+    assert(!nm_v2_mtl4_ml_backend_counts(25,a));
     assert(nm_v2_mtl4_ml_backend_counts(0,totals));
     int runs=0;
     for (NSNumber *key in p9Ops()) {

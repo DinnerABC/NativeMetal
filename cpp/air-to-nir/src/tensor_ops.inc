@@ -221,7 +221,7 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         auto *u=_nir_build_load_global(&b_,1,16,advance(ao,A.base,A.sx),load);
         auto *v=_nir_build_load_global(&b_,1,16,advance(bo,B.base,B.sy),load);
         auto widen=[&](nir_def *value){ return bfloat ? bf16_to_f32(value) : nir_f2f32(&b_,value); };
-        nir_store_var(&b_,acc,nir_fadd(&b_,nir_fmul(&b_,widen(u),widen(v)),nir_load_var(&b_,acc)),1);
+        nir_store_var(&b_,acc,nir_fmad(&b_,widen(u),widen(v),nir_load_var(&b_,acc)),1);
         nir_store_var(&b_,inner,nir_iadd_imm(&b_,k,1),1);
         nir_pop_loop(&b_,dot);
         struct _nir_store_global_indices wr{}; wr.align_mul=4; wr.write_mask=1;
@@ -317,7 +317,7 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         load.align_mul=2;
         auto *u=_nir_build_load_global(&b_,1,16,address(A,ak,y),load);
         auto *v=_nir_build_load_global(&b_,1,16,address(B,x,bk),load);
-        auto *sum=nir_fadd(&b_,nir_fmul(&b_,nir_f2f32(&b_,u),nir_f2f32(&b_,v)),nir_load_var(&b_,acc));
+        auto *sum=nir_fmad(&b_,nir_f2f32(&b_,u),nir_f2f32(&b_,v),nir_load_var(&b_,acc));
         nir_store_var(&b_,acc,sum,1);
         nir_store_var(&b_,kVar,nir_iadd_imm(&b_,k,1),1);
         nir_pop_loop(&b_,dot);

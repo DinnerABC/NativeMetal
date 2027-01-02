@@ -3566,8 +3566,17 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
 - (void)commitAndContinue {
     NMV2CommandBuffer *cb = _recording;
     if (!cb) return;
-    if (cb->_activeEncoderTotalAtomic.load(std::memory_order_acquire) ||
-        ![cb _sealCurrentBatchSegment])
+    if (cb->_activeEncoderTotalAtomic.load(std::memory_order_acquire)) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Cannot split MPSGraph recording");
+        return;
+    }
+    // Prefer an intra-batch GPU barrier so multi-pass MPSGraph networks stay pipelined
+    // in a single submission instead of serializing every commitAndContinue on nm_v2_wait_fence.
+    if (cb->_batch && nm_v2_batch_barrier(cb->_batch, 1u, 1u) == NM_V2_OK) {
+        cb->_hasGpuCommands = YES;
+        return;
+    }
+    if (![cb _sealCurrentBatchSegment])
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Cannot split MPSGraph recording");
 }
 @end

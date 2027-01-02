@@ -11541,8 +11541,18 @@ private:
                 }
             }
 
-            // Gather B[0..7, my_c0..c1] using 7 constant-mask shuffle_xor ops per 32b slot.
-            nir_def *b_x[8]{}, *b_y[8]{};
+            auto to_acc = [&](nir_def *v, bool is_bf16) -> nir_def * {
+                if (is_bf16) return bf16_to_f32(v);
+                if (acc_f32 && v->bit_size == 16) return nir_f2f32(&b_, v);
+                if (!acc_f32 && v->bit_size == 32) return nir_f2f16(&b_, v);
+                return v;
+            };
+            nir_def *acc_x = to_acc(nir_channel(&b_, mat[2], 0), c_bf16);
+            nir_def *acc_y = to_acc(nir_channel(&b_, mat[2], 1), c_bf16);
+
+            // Gather B[0..7, my_c0..c1] using 7 constant-mask shuffle_xor ops per 32b slot,
+            // interleaving the final xor-16 stage directly with FMA accumulation so only 2 B rows
+            // are live at once instead of all 16 scalar B components.
             if (mat[1]->bit_size == 16) {
                 nir_def *bp = nir_pack_32_2x16(&b_, mat[1]);
                 nir_def *bp_x2 = shfl_x(bp, 2u);
@@ -11560,12 +11570,15 @@ private:
                     nir_def *px = shfl_x(lo4[k], 16u);
                     nir_def *row_lo = nir_bcsel(&b_, b4, px, lo4[k]);
                     nir_def *row_hi = nir_bcsel(&b_, b4, lo4[k], px);
-                    b_x[0 + k] = nir_unpack_32_2x16_split_x(&b_, row_lo);
-                    b_y[0 + k] = nir_unpack_32_2x16_split_y(&b_, row_lo);
-                    b_x[4 + k] = nir_unpack_32_2x16_split_x(&b_, row_hi);
-                    b_y[4 + k] = nir_unpack_32_2x16_split_y(&b_, row_hi);
+                    nir_def *am_lo = to_acc(a_vals[k], a_bf16);
+                    acc_x = nir_fmad(&b_, am_lo, to_acc(nir_unpack_32_2x16_split_x(&b_, row_lo), b_bf16), acc_x);
+                    acc_y = nir_fmad(&b_, am_lo, to_acc(nir_unpack_32_2x16_split_y(&b_, row_lo), b_bf16), acc_y);
+                    nir_def *am_hi = to_acc(a_vals[4 + k], a_bf16);
+                    acc_x = nir_fmad(&b_, am_hi, to_acc(nir_unpack_32_2x16_split_x(&b_, row_hi), b_bf16), acc_x);
+                    acc_y = nir_fmad(&b_, am_hi, to_acc(nir_unpack_32_2x16_split_y(&b_, row_hi), b_bf16), acc_y);
                 }
             } else {
+                nir_def *lo4_x[4]{}, *lo4_y[4]{};
                 for (int comp = 0; comp < 2; ++comp) {
                     nir_def *bc = nir_channel(&b_, mat[1], comp);
                     nir_def *bc_x2 = shfl_x(bc, 2u);
@@ -11573,35 +11586,22 @@ private:
                     nir_def *bx1 = nir_bcsel(&b_, b1, bc, bc_x2);
                     nir_def *bx0_x4 = shfl_x(bx0, 4u);
                     nir_def *bx1_x4 = shfl_x(bx1, 4u);
-                    nir_def *lo4[4] = {
-                        nir_bcsel(&b_, b2, bx0_x4, bx0),
-                        nir_bcsel(&b_, b2, bx1_x4, bx1),
-                        nir_bcsel(&b_, b2, bx0, bx0_x4),
-                        nir_bcsel(&b_, b2, bx1, bx1_x4),
-                    };
-                    nir_def **dst = (comp == 0) ? b_x : b_y;
-                    for (int k = 0; k < 4; ++k) {
-                        nir_def *px = shfl_x(lo4[k], 16u);
-                        dst[0 + k] = nir_bcsel(&b_, b4, px, lo4[k]);
-                        dst[4 + k] = nir_bcsel(&b_, b4, lo4[k], px);
-                    }
+                    nir_def **lo4 = (comp == 0) ? lo4_x : lo4_y;
+                    lo4[0] = nir_bcsel(&b_, b2, bx0_x4, bx0);
+                    lo4[1] = nir_bcsel(&b_, b2, bx1_x4, bx1);
+                    lo4[2] = nir_bcsel(&b_, b2, bx0, bx0_x4);
+                    lo4[3] = nir_bcsel(&b_, b2, bx1, bx1_x4);
                 }
-            }
-
-            auto to_acc = [&](nir_def *v, bool is_bf16) -> nir_def * {
-                if (is_bf16) return bf16_to_f32(v);
-                if (acc_f32 && v->bit_size == 16) return nir_f2f32(&b_, v);
-                if (!acc_f32 && v->bit_size == 32) return nir_f2f16(&b_, v);
-                return v;
-            };
-            nir_def *acc_x = to_acc(nir_channel(&b_, mat[2], 0), c_bf16);
-            nir_def *acc_y = to_acc(nir_channel(&b_, mat[2], 1), c_bf16);
-            for (int m = 0; m < 8; ++m) {
-                nir_def *am = to_acc(a_vals[m], a_bf16);
-                nir_def *bx = to_acc(b_x[m], b_bf16);
-                nir_def *by = to_acc(b_y[m], b_bf16);
-                acc_x = nir_fmad(&b_, am, bx, acc_x);
-                acc_y = nir_fmad(&b_, am, by, acc_y);
+                for (int k = 0; k < 4; ++k) {
+                    nir_def *px_x = shfl_x(lo4_x[k], 16u);
+                    nir_def *px_y = shfl_x(lo4_y[k], 16u);
+                    nir_def *am_lo = to_acc(a_vals[k], a_bf16);
+                    acc_x = nir_fmad(&b_, am_lo, to_acc(nir_bcsel(&b_, b4, px_x, lo4_x[k]), b_bf16), acc_x);
+                    acc_y = nir_fmad(&b_, am_lo, to_acc(nir_bcsel(&b_, b4, px_y, lo4_y[k]), b_bf16), acc_y);
+                    nir_def *am_hi = to_acc(a_vals[4 + k], a_bf16);
+                    acc_x = nir_fmad(&b_, am_hi, to_acc(nir_bcsel(&b_, b4, lo4_x[k], px_x), b_bf16), acc_x);
+                    acc_y = nir_fmad(&b_, am_hi, to_acc(nir_bcsel(&b_, b4, lo4_y[k], px_y), b_bf16), acc_y);
+                }
             }
             if (d_bf16) {
                 acc_x = f32_to_bf16(acc_x);

@@ -12276,6 +12276,42 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    // SPILL-TIGHT-SY retry: when a large compute kernel (e.g. MetalFX optical flow) spills to
+    // private memory under greedy pre-RA texture/memory scheduling, retry with tight live-SY
+    // caps in W64 mode and adopt strictly when private memory spill decreases.
+    if (entry.stage == AirStage::Compute && v->pvtmem_size > 0u &&
+        !s_no_tight_sy_w128 && w128_retry_nir) {
+        struct TightSySpillGuard {
+            explicit TightSySpillGuard(int cap) { ir3_sched_set_tight_sy_cap(cap); }
+            ~TightSySpillGuard() { ir3_sched_set_tight_sy_cap(0); }
+        };
+        struct ir3_shader_options spill_opts = final_sh_opts;
+        spill_opts.api_wavesize = IR3_SINGLE_ONLY;
+        spill_opts.real_wavesize = IR3_SINGLE_ONLY;
+        const int spill_caps[3] = {8, 6, 4};
+        for (int ci = 0; ci < 3 && v->pvtmem_size > 0u; ++ci) {
+            nir_shader *attempt_nir = nir_shader_clone(nullptr, w128_retry_nir);
+            struct ir3_shader *s_t = nullptr;
+            struct ir3_shader_variant *v_t = nullptr;
+            {
+                TightSySpillGuard guard(spill_caps[ci]);
+                s_t = ir3_shader_from_nir(compiler, attempt_nir, &spill_opts);
+                if (s_t) {
+                    v_t = ir3_shader_get_variant(s_t, &key, false, opts.capture_disasm, nullptr, nullptr);
+                }
+            }
+            if (s_t && v_t && v_t->bin && v_t->info.size > 0 && v_t->info.sizedwords > 0 &&
+                v_t->pvtmem_size < v->pvtmem_size) {
+                ir3_shader_destroy(shader);
+                shader = s_t;
+                v = v_t;
+                final_sh_opts = spill_opts;
+            } else if (s_t) {
+                ir3_shader_destroy(s_t);
+            }
+        }
+    }
+
     // v270/v340 Adreno 750 W128 zero-spill retry: Mesa's X1-85 heuristic drops non-FP16 shaders
     // above 12 full regs to W64 even though Adreno 750 (reg_size_vec4=96) runs 4-6 concurrent
     // W128 waves (512-768 threads/SP) at fr=13..24 with 2x wave width and half preamble cost.

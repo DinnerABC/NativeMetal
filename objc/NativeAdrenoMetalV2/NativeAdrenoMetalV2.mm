@@ -47475,6 +47475,34 @@ static NSUInteger nm_q2_texture_count(bool owners);
     });
     return sArch;
 }
+- (id)targetDeviceArchitecture {
+    static id sTargetArch = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = NSClassFromString(@"MTLTargetDeviceArchitecture");
+        if (cls) {
+            id obj = [[cls alloc] init];
+            if (obj) {
+                SEL setCpu = NSSelectorFromString(@"setCpuType:");
+                SEL setSub = NSSelectorFromString(@"setSubType:");
+                SEL setVer = NSSelectorFromString(@"setVersionCombined:");
+                if ([obj respondsToSelector:setCpu]) {
+                    // CPU_TYPE_APPLEGPU (0x01000013)
+                    ((void (*)(id, SEL, uint32_t))objc_msgSend)(obj, setCpu, 0x01000013u);
+                }
+                if ([obj respondsToSelector:setSub]) {
+                    // Apple7 (G13G) GPU subtype
+                    ((void (*)(id, SEL, uint32_t))objc_msgSend)(obj, setSub, 0x110u);
+                }
+                if ([obj respondsToSelector:setVer]) {
+                    ((void (*)(id, SEL, uint32_t))objc_msgSend)(obj, setVer, 0x30000u);
+                }
+                sTargetArch = obj;
+            }
+        }
+    });
+    return sTargetArch;
+}
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
 #if TARGET_OS_OSX
     // M88 experimental client profile. Route the family queries to the real

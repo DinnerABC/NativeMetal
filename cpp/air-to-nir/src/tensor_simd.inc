@@ -131,8 +131,7 @@ if (small || tgA || tgB || regA || tgOut) {
                 struct _nir_load_global_indices load{}; load.align_mul=2;
                 v.ssa=_nir_build_load_global(&b_,1,16,nir_iadd(&b_,rhs.base,nir_u2u64(&b_,off)),load);
             }
-            auto *prod=nir_fmul(&b_,nir_f2f32(&b_,u.ssa),nir_f2f32(&b_,v.ssa));
-            nir_store_var(&b_,acc,nir_fadd(&b_,prod,nir_load_var(&b_,acc)),1);
+            nir_store_var(&b_,acc,nir_fmad(&b_,nir_f2f32(&b_,u.ssa),nir_f2f32(&b_,v.ssa),nir_load_var(&b_,acc)),1);
             return true;
         })) return false;
         auto target=tgOut?element(output,col,row):local(a[dst].ptr,i);
