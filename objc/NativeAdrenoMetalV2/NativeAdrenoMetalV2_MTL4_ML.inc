@@ -13,7 +13,7 @@
 #include "HmxPacked.h"
 
 // ---------------------------------------------------------------------------
-// Hexagon HTP FastRPC dynamic bridge (libcdsprpc.dylib -> libbaldur_htp_skel.so)
+// Hexagon HTP FastRPC dynamic bridge (libcdsprpc.dylib -> libqcom_htp_skel.so)
 // ---------------------------------------------------------------------------
 
 #include <array>
@@ -25,7 +25,7 @@ struct NMV2HtpOp {
     uint32_t ih, iw, r, s, t, p;
     float a;
 };
-static_assert(sizeof(NMV2HtpOp) == 56, "BaldurHTP Op ABI");
+static_assert(sizeof(NMV2HtpOp) == 56, "QcomHTP Op ABI");
 
 enum : uint32_t {
     NM_V2_HTP_OP_MM   = 1u,
@@ -216,7 +216,7 @@ struct NMV2HtpRuntime {
         NMV2HtpUnsignedCfg cfg = { 3, 1 };
         if (sessCtrl(2u /* DSPRPC_CONTROL_UNSIGNED_MODULE */, &cfg, sizeof(cfg)) != 0) return false;
         const char *uri =
-            "file:///libbaldur_htp_skel.so?baldur_htp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+            "file:///libqcom_htp_skel.so?qcom_htp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
         if (open64(uri, &skelHandle) != 0 || skelHandle == 0ULL) {
             if (rpcDeinit) rpcDeinit();
             skelHandle = 0ULL;
