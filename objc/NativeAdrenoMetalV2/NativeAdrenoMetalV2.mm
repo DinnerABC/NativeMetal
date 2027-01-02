@@ -21526,7 +21526,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isCpuAccessibleMode = nm_v2_cpu_accessible_storage(desc.storageMode);
     const BOOL sharedRtAllowed =
         (nm_v2_shared_rt_ubwc_allowed(chipId) && isCpuAccessibleMode &&
-         ((chipId == NM_ADRENO750_CHIP_ID) ? (isRt || isStorage) : isRt));
+         ((chipId == NM_ADRENO750_CHIP_ID) ? (isRt || isStorage)
+                                           : (isRt && !nm_v2_is_window_server_proc())));
     if (mips == 1 && slices == 1 &&
         (desc.textureType == MTLTextureType2D ||
          desc.textureType == MTLTextureType2DMultisample ||

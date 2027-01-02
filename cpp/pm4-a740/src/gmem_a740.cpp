@@ -1732,10 +1732,12 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         if (st != NM_EMIT_OK) return st;
         st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
         if (st != NM_EMIT_OK) return st;
-        if (writer.is_a750()) {
-            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-        }
+        // Wait for CCU invalidation on BOTH A740 and A750 before reprogramming RB_CCU_CACHE_CNTL:
+        // on A740, SYSMEM color CCU (0x180000..0x2FFFFF) overlaps GMEM tile RAM (0x0..0x2F3FFF),
+        // so alternating SYSMEM->GMEM passes in one CB (e.g. WindowServer Liquid Glass popovers)
+        // races with in-flight CCU invalidation if WFI is skipped after the first GMEM pass.
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
     }
 
     bool msaa_disable = true;
