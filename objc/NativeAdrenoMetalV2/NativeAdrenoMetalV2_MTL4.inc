@@ -3549,7 +3549,8 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
 // MPSCommandBuffer forwards commitAndContinue when its backing object
 // implements it. Split the recording without submitting ahead of queue waits.
 @interface NMGraphRecording : NSObject
-@property(nonatomic, strong) NMV2CommandBuffer *recording;
+// The recording owns this proxy through _retainedObjects.
+@property(nonatomic, weak) NMV2CommandBuffer *recording;
 @end
 @implementation NMGraphRecording
 - (BOOL)respondsToSelector:(SEL)sel {
@@ -3559,12 +3560,15 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
     return [super conformsToProtocol:proto] || [_recording conformsToProtocol:proto];
 }
 - (id)forwardingTargetForSelector:(SEL)sel {
-    return [_recording respondsToSelector:sel] ? _recording : [super forwardingTargetForSelector:sel];
+    NMV2CommandBuffer *cb = _recording;
+    return [cb respondsToSelector:sel] ? cb : [super forwardingTargetForSelector:sel];
 }
 - (void)commitAndContinue {
-    if (_recording->_activeEncoderTotalAtomic.load(std::memory_order_acquire) ||
-        ![_recording _sealCurrentBatchSegment])
-        nm_v2_mtl4_report_cb_error(_recording, NM_V2_ERR_BACKEND, @"Cannot split MPSGraph recording");
+    NMV2CommandBuffer *cb = _recording;
+    if (!cb) return;
+    if (cb->_activeEncoderTotalAtomic.load(std::memory_order_acquire) ||
+        ![cb _sealCurrentBatchSegment])
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"Cannot split MPSGraph recording");
 }
 @end
 
@@ -3588,15 +3592,22 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
     }
     if (d.pso->_graph) {
         auto adapter = [NMGraphRecording new];
-        adapter.recording = (NMV2CommandBuffer *)cb;
+        NMV2CommandBuffer *recording = (NMV2CommandBuffer *)cb;
+        adapter.recording = recording;
         MPSGraphTensorData *input = [[NSClassFromString(@"MPSGraphTensorData") alloc] initWithMTLTensor:d.tensors[0]];
         MPSGraphTensorData *output = [[NSClassFromString(@"MPSGraphTensorData") alloc] initWithMTLTensor:d.tensors[1]];
         MPSCommandBuffer *commands = [NSClassFromString(@"MPSCommandBuffer") commandBufferWithCommandBuffer:(id<MTLCommandBuffer>)adapter];
-        // Graph tensor data aliases the original strided buffers. Keep the
-        // views alive through completion, including split command segments.
-        nm_v2_cb_retain_fast(adapter.recording, d.pso);
-        nm_v2_cb_retain_fast(adapter.recording, d.tensors[0]);
-        nm_v2_cb_retain_fast(adapter.recording, d.tensors[1]);
+        // Graph tensor data aliases the original strided buffers, and MPSAutoCache
+        // retains/references the command buffer proxy until GPU completion. Keep the
+        // proxy, MPSCommandBuffer, graph tensor wrappers, and tensors alive through
+        // completion across all split command segments to prevent use-after-free.
+        nm_v2_cb_retain_fast(recording, adapter);
+        if (commands) nm_v2_cb_retain_fast(recording, commands);
+        if (input) nm_v2_cb_retain_fast(recording, input);
+        if (output) nm_v2_cb_retain_fast(recording, output);
+        nm_v2_cb_retain_fast(recording, d.pso);
+        nm_v2_cb_retain_fast(recording, d.tensors[0]);
+        nm_v2_cb_retain_fast(recording, d.tensors[1]);
         if (!input || !output || !commands ||
             ![d.pso->_graph encodeToCommandBuffer:commands inputsArray:@[input]
                                       resultsArray:@[output] executionDescriptor:nil].count)

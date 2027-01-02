@@ -5403,6 +5403,11 @@ private:
             }
             return true;
         }
+        // Private SIMD matrix spills hold this lane's pair at indices 0 and 1.
+        // Expanding the load to 64 scalars makes matrix_pair() apply the lane
+        // coordinates a second time and read unwritten slots on lanes 1..31.
+        if (func_uses_sgm_ && ptr.kind == PtrKind::LocalAlloca && is_simdgroup_matrix_type(res_tid))
+            matrix_lane_pair = true;
         if (!matrix_lane_pair && res_tid < cur_mod_->types.size() &&
             (cur_mod_->types[res_tid].kind == TypeKind::Array || is_non_nir_vector_type(res_tid)) &&
             cur_mod_->types[res_tid].count <= 64u) {
@@ -14057,9 +14062,9 @@ private:
                 sub_an.agg_ptr_fields = ce.ret_agg_ptr_fields;
                 return true;
             }
-            // Bound total interprocedural prepass work on pathological deep C++ template trees
-            // (e.g. 360 KiB Apple tensorops matmul kernels) to prevent >180s compile timeouts.
-            if (alloca_state.callee_calls >= 2048u) {
+            // Count memo misses, not recursion depth or wall time. Large MPS
+            // kernels (qmm_n_64_half) can exceed 2048 distinct calls.
+            if (alloca_state.callee_calls >= 16384u) {
                 ++alloca_state.cycles_seen;
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
                             "interprocedural pointer prepass exceeded call budget");

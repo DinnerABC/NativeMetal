@@ -213,6 +213,67 @@ AirArgMeta make_sys_arg(uint32_t idx, AirArgKind kind) {
 
 #ifdef NM_AIR_HAS_MESA
 
+// A14 stores a lane's two elements in slots 0/1 of a private <64 x half>.
+// Reloading the fragment must not select another pair by subgroup lane.
+bool test_matrix_private_pair(ir3_compiler *ir3) {
+    ModBuilder mb;
+    const auto tv = mb.t_void(), h = mb.t_half(), mat = mb.t_vec(h, 64);
+    const auto local = mb.t_ptr(mat, 0), dev = mb.t_ptr(h, 1);
+    const auto init = mb.add_func("air.simdgroup_matrix_8x8_init_filled.v64f16.f16",
+                                  mb.t_fn(mat, {h}), true);
+    const auto fn = mb.add_func("private_pair", mb.t_fn(tv, {dev}), false);
+    const auto one = mb.add_const_half_bits(h, 0x3c00);
+    const auto i32 = mb.t_int(32), zero = mb.add_const_int(i32, 0), idx = mb.add_const_int(i32, 1);
+    mb.begin_func_body(fn, 1);
+    const auto dst = mb.mod.functions[fn].arg_value_ids[0];
+    AirInst alloc{};
+    alloc.kind = InstKind::Alloca;
+    alloc.type_id = local;
+    alloc.aux_type_id = mat;
+    AirInst gep{};
+    gep.kind = InstKind::Gep;
+    gep.type_id = local;
+    gep.aux_type_id = mat;
+    gep.operands = {mb.emit(fn, 0, alloc), zero};
+    const auto slot = mb.emit(fn, 0, gep);
+    AirInst call{};
+    call.kind = InstKind::Call;
+    call.type_id = mat;
+    call.callee_val_id = mb.mod.functions[init].value_id;
+    call.operands = {one};
+    const auto filled = mb.emit(fn, 0, call);
+    auto emit = [&](InstKind kind, uint32_t type, std::vector<uint32_t> args) {
+        AirInst i{};
+        i.kind = kind;
+        i.type_id = type;
+        i.operands = std::move(args);
+        return mb.emit(fn, 0, i, type != tv);
+    };
+    emit(InstKind::Store, tv, {slot, filled});
+    const auto loaded = emit(InstKind::Load, mat, {slot});
+    const auto sum = emit(InstKind::BinOp, mat, {loaded, filled});
+    const auto y = emit(InstKind::ExtractElement, h, {sum, idx});
+    emit(InstKind::Store, tv, {dst, y});
+    emit(InstKind::Ret, tv, {});
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_name = "private_pair";
+    ep.func_val_id = mb.mod.functions[fn].value_id;
+    ep.inputs = {make_buf_arg(0, 0, 1)};
+    ep.reqd_workgroup_size[0] = 128;
+    ep.reqd_workgroup_size[1] = ep.reqd_workgroup_size[2] = 1;
+    LoweringOptions opts{};
+    opts.allow_fp16 = true;
+    opts.capture_nir = true;
+    auto res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.nir_text.find("load_subgroup_invocation") != std::string::npos ||
+        res.nir_text.find("0x4000") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] private matrix pair: %s\n%s\n", res.error_detail.c_str(), res.nir_text.c_str());
+        return false;
+    }
+    return true;
+}
+
 // 1. B1-P0.2: Second threadgroup (addrspace 3) buffer atomic MUST fold non-zero shared_base into offset!
 bool test_b1_p0_2_shared_atomic_base(struct ir3_compiler *ir3) {
     ModBuilder mb;
@@ -9003,6 +9064,7 @@ int main() {
     glsl_type_singleton_init_or_ref();
 
     int failures = 0;
+    if (!test_matrix_private_pair(ir3)) ++failures;
     if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
     if (!test_b1_p0_3_select_ptr_and_null(ir3)) ++failures;
     if (!test_b1_p0_4_tex3way_phi_null(ir3)) ++failures;
