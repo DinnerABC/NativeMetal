@@ -5234,6 +5234,7 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
     NMV2Lock _lastRtQueueLock;      // Leaf lock ONLY for _lastRtRenderQueue (never nested!)
     std::atomic<uintptr_t> _lastRtRenderQueuePtr;
     __weak id _lastRtRenderQueue;   // WindowServer RT queue for FIFO drain when callerCb == nil
+    std::atomic<uint32_t> _pendingNonUploadSubmits; // Active non-isolated pending CB submits across all queues
     // Tier 2 Argument Buffer global bindless heaps:
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
     //   SP_BINDLESS_BASE[3] =  4,096 x 64B sampler descriptors (256 KiB)
@@ -14747,6 +14748,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     uint64_t _issuedSubmitSeq;                           // Monotonic seq assigned on entering _readyToSubmit
     uint64_t _finishedSubmitSeq;                         // Highest seq whose _executeCommitOnSubmitQueue returned
     uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
+    std::atomic<uint32_t> _pendingSubmitAtomic;          // Lock-free mirror of _pendingSubmitCount
     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
     std::atomic<uint32_t> _pendingCpuBlitCount;          // Live CBs on this queue holding >= 1 kNMV2SegCpuBlit segment
@@ -14863,21 +14865,24 @@ static void nm_v2_sync_before_tiled_transfer(NMV2DeviceState *st,
                                              const NmV2ResourceInfo &snapRes) {
     if (!st) return;
     if (!nm_v2_on_completion_executor(st) && tNMV2ActiveSubmitQueue == nullptr) {
-        NSArray *queues = nil;
-        NMV2BackendBox *box = st->_backendBox;
-        if (box) {
-            NMV2_LOCK(box) {
-                if (box->_queues && box->_queues.count > 0) {
-                    queues = [box->_queues allObjects];
+        if (st->_pendingNonUploadSubmits.load(std::memory_order_acquire) > 0u) {
+            NSArray *queues = nil;
+            NMV2BackendBox *box = st->_backendBox;
+            if (box) {
+                NMV2_LOCK(box) {
+                    if (box->_queues && box->_queues.count > 0) {
+                        queues = [box->_queues allObjects];
+                    }
                 }
             }
-        }
-        for (id obj in queues) {
-            if (obj == uploadQ) continue;
-            if ([obj isKindOfClass:[NMV2CommandQueue class]]) {
-                NMV2CommandQueue *otherQ = (NMV2CommandQueue *)obj;
-                if (!otherQ->_isolatedUpload) {
-                    [otherQ _waitForPendingSubmissions];
+            for (id obj in queues) {
+                if (obj == uploadQ) continue;
+                if ([obj isKindOfClass:[NMV2CommandQueue class]]) {
+                    NMV2CommandQueue *otherQ = (NMV2CommandQueue *)obj;
+                    if (!otherQ->_isolatedUpload &&
+                        otherQ->_pendingSubmitAtomic.load(std::memory_order_acquire) > 0u) {
+                        [otherQ _waitForPendingSubmissions];
+                    }
                 }
             }
         }
@@ -28304,7 +28309,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                 [_queueCond lock];
                 _currentExecutingCB = nil;
                 [_inFlightCommitted removeObject:item];
-                if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+                if (_pendingSubmitCount > 0u) {
+                _pendingSubmitCount -= 1u;
+                _pendingSubmitAtomic.store(_pendingSubmitCount, std::memory_order_release);
+                if (!_isolatedUpload) {
+                    if (NMV2DeviceState *dst = nm_v2_state(_device)) dst->_pendingNonUploadSubmits.fetch_sub(1u, std::memory_order_release);
+                }
+            }
                 if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
                     _pendingEventWaitSubmitCount -= 1u;
                 }
@@ -28469,6 +28480,10 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_submitSeq = ++_issuedSubmitSeq;
     [_readyToSubmit addObject:cb];
     _pendingSubmitCount += 1u;
+    _pendingSubmitAtomic.store(_pendingSubmitCount, std::memory_order_release);
+    if (!_isolatedUpload) {
+        if (NMV2DeviceState *dst = nm_v2_state(_device)) dst->_pendingNonUploadSubmits.fetch_add(1u, std::memory_order_release);
+    }
     if (cb->_waitFlagAtCommit) _pendingEventWaitSubmitCount += 1u;
 }
 - (void)_promoteCommittedPrefixLocked {
@@ -28687,7 +28702,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             [_queueCond lock];
             _currentExecutingCB = nil;
             [_inFlightCommitted removeObject:item];
-            if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+            if (_pendingSubmitCount > 0u) {
+                _pendingSubmitCount -= 1u;
+                _pendingSubmitAtomic.store(_pendingSubmitCount, std::memory_order_release);
+                if (!_isolatedUpload) {
+                    if (NMV2DeviceState *dst = nm_v2_state(_device)) dst->_pendingNonUploadSubmits.fetch_sub(1u, std::memory_order_release);
+                }
+            }
             if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
                 _pendingEventWaitSubmitCount -= 1u;
             }
@@ -28847,7 +28868,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         _currentExecutingCB = nil;
         _submitExecuting = NO;
         [_inFlightCommitted removeObject:item];
-        if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+        if (_pendingSubmitCount > 0u) {
+                _pendingSubmitCount -= 1u;
+                _pendingSubmitAtomic.store(_pendingSubmitCount, std::memory_order_release);
+                if (!_isolatedUpload) {
+                    if (NMV2DeviceState *dst = nm_v2_state(_device)) dst->_pendingNonUploadSubmits.fetch_sub(1u, std::memory_order_release);
+                }
+            }
         if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
             _pendingEventWaitSubmitCount -= 1u;
         }
@@ -28856,7 +28883,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         }
         for (NMV2CommandBuffer *f in mergedFollowers) {
             [_inFlightCommitted removeObject:f];
-            if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+            if (_pendingSubmitCount > 0u) {
+                _pendingSubmitCount -= 1u;
+                _pendingSubmitAtomic.store(_pendingSubmitCount, std::memory_order_release);
+                if (!_isolatedUpload) {
+                    if (NMV2DeviceState *dst = nm_v2_state(_device)) dst->_pendingNonUploadSubmits.fetch_sub(1u, std::memory_order_release);
+                }
+            }
             if (f->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
                 _pendingEventWaitSubmitCount -= 1u;
             }
