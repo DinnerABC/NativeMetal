@@ -1459,15 +1459,14 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
 
 // Chip-aware Shared-RT UBWC 4.0 policy:
 // Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
-// Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
-// use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
-// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
+// Default ON on both Adreno 740 and Adreno 750 now that tiled/UBWC replaceRegion:/getBytes:
+// drains pending app queues and waits for resource idle before submitting _internalUploadQueue A2D blits.
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
         return (strcmp(e, "0") == 0) ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO740_CHIP_ID) ? YES : NO;
 }
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
 static bool nm_placement_active();
@@ -14859,6 +14858,37 @@ struct NMV2ReentrantConversionWaiter {
     NMV2ReentrantConversionWaiter &operator=(const NMV2ReentrantConversionWaiter &) = delete;
 };
 
+static void nm_v2_sync_before_tiled_transfer(NMV2DeviceState *st,
+                                             id<MTLCommandQueue> uploadQ,
+                                             const NmV2ResourceInfo &snapRes) {
+    if (!st) return;
+    if (!nm_v2_on_completion_executor(st) && tNMV2ActiveSubmitQueue == nullptr) {
+        NSArray *queues = nil;
+        NMV2BackendBox *box = st->_backendBox;
+        if (box) {
+            NMV2_LOCK(box) {
+                if (box->_queues && box->_queues.count > 0) {
+                    queues = [box->_queues allObjects];
+                }
+            }
+        }
+        for (id obj in queues) {
+            if (obj == uploadQ) continue;
+            if ([obj isKindOfClass:[NMV2CommandQueue class]]) {
+                NMV2CommandQueue *otherQ = (NMV2CommandQueue *)obj;
+                if (!otherQ->_isolatedUpload) {
+                    [otherQ _waitForPendingSubmissions];
+                }
+            }
+        }
+        if (st->_dev && snapRes.token_id != 0) {
+            nm_v2_resource_wait_idle(st->_dev, snapRes.token_id, snapRes.token_generation,
+                                     snapRes.token_kind, snapRes.token_flags,
+                                     nm_v2_fence_wait_timeout_ns());
+        }
+    }
+}
+
 static void nm_v2_commit_tiled_transfer(NMV2DeviceState *st, id<MTLCommandBuffer> cb) {
     NMV2ReentrantConversionWaiter waiter(st && nm_v2_on_completion_executor(st) ? st : nil);
     [cb commit];
@@ -19380,6 +19410,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         NMV2DeviceState *st = nm_v2_state(devObj);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
+        nm_v2_sync_before_tiled_transfer(st, q, snapRes);
         id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(st, q);
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
         if (!q || !cb || !blit) {
@@ -19696,6 +19727,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         NMV2DeviceState *st = nm_v2_state(devObj);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
+        nm_v2_sync_before_tiled_transfer(st, q, snapRes);
         id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(st, q);
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
         if (!blit) {

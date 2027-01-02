@@ -13499,9 +13499,14 @@ static void test_r6_a740_high_tile_demote_and_pass_emit_stats() {
         return st;
     };
 
-    // 1. A740 3048x2032 (>4 tiles) 1x UBWC 1-draw (no scissor) -> SYSMEM via a740_high_tile_color_early
+    // 1. A740 3048x2032 (>4 tiles) 1x UBWC 1-draw (no scissor): default Wave 2A keeps Clear+Store UBWC4
+    //    in GMEM; with a740_gmem_clear_ubwc disabled it demotes to SYSMEM via a740_high_tile_color_early.
     {
+        auto stG = run_case(3048u, 2032u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 1u, false, 0, 0, 0, 0, NM_ADRENO740_CHIP_ID);
+        assert(stG.gmem_emitted == 1u && stG.sysmem_emitted == 0u);
+        nm_pm4_a740_set_a740_gmem_clear_ubwc_override(0);
         auto st = run_case(3048u, 2032u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 1u, false, 0, 0, 0, 0, NM_ADRENO740_CHIP_ID);
+        nm_pm4_a740_set_a740_gmem_clear_ubwc_override(-1);
         assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u && st.a740_high_tile_demoted == 1u);
     }
     // 2. A740 3048x2032 1x Linear + full-screen scissor (9 active tiles) + backed transient DS (8 draws < 32) -> SYSMEM via a740_high_tile_color_demote
@@ -13532,7 +13537,7 @@ static void test_r6_a740_high_tile_demote_and_pass_emit_stats() {
         assert(st1.gmem_emitted == 1u && st1.sysmem_emitted == 0u && st1.a740_high_tile_demoted == 0u);
         auto stSc = run_case(3048u, 2032u, 1u, NM_LAYOUT_TILED_6_3, false, false, false, 1u, true, 0u, 0u, 512u, 512u, NM_ADRENO740_CHIP_ID, NM_LOAD_ACTION_LOAD);
         assert(stSc.gmem_emitted == 1u && stSc.sysmem_emitted == 0u && stSc.a740_high_tile_demoted == 0u);
-        auto stN = run_case(2048u, 2048u, 1u, NM_LAYOUT_TILED_6_3, false, false, false, 1u, false, 0, 0, 0, 0, NM_ADRENO740_CHIP_ID);
+        auto stN = run_case(2048u, 2048u, 1u, NM_LAYOUT_TILED_6_3, false, false, false, 10u, false, 0, 0, 0, 0, NM_ADRENO740_CHIP_ID);
         assert(stN.sysmem_emitted == 1u && stN.gmem_emitted == 0u && stN.a740_high_tile_demoted == 0u);
     }
     // 6. A740 1280x720 1x UBWC FB-fetch (<=4 tiles, Obs5Bench heavy) -> MUST stay in GMEM;
@@ -17106,7 +17111,13 @@ int main(int argc, char **argv) {
             rp_2d.colors[0].layout = NM_LAYOUT_UBWC_4;
             rp_2d.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
             rp_2d.colors[0].store_action = NM_STORE_ACTION_STORE;
+            // Default Wave 2A a740_gmem_clear_ubwc keeps color-only Clear+Store UBWC4 in GMEM;
+            // explicitly disable a740_gmem_clear_ubwc to test a740_prefer_sysmem_1x fallback.
             (void)emit_rp(rp_2d, 2u, true, true, false, false, &lrz, 1, st);
+            assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
+            nm_pm4_a740_set_a740_gmem_clear_ubwc_override(0);
+            (void)emit_rp(rp_2d, 2u, true, true, false, false, &lrz, 1, st);
+            nm_pm4_a740_set_a740_gmem_clear_ubwc_override(-1);
             if (prefer_sysmem1x_env_off) {
                 assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
             } else {

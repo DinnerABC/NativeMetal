@@ -8293,8 +8293,8 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
     };
     unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
 
-    // 1. A740 default: Shared RT (standalone & MTLHeap) is LINEAR (zero cross-queue UBWC replaceRegion hazard),
-    //    while Private RT (standalone & MTLHeap) keeps UBWC 4.0 ON!
+    // 1. A740 default: Shared RT (standalone & MTLHeap) and Private RT both use UBWC 4.0 now that
+    //    tiled/UBWC replaceRegion:/getBytes: drains pending app queues and waits for resource idle.
     {
         MTLTextureDescriptor *sharedRtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                                 width:256
@@ -8304,7 +8304,7 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
         sharedRtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> sharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
         assert(sharedRt != nil);
-        assert(nm_v2_host_test_texture_layout(sharedRt) == NM_LAYOUT_LINEAR);
+        assert(nm_v2_host_test_texture_layout(sharedRt) == NM_LAYOUT_UBWC_4);
 
         MTLTextureDescriptor *privRtDesc = [sharedRtDesc copy];
         privRtDesc.storageMode = MTLStorageModePrivate;
@@ -8319,7 +8319,7 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
         assert(sharedHeap != nil);
         id<MTLTexture> heapSharedRt = [sharedHeap newTextureWithDescriptor:sharedRtDesc];
         assert(heapSharedRt != nil);
-        assert(nm_v2_host_test_texture_layout(heapSharedRt) == NM_LAYOUT_LINEAR);
+        assert(nm_v2_host_test_texture_layout(heapSharedRt) == NM_LAYOUT_UBWC_4);
 
         MTLHeapDescriptor *phd = [[MTLHeapDescriptor alloc] init];
         phd.size = 2 * 1024 * 1024;
@@ -8331,7 +8331,7 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
         assert(nm_v2_host_test_texture_layout(heapPrivRt) == NM_LAYOUT_UBWC_4);
     }
 
-    // 2. Opt-in env override NATIVE_METAL_DISABLE_SHARED_RT_UBWC=0 enables Shared-RT UBWC on A740;
+    // 2. Kill-switch env override NATIVE_METAL_DISABLE_SHARED_RT_UBWC=1 reverts A740 Shared-RT to LINEAR;
     //    and on A750 default (unset) Shared-RT UBWC stays ON.
     {
         MTLTextureDescriptor *sharedRtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -8341,10 +8341,10 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
         sharedRtDesc.storageMode = MTLStorageModeShared;
         sharedRtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 
-        setenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC", "0", 1);
-        id<MTLTexture> optInSharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
-        assert(optInSharedRt != nil);
-        assert(nm_v2_host_test_texture_layout(optInSharedRt) == NM_LAYOUT_UBWC_4);
+        setenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC", "1", 1);
+        id<MTLTexture> optOutSharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
+        assert(optOutSharedRt != nil);
+        assert(nm_v2_host_test_texture_layout(optOutSharedRt) == NM_LAYOUT_LINEAR);
 
         unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
         (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);

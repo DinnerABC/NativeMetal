@@ -120,7 +120,7 @@ bool a740_gmem_clear_ubwc_enabled() {
     if (ov >= 0) return ov != 0;
     static const bool enabled = []() {
         const char *env = std::getenv("NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC");
-        return env && env[0] != '\0' && env[0] != '0';
+        return !env || env[0] == '\0' || env[0] != '0';
     }();
     return enabled;
 }
@@ -4822,6 +4822,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 const bool a740_gmem_clear_ubwc =
                                     (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
                                     a740_gmem_clear_ubwc_enabled() &&
+                                    !(limits.lrz_tracker != nullptr &&
+                                      rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) &&
                                     has_tiled_or_ubwc && !has_stored_linear_color &&
                                     any_clear && !any_load && !has_indirect_draw &&
                                     ((plan.total_tiles <= 4u && early_draw_count <= 2048u) ||
@@ -6291,6 +6293,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         bool post_a740_gmem_clear_ubwc = false;
                         if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
                             a740_gmem_clear_ubwc_enabled() &&
+                            !(limits.lrz_tracker != nullptr &&
+                              rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) &&
                             !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass && !pass_has_indirect_draw) {
