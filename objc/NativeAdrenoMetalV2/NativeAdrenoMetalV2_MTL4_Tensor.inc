@@ -87,8 +87,7 @@ static BOOL nm_v2_tensor_validate_and_layout(MTLTensorDescriptor *desc,
                     return NO;
                 }
             } else {
-                const uint64_t minStride = (uint64_t)outStrides[i - 1u] * (uint64_t)outDims[i - 1u];
-                if (s <= 0 || (uint64_t)s < minStride) {
+                if (s <= 0 || s / outDims[i - 1u] < outStrides[i - 1u]) {
                     if (error) *error = nm_v2_tensor_error(MTLTensorErrorInvalidDescriptor, @"Tensor strides must be monotonically non-decreasing");
                     return NO;
                 }
@@ -109,15 +108,16 @@ static BOOL nm_v2_tensor_validate_and_layout(MTLTensorDescriptor *desc,
 
     uint64_t maxElem = 0ULL;
     for (NSUInteger i = 0u; i < rank; ++i) {
-        const uint64_t span = (uint64_t)(outDims[i] - 1) * (uint64_t)outStrides[i];
-        if (span > UINT64_MAX - maxElem) {
+        uint64_t span;
+        if (__builtin_mul_overflow((uint64_t)(outDims[i] - 1), (uint64_t)outStrides[i], &span) ||
+            span >= UINT64_MAX - maxElem) {
             if (error) *error = nm_v2_tensor_error(MTLTensorErrorInvalidDescriptor, @"Tensor byte size overflow");
             return NO;
         }
         maxElem += span;
     }
     const uint64_t totalElems = maxElem + 1ULL;
-    if (totalElems > UINT64_MAX / (uint64_t)elemSize) {
+    if (totalElems > UINT32_MAX / (uint64_t)elemSize) {
         if (error) *error = nm_v2_tensor_error(MTLTensorErrorInvalidDescriptor, @"Tensor byte size overflow");
         return NO;
     }

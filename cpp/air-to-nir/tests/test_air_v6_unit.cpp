@@ -4489,6 +4489,88 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
             return false;
         }
     }
+    // AIR type IDs are zero based. Copy a ragged 7x8 source into an
+    // 8x8 tile, including the zero-fill branch, with i32 at index zero.
+    {
+        ModBuilder mb;
+        const auto i32 = mb.t_int(32), i64 = mb.t_int(64), v2 = mb.t_vec(i64, 2);
+        mb.t_int(16);
+        const auto tv = mb.t_void(), tg = mb.t_ptr(i32, 3), dev = mb.t_ptr(i32, 1);
+        const auto copy = mb.add_func("air.simdgroup_async_copy_2d.p3i8.p1i8",
+            mb.t_fn(i64, {i64,i64,tg,i64,i64,v2,dev,i64,i64,v2,v2,i32}), true);
+        const auto fn = mb.add_func("copy_edge", mb.t_fn(tv, {tg,dev}), false);
+        const auto zero = mb.add_const_int(i64, 0), one = mb.add_const_int(i64, 1);
+        const auto four = mb.add_const_int(i64, 4), seven = mb.add_const_int(i64, 7);
+        const auto eight = mb.add_const_int(i64, 8);
+        const auto dst = mb.add_const_agg(v2, {eight,eight});
+        const auto src = mb.add_const_agg(v2, {seven,eight});
+        const auto origin = mb.add_const_agg(v2, {zero,zero});
+        const auto mode = mb.add_const_int(i32, 0);
+        mb.begin_func_body(fn, 1);
+        const auto &args = mb.mod.functions[fn].arg_value_ids;
+        AirInst call{};
+        call.kind = InstKind::Call;
+        call.callee_val_id = mb.mod.functions[copy].value_id;
+        call.type_id = i64;
+        call.operands = {four,four,args[0],eight,one,dst,args[1],seven,one,src,origin,mode};
+        mb.emit(fn, 0, call);
+        AirInst ret{};
+        ret.kind = InstKind::Ret;
+        ret.type_id = tv;
+        mb.emit(fn, 0, ret, false);
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_name = "copy_edge";
+        ep.func_val_id = mb.mod.functions[fn].value_id;
+        ep.inputs = {make_buf_arg(0, 0, 3, 256), make_buf_arg(1, 0, 1)};
+        ep.reqd_workgroup_size[0] = 32;
+        ep.reqd_workgroup_size[1] = ep.reqd_workgroup_size[2] = 1;
+        LoweringOptions opts{};
+        opts.capture_disasm = true;
+        auto res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.disasm_text.find("stl.u32") == std::string::npos ||
+            res.disasm_text.find("stl.u16") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] word copy: %s\n%s\n", res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+        std::puts("[PASS] ragged async copy with i32 at type ID zero");
+    }
+    // Several typed arguments may alias one dynamic Metal slot. Reflection
+    // and the runtime offset table must have the same number of entries.
+    {
+        ModBuilder mb;
+        const auto tv = mb.t_void(), f = mb.t_float(), h = mb.t_half();
+        const auto a = mb.t_ptr(f, 3), b = mb.t_ptr(h, 3);
+        const auto fn = mb.add_func("dynamic_aliases", mb.t_fn(tv, {a, b, a, b}), false);
+        mb.begin_func_body(fn, 1);
+        AirInst ret{};
+        ret.kind = InstKind::Ret;
+        ret.type_id = tv;
+        mb.emit(fn, 0, ret, false);
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn].value_id;
+        ep.func_name = "dynamic_aliases";
+        ep.reqd_workgroup_size[0] = 128;
+        ep.reqd_workgroup_size[1] = ep.reqd_workgroup_size[2] = 1;
+        for (unsigned i = 0; i < 4; ++i)
+            ep.inputs.push_back(make_buf_arg(i, i / 2, 3));
+        for (bool bindless : {false, true}) {
+            LoweringOptions opts{};
+            opts.bindless = bindless;
+            auto res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            unsigned slots = 0;
+            for (auto &binding : res.meta.bindings)
+                if (binding.kind == NM_AIR_BIND_BUFFER_THREADGROUP) ++slots;
+            if (res.status != NM_AIR_OK || slots != 2 ||
+                res.reflection.shared_size_bytes != (bindless ? 0u : 4096u)) {
+                std::fprintf(stderr, "[FAIL] dynamic aliases: slots=%u shared=%u %s\n",
+                             slots, res.reflection.shared_size_bytes, res.error_detail.c_str());
+                return false;
+            }
+        }
+        std::puts("[PASS] dynamic threadgroup aliases, 128 threads, two slots");
+    }
     std::printf("[PASS] r3 BF16 unused-sibling + ConstDataSeq->fpext fail-closed + single dyn [[threadgroup(0)]] shared_size=0\n");
     return true;
 }

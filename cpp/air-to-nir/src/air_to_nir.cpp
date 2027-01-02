@@ -747,6 +747,7 @@ private:
     AirVal implicit_color_{};
     uint32_t imageblock_stride_ = 0;
     int32_t mip_write_tex_index_ = -1;
+    std::unordered_map<uint32_t, nir_load_const_instr *> dyn_tg_by_slot_;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -2862,12 +2863,13 @@ private:
         }
     }
 
+    // Type ID zero is valid (often i32 in system AIR).
     uint32_t find_int_tid(uint32_t bits) const {
-        if (!cur_mod_) return 0u;
+        if (!cur_mod_) return UINT32_MAX;
         for (uint32_t i = 0; i < cur_mod_->types.size(); ++i) {
             if (cur_mod_->types[i].kind == TypeKind::Integer && cur_mod_->types[i].bit_width == bits) return i;
         }
-        return 0u;
+        return UINT32_MAX;
     }
 
     PointerRef offset_ptr_bytes(PointerRef p, nir_def *delta_bytes) {
@@ -3627,11 +3629,17 @@ private:
                         b_.shader->info.shared_size = (b_.shader->info.shared_size + arg.buffer_size + 15u) & ~15u;
                     } else {
                         av.ptr.shared_base = 0u;
-                        nir_load_const_instr *base_lc = nir_load_const_instr_create(b_.shader, 1, 32);
-                        base_lc->value[0].u32 = 0u;
-                        nir_builder_instr_insert(&b_, &base_lc->instr);
-                        av.ptr.dyn_shared_base = &base_lc->def;
-                        dyn_tg_base_lcs_.push_back(base_lc);
+                        // Reflection records one binding per Metal slot. Keep
+                        // the same first-use order for the runtime UBO, even
+                        // when multiple typed parameters refer to that slot.
+                        auto &base = dyn_tg_by_slot_[arg.location_index];
+                        if (!base) {
+                            base = nir_load_const_instr_create(b_.shader, 1, 32);
+                            base->value[0].u32 = 0u;
+                            nir_builder_instr_insert(&b_, &base->instr);
+                            dyn_tg_base_lcs_.push_back(base);
+                        }
+                        av.ptr.dyn_shared_base = &base->def;
                     }
                     meta_.uses_shared_mem = true;
                     record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
@@ -3828,6 +3836,12 @@ private:
                 av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
                 break;
             case AirArgKind::Position:
+                if (entry_.fragment_tile) {
+                    auto *xy = nir_fadd_imm(&b_, nir_u2f32(&b_, tile_pixel()), 0.5f);
+                    av.ssa = nir_vec4(&b_, nir_channel(&b_, xy, 0), nir_channel(&b_, xy, 1),
+                                      nir_imm_float(&b_, 0), nir_imm_float(&b_, 1));
+                    break;
+                }
                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
                 break;
             case AirArgKind::Barycentric: {
@@ -4472,6 +4486,16 @@ private:
                 }
             }
             resolved_args.push_back(ResolvedEntryArg{std::move(arg), vid, tid, pass});
+        }
+        if (entry_.fragment_tile) {
+            AirArgMeta color{};
+            color.kind = AirArgKind::Texture;
+            color.tex_dim = 2;
+            color.access = NM_AIR_ACCESS_WRITE;
+            color.location_index = 0;
+            color.has_location_index = true;
+            if (!bind_single_entry_arg(color, 0, explicit_frag_vars, next_frag_var, next_vert_attr,
+                                       implicit_color_)) return false;
         }
         // Pass 0: buffers/argbufs/VFTs/stage I/O/resource arrays (preserves exact varying/attr indices
         // and reserves all fixed bindless buffer/array slots before compacting scalar samplers/textures).
@@ -11260,21 +11284,21 @@ private:
             uint64_t eb = 4u;
             (void)eval_const_u64(a0(), eb);
             const uint32_t elem_bytes = static_cast<uint32_t>(std::max<uint64_t>(1u, eb));
-            uint32_t chunk_tid = 0u;
+            uint32_t chunk_tid = UINT32_MAX;
             uint32_t chunk_bytes = 1u;
             if ((elem_bytes % 4u) == 0u) {
                 chunk_tid = find_int_tid(32u);
-                if (chunk_tid != 0u) chunk_bytes = 4u;
+                if (chunk_tid != UINT32_MAX) chunk_bytes = 4u;
             }
-            if (chunk_tid == 0u && (elem_bytes % 2u) == 0u) {
+            if (chunk_tid == UINT32_MAX && (elem_bytes % 2u) == 0u) {
                 chunk_tid = find_int_tid(16u);
-                if (chunk_tid != 0u) chunk_bytes = 2u;
+                if (chunk_tid != UINT32_MAX) chunk_bytes = 2u;
             }
-            if (chunk_tid == 0u) {
+            if (chunk_tid == UINT32_MAX) {
                 chunk_tid = find_int_tid(8u);
                 chunk_bytes = 1u;
             }
-            if (chunk_tid == 0u) {
+            if (chunk_tid == UINT32_MAX) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + ": missing scalar integer type for async copy");
             }
             const uint32_t nchunks = elem_bytes / chunk_bytes;
@@ -11558,7 +11582,20 @@ private:
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
     }
 
+    nir_def *tile_pixel() {
+        auto *origin = nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_));
+        return resize_vec(nir_iadd(&b_, origin, nir_load_local_invocation_id(&b_)), 2);
+    }
+
     bool emit_stage_outputs(const AirVal &ret_val) {
+        if (entry_.fragment_tile) {
+            if (!ret_val.ssa || ret_val.ssa->num_components != 4)
+                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "tile fragment requires a single color");
+            AirVal coord{}, unused{};
+            coord.ssa = tile_pixel();
+            return lower_texture_call("air.write_texture_2d.v4f32", AirInst{},
+                                      {implicit_color_, coord, ret_val}, unused);
+        }
         return emit_stage_outputs_list(entry_.outputs, ret_val);
     }
 

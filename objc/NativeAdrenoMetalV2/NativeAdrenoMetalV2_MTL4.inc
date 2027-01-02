@@ -648,6 +648,7 @@ struct NMV2MTL4RenderSavedState {
     NSUInteger _limit;
     BOOL _matches;
     MTLPixelFormat _implicitColor;
+    BOOL _fragmentTile;
 }
 @end
 @implementation NMV2TilePipeline
@@ -1323,6 +1324,12 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable atStages:(MTLRenderStages)stages {
+    if (_ended) return;
+    if (argumentTable && (![argumentTable isKindOfClass:NMV2MTL4ArgumentTable.class] ||
+                          argumentTable.device != _device)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid render argument table");
+        return;
+    }
     // Contents remain generation-checked at draw time, even for the same table.
     if ((!(stages & MTLRenderStageVertex) || argumentTable == _vt) &&
         (!(stages & MTLRenderStageFragment) || argumentTable == _ft) &&
@@ -2023,7 +2030,10 @@ threadsPerMeshThreadgroup:(MTLSize)ms {
     NMV2MTL4StageCache cache{};
     if (_tt) nm_v2_mtl4_flush_compute_args(ce,(NMV2ComputeCommandEncoder *)ce,_tt,&cache);
     if (p->_implicitColor) [ce setTexture:color.texture atIndex:0];
-    [ce dispatchThreadgroups:MTLSizeMake(1+(w-1)/tw,1+(h-1)/th,1) threadsPerThreadgroup:t];
+    // Fragment tiles have no barriers. Use the exact grid to suppress
+    // all reads and writes outside the last partial tile.
+    if (p->_fragmentTile) [ce dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:t];
+    else [ce dispatchThreadgroups:MTLSizeMake(1+(w-1)/tw,1+(h-1)/th,1) threadsPerThreadgroup:t];
     [ce endEncoding];
 }
 
@@ -2489,12 +2499,22 @@ static inline void nm_v2_mtl4_flush_compute_args(id<MTLComputeCommandEncoder> ce
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable {
-    if (argumentTable == _argTable) return;
+    if (_ended || argumentTable == _argTable) return;
+    if (argumentTable && (![argumentTable isKindOfClass:NMV2MTL4ArgumentTable.class] ||
+                          argumentTable.device != _device)) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid compute argument table");
+        return;
+    }
     _argTable = [argumentTable isKindOfClass:[NMV2MTL4ArgumentTable class]]
         ? (NMV2MTL4ArgumentTable *)argumentTable : nil;
 }
 
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= kNMV2MaxComputeBufferSlots || length > _device.maxThreadgroupMemoryLength) {
+        nm_v2_mtl4_report_cb_error(_underlyingCB, NM_V2_ERR_INVALID_ARG, @"Invalid threadgroup slot or length");
+        return;
+    }
     if (index >= _tgMem.size()) _tgMem.resize(index + 1u, 0u);
     _tgMem[index] = length;
     if (_computeEnc) [_computeEnc setThreadgroupMemoryLength:length atIndex:index];
@@ -3239,6 +3259,8 @@ static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStruc
 
 static inline uint32_t nm_v2_mtl4_to_nm_stage_mask(MTLStages stages, uint32_t defaultMask) {
     uint32_t mask = 0u;
+    // ML may encode compute kernels and transfers in the same network.
+    if (stages & MTLStageMachineLearning) mask |= NM_V2_STAGE_COMPUTE | NM_V2_STAGE_BLIT;
     if (stages & MTLStageDispatch) mask |= NM_V2_STAGE_COMPUTE;
     if (stages & MTLStageBlit) mask |= NM_V2_STAGE_BLIT;
     if (stages & (MTLStageVertex | MTLStageObject | MTLStageMesh)) mask |= NM_V2_STAGE_VERTEX;
@@ -3505,10 +3527,32 @@ static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL u
 static bool nm4_gpu_unary(id<MTLDevice>, id<MTLCommandBuffer>, const NMV2MTL4MLDispatch &);
 static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> ucb, const NMV2MTL4MLDispatch &d);
 
+// MPSCommandBuffer forwards commitAndContinue when its backing object
+// implements it. Split the recording without submitting ahead of queue waits.
+@interface NMGraphRecording : NSObject
+@property(nonatomic, strong) NMV2CommandBuffer *recording;
+@end
+@implementation NMGraphRecording
+- (BOOL)respondsToSelector:(SEL)sel {
+    return [super respondsToSelector:sel] || [_recording respondsToSelector:sel];
+}
+- (BOOL)conformsToProtocol:(Protocol *)proto {
+    return [super conformsToProtocol:proto] || [_recording conformsToProtocol:proto];
+}
+- (id)forwardingTargetForSelector:(SEL)sel {
+    return [_recording respondsToSelector:sel] ? _recording : [super forwardingTargetForSelector:sel];
+}
+- (void)commitAndContinue {
+    if (_recording->_activeEncoderTotalAtomic.load(std::memory_order_acquire) ||
+        ![_recording _sealCurrentBatchSegment])
+        nm_v2_mtl4_report_cb_error(_recording, NM_V2_ERR_BACKEND, @"Cannot split MPSGraph recording");
+}
+@end
+
 static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL4MLDispatch &&d, id<MTLHeap> heap) {
     if (!cb4 || cb4->_ended || !cb4->_underlyingCB) return;
     auto cb = cb4->_underlyingCB;
-    if (d.pso.device != cb4->_device || !nm_v2_mtl4_valid_bindings(d)) {
+    if (!d.pso || d.pso.device != cb4->_device || !nm_v2_mtl4_valid_bindings(d)) {
         nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid ML pipeline or table");
         return;
     }
@@ -3518,12 +3562,29 @@ static void nm_v2_mtl4_cb_append_ml_dispatch(NMV2MTL4CommandBuffer *cb4, NMV2MTL
             return;
         }
     }
+    if (heap && (![heap isKindOfClass:NMV2Heap.class] || heap.device != cb4->_device ||
+                 heap.type != MTLHeapTypeAutomatic || heap.size < d.pso.intermediatesHeapSize)) {
+        nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid ML intermediates heap");
+        return;
+    }
+    if (d.pso->_graph) {
+        auto adapter = [NMGraphRecording new];
+        adapter.recording = (NMV2CommandBuffer *)cb;
+        MPSGraphTensorData *input = [[NSClassFromString(@"MPSGraphTensorData") alloc] initWithMTLTensor:d.tensors[0]];
+        MPSGraphTensorData *output = [[NSClassFromString(@"MPSGraphTensorData") alloc] initWithMTLTensor:d.tensors[1]];
+        MPSCommandBuffer *commands = [NSClassFromString(@"MPSCommandBuffer") commandBufferWithCommandBuffer:(id<MTLCommandBuffer>)adapter];
+        // Graph tensor data aliases the original strided buffers. Keep the
+        // views alive through completion, including split command segments.
+        nm_v2_cb_retain_fast(adapter.recording, d.pso);
+        nm_v2_cb_retain_fast(adapter.recording, d.tensors[0]);
+        nm_v2_cb_retain_fast(adapter.recording, d.tensors[1]);
+        if (!input || !output || !commands ||
+            ![d.pso->_graph encodeToCommandBuffer:commands inputsArray:@[input]
+                                      resultsArray:@[output] executionDescriptor:nil].count)
+            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_BACKEND, @"MPSGraph encoding failed");
+        return;
+    }
     if (heap) {
-        if (![heap isKindOfClass:[NMV2Heap class]] || heap.device != cb4->_device ||
-            heap.type != MTLHeapTypeAutomatic || !heap.size) {
-            nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Invalid or foreign ML intermediates heap");
-            return;
-        }
         d.scratch = (NMV2Buffer *)[heap newBufferWithLength:d.pso.intermediatesHeapSize options:heap.resourceOptions];
         if (!d.scratch || !d.scratch->_res.cpu_ptr) {
             nm_v2_mtl4_report_cb_error(cb, NM_V2_ERR_INVALID_ARG, @"Insufficient or unavailable ML intermediates heap");
@@ -4952,7 +5013,10 @@ static id<MTLRenderPipelineState> nm_build_mesh(id<MTLDevice> _device, MTL4MeshR
 #endif
 
 static id<MTLRenderPipelineState> nm_classic_mesh(id<MTLDevice> device, MTLMeshRenderPipelineDescriptor *d, NSError **error) {
-#if NM_V2_HAS_AIR_COMPILER
+#if !NM_V2_HAS_AIR_COMPILER
+    (void)device;
+    (void)d;
+#else
     if ([d.meshFunction isKindOfClass:NMV2Function.class] && d.meshFunction.device==device &&
         d.meshFunction.functionType==MTLFunctionTypeMesh && d.fragmentFunction.device==device &&
         d.fragmentFunction.functionType==MTLFunctionTypeFragment && (!d.objectFunction ||
@@ -4979,6 +5043,18 @@ static id<MTLRenderPipelineState> nm_classic_mesh(id<MTLDevice> device, MTLMeshR
 }
 static id<MTLRenderPipelineState> nm_build_tile(id<MTLDevice> _device, MTL4TileRenderPipelineDescriptor *tile,
         id<MTLFunction> fn, NSError **error) {
+#if NM_V2_HAS_AIR_COMPILER
+        // Tile pipelines can also use a fragment function. Give the
+        // compute variant its own compilation and cache identity.
+        if (fn.functionType == MTLFunctionTypeFragment && fn.device == _device &&
+            [fn isKindOfClass:NMV2Function.class]) {
+            auto copy = nm_v2_clone_function_for_compile((NMV2Function *)fn);
+            copy->_functionType = MTLFunctionTypeKernel;
+            copy->_fragmentTile = YES;
+            copy->_hasAirCacheKey = NO;
+            fn = copy;
+        }
+#endif
         if (fn.functionType!=MTLFunctionTypeKernel || fn.device!=_device) {
             if (error) *error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"Expected a tile kernel from this device");
             return nil;
@@ -4996,9 +5072,12 @@ static id<MTLRenderPipelineState> nm_build_tile(id<MTLDevice> _device, MTL4TileR
             if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Cannot inspect tile layout");
             return nil;
         }
-        if (implicit) {
-            if (tile.colorAttachments[0].pixelFormat!=MTLPixelFormatRGBA8Unorm) {
-                if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Expected RGBA8 color(0)");
+        state->_fragmentTile = tileFn->_fragmentTile;
+        if (implicit || state->_fragmentTile) {
+            const auto format = tile.colorAttachments[0].pixelFormat;
+            if (format != MTLPixelFormatRGBA8Unorm && format != MTLPixelFormatBGRA8Unorm &&
+                format != MTLPixelFormatRGBA16Float) {
+                if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported implicit tile color(0) format");
                 return nil;
             }
             state->_implicitColor=tile.colorAttachments[0].pixelFormat;
@@ -5808,6 +5887,11 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj) {
     if (![fenceObj isKindOfClass:[NMV2Fence class]]) return 0u;
     return ((NMV2Fence *)fenceObj)->_lastSignalStages.load(std::memory_order_acquire);
+}
+
+extern "C" uint32_t nm_v2_test_mtl4_dispatch_count(id cb4) {
+    auto cb = (NMV2CommandBuffer *)((NMV2MTL4CommandBuffer *)cb4)->_underlyingCB;
+    return cb->_diagDispatchCount;
 }
 
 extern "C" uint32_t nm_v2_test_mtl4_op_count(id cb4) {

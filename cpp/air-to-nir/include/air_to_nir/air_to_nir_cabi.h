@@ -60,6 +60,7 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    NM_AIR_FLAG_FRAGMENT_TILE = 1u << 12, /* Single-sample position-only tile fragment */
     NM_AIR_FLAG_PLACEMENT = 1u << 11, /* Guard sparse resource accesses */
     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
 };

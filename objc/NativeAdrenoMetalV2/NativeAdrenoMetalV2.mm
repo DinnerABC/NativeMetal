@@ -13585,6 +13585,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     NSString *_name;
     NSString *_specializedName;
     MTLFunctionType _functionType;
+    BOOL _fragmentTile;
     MTLFunctionOptions _options;
     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
     id _appleFunction; // Retained Apple _MTLFunctionInternal when bridged from GLCoreIR SPI
@@ -23925,6 +23926,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const uint32_t chipId = nm_v2_state_chip_id(st);
         const BOOL isFrag = (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1);
         req.flags = nm_v2_air_compile_flags(chipId, fn->_device, isFrag, rasterSampleCount);
+        if (fn->_fragmentTile) req.flags |= NM_AIR_FLAG_FRAGMENT_TILE;
         if (hasLocalOverride) {
             req.local_size_override[0] = localSizeOverride[0];
             req.local_size_override[1] = localSizeOverride[1];
@@ -26534,6 +26536,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
+    fn->_fragmentTile = src->_fragmentTile;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
     fn->_dependentLibraries = src->_dependentLibraries;
@@ -53564,6 +53567,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
+    fn->_fragmentTile = src->_fragmentTile;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
     fn->_dependentLibraries = src->_dependentLibraries;

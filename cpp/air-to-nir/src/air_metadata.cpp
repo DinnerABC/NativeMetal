@@ -640,7 +640,12 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
             // away. Never claim their user texture slot as color zero.
             unsigned blocks=0;
             for (const auto &arg:ep.inputs) {
-                if (arg.kind==AirArgKind::Texture) ep.implicit_color=false;
+                // The attachment occupies slot zero only. A shader may
+                // sample other textures and declare an unused texture(0).
+                if (arg.kind == AirArgKind::Texture && !arg.unused &&
+                    (!arg.has_location_index || arg.location_index == 0 ||
+                     arg.location_index_global_val_id != UINT32_MAX))
+                    ep.implicit_color = false;
                 if (arg.kind==AirArgKind::Imageblock) ++blocks;
             }
             if (blocks!=1) ep.implicit_color=false;

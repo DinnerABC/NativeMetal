@@ -616,7 +616,7 @@ const char *nm_air_compiler_revision(void) {
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
         // v136 includes a layer count header for guarded dynamic rate decoding.
-        std::string tag = "air-to-nir-v142-uniform-direct-mpp-ij-vote64-primitive-vft1-icb2-occ1-nulltex-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v143-tgslot-copy-tile-uniform-direct-mpp-ij-vote64-primitive-vft1-icb2-occ1-nulltex-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         const char *leafOpt=std::getenv("NM_A740_HW_LEAF");
@@ -2582,6 +2582,29 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             out_shader->error_detail_utf8 = dup_string("unsupported AIR shader stage for direct pipeline compilation: " + entry->func_name);
             return NM_AIR_ERR_UNSUPPORTED_STAGE;
         }
+    }
+
+    nm::air::AirEntryPointMeta tile_entry;
+    if (req->flags & NM_AIR_FLAG_FRAGMENT_TILE) {
+        using namespace nm::air;
+        if (!lopts.bindless || entry->stage != AirStage::Fragment || entry->outputs.size() != 1)
+            return NM_AIR_ERR_UNSUPPORTED_STAGE;
+        const auto &out = entry->outputs.front();
+        if (out.kind != AirOutputKind::RenderTarget || out.rt_index || out.rt_color_idx ||
+            out.rt_index_global_val_id != UINT32_MAX || out.rt_color_idx_global_val_id != UINT32_MAX ||
+            out.fc_pred_global_val_id != UINT32_MAX ||
+            (out.type_name != "half4" && out.type_name != "float4"))
+            return NM_AIR_ERR_UNSUPPORTED_STAGE;
+        for (const auto &arg : entry->inputs) {
+            if (arg.unused || arg.kind == AirArgKind::Position || arg.kind == AirArgKind::Sampler) continue;
+            if (arg.kind != AirArgKind::Texture || !arg.location_index ||
+                arg.location_index_global_val_id != UINT32_MAX || (arg.access & NM_AIR_ACCESS_WRITE))
+                return NM_AIR_ERR_UNSUPPORTED_STAGE;
+        }
+        tile_entry = *entry;
+        tile_entry.stage = AirStage::Compute;
+        tile_entry.fragment_tile = true;
+        entry = &tile_entry;
     }
 
     // Resolve unresolved non-intrinsic external / *.MTL_VISIBLE_FN_REF declarations against the other

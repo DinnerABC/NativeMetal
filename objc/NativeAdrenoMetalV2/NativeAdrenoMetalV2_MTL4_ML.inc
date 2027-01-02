@@ -6,6 +6,7 @@
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
 
 #include <dlfcn.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <math.h>
 #include <atomic>
 #include <vector>
@@ -86,6 +87,7 @@ enum NMV2MLOpKind : uint32_t {
     NM_V2_ML_OP_NEG,
     NM_V2_ML_OP_SQUARE,
     NM_V2_ML_OP_EXP,
+    NM_V2_ML_OP_GRAPH,
     NM_V2_ML_OP_COUNT,
 };
 
@@ -657,6 +659,78 @@ struct NMV2MLBindingSpec {
     BOOL isOutput = NO;
     MTLTensorDataType dataType = MTLTensorDataTypeFloat32;
     NSUInteger rank = 2u;
+    NSInteger shape[4] = {-1, -1, -1, -1};
+};
+
+// Serialized graphs describe their ABI in reflection.fb. The MLIR string
+// table is not a program: an internal convolution need not have a second
+// input binding. Read only the single-entry, single-input/output schema
+// supported here. Offsets are relative, including signed vtable offsets.
+struct NMGraphReflection {
+    const uint8_t *data;
+    size_t size;
+    uint32_t word(size_t at, unsigned width = 4) const {
+        uint32_t value = 0;
+        if (at && at <= size && width <= size - at) memcpy(&value, data + at, width);
+        return value;
+    }
+    size_t field(size_t table, unsigned index) const {
+        const int32_t delta = (int32_t)word(table);
+        const size_t vt = table - (int64_t)delta;
+        if (!delta || word(vt, 2) < 6 + index * 2) return 0;
+        const unsigned off = word(vt + 4 + index * 2, 2);
+        return off && off + 4 <= word(vt + 2, 2) ? table + off : 0;
+    }
+    size_t ref(size_t at) const {
+        const unsigned off = word(at);
+        return off && at < size && off < size - at ? at + off : 0;
+    }
+    size_t single(size_t table, unsigned index) const {
+        const size_t vec = ref(field(table, index));
+        return word(vec) == 1 ? ref(vec + 4) : 0;
+    }
+    std::string name(size_t table, unsigned index) const {
+        const size_t str = ref(field(table, index));
+        const unsigned n = word(str);
+        if (!n || n > 256 || str + 4 + n >= size || data[str+4+n]) return {};
+        return std::string((const char *)data + str + 4, n);
+    }
+    bool parse(std::vector<NMV2MLBindingSpec> &specs) const {
+        if (size < 16 || size > UINT32_MAX) return false;
+        uint32_t root;
+        memcpy(&root, data, 4);
+        if (word(field(root, 0)) != 1 || name(root, 1) != "mpsgraph") return false;
+        const auto fn = single(root, 2);
+        if (name(fn, 0) != "main") return false;
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto arg = single(fn, i + 1);
+            auto label = name(arg, 0);
+            const auto rank = word(field(arg, 3));
+            const auto type = word(field(arg, 4));
+            MTLTensorDataType dt;
+            switch (type) {
+                case MPSDataTypeUInt8: dt = MTLTensorDataTypeUInt8; break;
+                case MPSDataTypeInt8: dt = MTLTensorDataTypeInt8; break;
+                case MPSDataTypeFloat16: dt = MTLTensorDataTypeFloat16; break;
+                case MPSDataTypeFloat32: dt = MTLTensorDataTypeFloat32; break;
+                default: return false;
+            }
+            if (label.empty() || (rank != 4 && !(i && rank == UINT32_MAX))) return false;
+            NMV2MLBindingSpec spec{label, i, (BOOL)i, dt, 4u};
+            const size_t dims = ref(field(arg, 1));
+            if (rank == 4) {
+                if (word(dims) != rank) return false;
+                for (unsigned axis = 0; axis < rank; ++axis) {
+                    int32_t extent = (int32_t)word(dims + 4 + 4 * axis);
+                    if (extent < -1 || !extent) return false;
+                    // MPSGraph shapes are outermost-first.
+                    spec.shape[rank - axis - 1] = extent;
+                }
+            }
+            specs.push_back(std::move(spec));
+        }
+        return true;
+    }
 };
 
 @interface NMV2MLLibrary : NMV2Object <MTLLibrary> {
@@ -664,6 +738,7 @@ struct NMV2MLBindingSpec {
     __weak id<MTLDevice> _device;
     NSString *_label;
     NSString *_entryName;
+    NSURL *_graphURL;
     NMV2MLOpKind _opKind;
     std::vector<NMV2MLOpKind> _postOps;
     std::vector<NMV2MLBindingSpec> _bindingSpecs;
@@ -690,7 +765,7 @@ struct NMV2MLBindingSpec {
     NSMutableArray<id<MTLBinding>> *bindings = [NSMutableArray arrayWithCapacity:_bindingSpecs.size()];
     for (const auto &sp : _bindingSpecs) {
         NSInteger dynDims[MTL_TENSOR_MAX_RANK];
-        for (NSUInteger i = 0u; i < sp.rank && i < MTL_TENSOR_MAX_RANK; ++i) dynDims[i] = -1;
+        for (NSUInteger i = 0u; i < sp.rank && i < MTL_TENSOR_MAX_RANK; ++i) dynDims[i] = sp.shape[i];
         MTLTensorExtents *ext = [[MTLTensorExtents alloc] initWithRank:sp.rank values:dynDims];
         NSString *bName = [NSString stringWithUTF8String:sp.name.c_str()];
         MTLBindingAccess acc = sp.isOutput ? MTLBindingAccessWriteOnly : MTLBindingAccessReadOnly;
@@ -786,6 +861,21 @@ static id<MTLLibrary> nm_v2_mtl4_new_ml_library_from_package(id<MTLDevice> devic
           isEqual:[url.URLByResolvingSymlinksInPath.path stringByAppendingPathComponent:mpsPkgName]]) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Unexpected ML package model location");
         return nil;
+    }
+    NSURL *reflectionURL = [mpsDir URLByAppendingPathComponent:@"reflection.fb"];
+    NSData *reflection = [NSData dataWithContentsOfURL:reflectionURL];
+    if (reflection && [fm fileExistsAtPath:modelURL.path] &&
+        [reflectionURL.URLByResolvingSymlinksInPath.path.stringByDeletingLastPathComponent
+            isEqual:mpsDir.URLByResolvingSymlinksInPath.path]) {
+        NMGraphReflection view{(const uint8_t *)reflection.bytes, reflection.length};
+        std::vector<NMV2MLBindingSpec> specs;
+        if (view.parse(specs)) {
+            auto lib = [[NMV2MLLibrary alloc] initWithDevice:device entryName:@"main"
+                                                     opKind:NM_V2_ML_OP_GRAPH specs:std::move(specs)];
+            lib->_graphURL = mpsDir;
+            lib.label = url.lastPathComponent;
+            return lib;
+        }
     }
     NSData *modelData = [NSData dataWithContentsOfURL:modelURL];
     if (!modelData || modelData.length == 0u) {
@@ -956,6 +1046,7 @@ struct NMV2MLConcreteBinding {
     std::vector<NMV2MLOpKind> _postOps;
     std::vector<NMV2MLConcreteBinding> _bindings;
     __strong NMV2MTL4MLPipelineReflection *_reflection;
+    MPSGraphExecutable *_graph;
     NSUInteger _intermediatesHeapSize;
 }
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
@@ -974,7 +1065,7 @@ struct NMV2MLConcreteBinding {
         return nil;
     }
     MTL4LibraryFunctionDescriptor *lfd = (MTL4LibraryFunctionDescriptor *)descriptor.machineLearningFunctionDescriptor;
-    if (![lfd.library isKindOfClass:[NMV2MLLibrary class]]) {
+    if (![lfd.library isKindOfClass:[NMV2MLLibrary class]] || lfd.library.device != device) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
         return nil;
     }
@@ -1005,6 +1096,10 @@ struct NMV2MLConcreteBinding {
             }
             for (NSUInteger i = 0u; i < sp.rank; ++i) {
                 cb.dims[i] = [ext extentAtDimensionIndex:i];
+                if (sp.shape[i] > 0 && sp.shape[i] != cb.dims[i]) {
+                    if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"ML input conflicts with package shape");
+                    return nil;
+                }
                 if (cb.dims[i] <= 0 || cb.dims[i] > UINT32_MAX) {
                     if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"ML input tensor dimensions must be static and > 0");
                     return nil;
@@ -1019,7 +1114,22 @@ struct NMV2MLConcreteBinding {
     }
 
     // Infer output shapes (Metal tensor extents are innermost-first: [cols, rows])
-    if (_opKind == NM_V2_ML_OP_CHAIN) {
+    if (_opKind == NM_V2_ML_OP_GRAPH) {
+        static void *framework = dlopen("/System/Library/Frameworks/MetalPerformanceShadersGraph.framework/MetalPerformanceShadersGraph", RTLD_LAZY | RTLD_LOCAL);
+        if (framework) {
+            _graph = [[NSClassFromString(@"MPSGraphExecutable") alloc]
+                initWithMPSGraphPackageAtURL:mlLib->_graphURL compilationDescriptor:nil];
+        }
+        if (!_graph) {
+            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Cannot load MPSGraph executable");
+            return nil;
+        }
+        // The package owns intermediate storage. Output extents are
+        // resolved by the executable from the bound output tensor.
+        for (NSUInteger i = 0; i < _bindings.back().rank; ++i)
+            _bindings.back().dims[i] = mlLib->_bindingSpecs.back().shape[i];
+        _intermediatesHeapSize = 0;
+    } else if (_opKind == NM_V2_ML_OP_CHAIN) {
         const auto &first = _bindings.front();
         for (auto &b : _bindings) {
             if (!b.isOutput && (b.dims[0] != first.dims[0] || b.dims[1] != first.dims[1])) {
@@ -1165,6 +1275,13 @@ static bool nm_v2_mtl4_valid_bindings(const NMV2MTL4MLDispatch &d) {
         auto *t = d.tensors[i];
         if (!t || !t->_backingBuffer || !t->_elemSize || t->_dataType != spec.dataType ||
             t->_rank != spec.rank || (spec.rank != 2 && spec.rank != 4)) return false;
+        if (d.pso->_graph) {
+            if (!(t->_usage & MTLTensorUsageMachineLearning)) return false;
+            for (unsigned axis = 0; axis < spec.rank; ++axis)
+                if (spec.dims[axis] > 0 && t->_dims[axis] != spec.dims[axis]) return false;
+            if (i && t->_backingBuffer == d.tensors[0]->_backingBuffer) return false;
+            continue;
+        }
         NSUInteger elements = 1, bytes;
         for (unsigned axis = 0; axis < spec.rank; ++axis) {
             if (!spec.dims[axis] || t->_dims[axis] != spec.dims[axis] ||
@@ -2432,7 +2549,7 @@ static bool nm_v2_mtl4_try_gpu_matmul(id<MTLDevice> dev, id<MTLCommandBuffer> uc
 @interface NMV2MTL4MachineLearningCommandEncoder : NMV2Object <MTL4MachineLearningCommandEncoder> {
 @public
     __weak id<MTLDevice> _device;
-    __unsafe_unretained NMV2MTL4CommandBuffer *_cb4;
+    __strong NMV2MTL4CommandBuffer *_cb4;
     __strong NMV2MTL4MachineLearningPipelineState *_pso;
     __strong NMV2MTL4ArgumentTable *_argTable;
     NSString *_label;
@@ -2494,7 +2611,11 @@ static void nm_v2_ml_sync(NMV2MTL4CommandBuffer *cb4, id<MTLFence> fence, BOOL u
 }
 
 - (void)dispatchNetworkWithIntermediatesHeap:(id<MTLHeap>)heap {
-    if (_ended || !_cb4 || !_pso || !_argTable) return;
+    if (_ended || !_cb4) return;
+    if (!_pso || !_argTable) {
+        nm_v2_mtl4_cb_append_ml_dispatch(_cb4, NMV2MTL4MLDispatch{}, heap);
+        return;
+    }
     NMV2MTL4MLDispatch d;
     d.pso = _pso;
     const size_t n = _pso->_bindings.size();

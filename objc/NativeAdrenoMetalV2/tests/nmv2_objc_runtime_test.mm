@@ -10966,6 +10966,164 @@ static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastp
 
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
 extern "C" int64_t nm_v2_test_mtl4_cb_error_code(id cb4Obj);
+#import <MetalFX/MetalFX.h>
+extern "C" uint32_t nm_v2_test_mtl4_dispatch_count(id);
+static void test_metal4_m89_fx(id<MTLDevice> dev) {
+    if (!getenv("NM_TEST_SYSTEM_FX")) return;
+    auto bundle = [NSBundle bundleWithPath:@"/System/Library/Frameworks/MetalFX.framework"];
+    assert([bundle load]);
+    auto compiler = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
+    assert(compiler);
+    MTLFXTemporalScalerDescriptor *desc = [NSClassFromString(@"MTLFXTemporalScalerDescriptor") new];
+    const NSUInteger w = 1920, h = 1080;
+    desc.inputWidth = w;
+    desc.inputHeight = h;
+    desc.outputWidth = 2 * w;
+    desc.outputHeight = 2 * h;
+    desc.colorTextureFormat = desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    desc.depthTextureFormat = MTLPixelFormatDepth32Float;
+    desc.motionTextureFormat = MTLPixelFormatRG16Float;
+    auto scaler = [desc newTemporalScalerWithDevice:dev compiler:compiler];
+    assert(scaler);
+    auto texture = [&](MTLPixelFormat format, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
+        auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = usage;
+        auto tex = [dev newTextureWithDescriptor:td];
+        assert(tex);
+        return tex;
+    };
+    auto encode = [&](auto effect, const char *name) {
+        auto cb = [dev newCommandBuffer];
+        auto allocator = [dev newCommandAllocator];
+        [cb beginCommandBufferWithAllocator:allocator];
+        [effect encodeToCommandBuffer:cb];
+        [cb endCommandBuffer];
+        auto count = nm_v2_test_mtl4_dispatch_count(cb);
+        fprintf(stderr, "%s dispatches=%u error=%lld\n", name, count, nm_v2_test_mtl4_cb_error_code(cb));
+        assert(!nm_v2_test_mtl4_cb_error_code(cb) && count);
+        return count;
+    };
+    MTLFXFrameInterpolatorDescriptor *fi = [NSClassFromString(@"MTLFXFrameInterpolatorDescriptor") new];
+    fi.inputWidth = fi.outputWidth = w;
+    fi.inputHeight = fi.outputHeight = h;
+    fi.colorTextureFormat = fi.outputTextureFormat = desc.colorTextureFormat;
+    fi.motionTextureFormat = desc.motionTextureFormat;
+    fi.depthTextureFormat = desc.depthTextureFormat;
+    auto frame = [fi newFrameInterpolatorWithDevice:dev compiler:compiler];
+    assert(frame);
+    frame.colorTexture = texture(fi.colorTextureFormat, w, h, frame.colorTextureUsage);
+    frame.motionTexture = texture(fi.motionTextureFormat, w, h, frame.motionTextureUsage);
+    frame.depthTexture = texture(fi.depthTextureFormat, w, h, frame.depthTextureUsage | MTLTextureUsageRenderTarget);
+    frame.outputTexture = texture(fi.outputTextureFormat, w, h, frame.outputTextureUsage);
+    frame.nearPlane = 0.1f;
+    frame.farPlane = 100;
+    frame.fieldOfView = 1;
+    frame.aspectRatio = float(w) / h;
+    frame.deltaTime = 1.f/60;
+    frame.motionVectorScaleX = w;
+    frame.motionVectorScaleY = h;
+    frame.shouldResetHistory = YES;
+    const auto resetCount = encode(frame, "interpolation reset");
+    frame.shouldResetHistory = NO;
+    const auto historyCount = encode(frame, "interpolation history");
+    assert(historyCount > resetCount);
+    MTLFXTemporalDenoisedScalerDescriptor *dd = [NSClassFromString(@"MTLFXTemporalDenoisedScalerDescriptor") new];
+    dd.inputWidth = desc.inputWidth;
+    dd.inputHeight = desc.inputHeight;
+    dd.outputWidth = desc.outputWidth;
+    dd.outputHeight = desc.outputHeight;
+    dd.colorTextureFormat = dd.outputTextureFormat = dd.diffuseAlbedoTextureFormat =
+        dd.specularAlbedoTextureFormat = dd.normalTextureFormat = MTLPixelFormatRGBA16Float;
+    dd.motionTextureFormat = desc.motionTextureFormat;
+    dd.depthTextureFormat = desc.depthTextureFormat;
+    dd.roughnessTextureFormat = dd.specularHitDistanceTextureFormat = MTLPixelFormatR16Float;
+    auto denoise = [dd newTemporalDenoisedScalerWithDevice:dev compiler:compiler];
+    assert(denoise);
+    puts("PASS: system MetalFX temporal and denoised creation, frame interpolation encoding");
+    // Stitch specialization uses the system MTLCompilerService.
+    const char *graph = getenv("NM_TEST_SYSTEM_FX_GRAPH");
+    if (!graph) return;
+    if (strcmp(graph, "temporal") != 0) {
+        denoise.colorTexture = texture(dd.colorTextureFormat, w, h, denoise.colorTextureUsage);
+        denoise.motionTexture = texture(dd.motionTextureFormat, w, h, denoise.motionTextureUsage);
+        denoise.depthTexture = texture(dd.depthTextureFormat, w, h, denoise.depthTextureUsage | MTLTextureUsageRenderTarget);
+        denoise.outputTexture = texture(dd.outputTextureFormat, 2 * w, 2 * h, denoise.outputTextureUsage);
+        denoise.diffuseAlbedoTexture = texture(dd.diffuseAlbedoTextureFormat, w, h, denoise.diffuseAlbedoTextureUsage);
+        denoise.specularAlbedoTexture = texture(dd.specularAlbedoTextureFormat, w, h, denoise.specularAlbedoTextureUsage);
+        denoise.normalTexture = texture(dd.normalTextureFormat, w, h, denoise.normalTextureUsage);
+        denoise.roughnessTexture = texture(dd.roughnessTextureFormat, w, h, denoise.roughnessTextureUsage);
+        denoise.specularHitDistanceTexture = texture(dd.specularHitDistanceTextureFormat, w, h, denoise.specularHitDistanceTextureUsage);
+        denoise.motionVectorScaleX = w;
+        denoise.motionVectorScaleY = h;
+        denoise.worldToViewMatrix = denoise.viewToClipMatrix = matrix_identity_float4x4;
+        denoise.shouldResetHistory = YES;
+        encode(denoise, "denoise reset");
+        denoise.shouldResetHistory = NO;
+        encode(denoise, "denoise history");
+        if (!strcmp(graph, "denoise")) return;
+    }
+    scaler.colorTexture = texture(desc.colorTextureFormat, w, h, scaler.colorTextureUsage);
+    scaler.motionTexture = texture(desc.motionTextureFormat, w, h, scaler.motionTextureUsage);
+    scaler.depthTexture = texture(desc.depthTextureFormat, w, h, scaler.depthTextureUsage | MTLTextureUsageRenderTarget);
+    scaler.outputTexture = texture(desc.outputTextureFormat, 2 * w, 2 * h, scaler.outputTextureUsage);
+    scaler.motionVectorScaleX = w;
+    scaler.motionVectorScaleY = h;
+    scaler.reset = YES;
+    encode(scaler, "temporal");
+    scaler.reset = NO;
+    encode(scaler, "temporal history");
+
+}
+
+static void test_metal4_m89_selectors(id<MTLDevice> dev) {
+    unsigned missing = 0;
+    auto check = [&](const char *name, Protocol *proto) {
+        Class cls = objc_getClass(name);
+        missing += count_missing_protocol_selectors(cls, nil, proto, YES, protocol_getName(proto));
+        if (protocol_conformsToProtocol(proto, @protocol(MTL4CommandEncoder)))
+            missing += count_missing_protocol_selectors(cls, nil, @protocol(MTL4CommandEncoder), YES, name);
+    };
+    check("NMV2MTL4CommandAllocator", @protocol(MTL4CommandAllocator));
+    check("NMV2MTL4CommandQueue", @protocol(MTL4CommandQueue));
+    check("NMV2MTL4CommandBuffer", @protocol(MTL4CommandBuffer));
+    check("NMV2MTL4ComputeCommandEncoder", @protocol(MTL4ComputeCommandEncoder));
+    check("NMV2MTL4RenderCommandEncoder", @protocol(MTL4RenderCommandEncoder));
+    check("NMV2MTL4Archive", @protocol(MTL4Archive));
+    check("NMV2MTL4PipelineDataSetSerializer", @protocol(MTL4PipelineDataSetSerializer));
+    check("NMV2MTL4Compiler", @protocol(MTL4Compiler));
+    check("NMV2MTL4CompilerTask", @protocol(MTL4CompilerTask));
+    check("NMV2MTL4ArgumentTable", @protocol(MTL4ArgumentTable));
+    check("NMV2MTL4MachineLearningCommandEncoder", @protocol(MTL4MachineLearningCommandEncoder));
+    check("NMV2MTL4MachineLearningPipelineState", @protocol(MTL4MachineLearningPipelineState));
+    check("NMV2MTL4BinaryFunction", @protocol(MTL4BinaryFunction));
+    check("NMV2MTL4CounterHeap", @protocol(MTL4CounterHeap));
+    check("NMV2MTL4CommitFeedback", @protocol(MTL4CommitFeedback));
+    check("NMV2Tensor", @protocol(MTLTensor));
+    assert(!missing);
+    assert([dev minimumTextureBufferAlignmentForPixelFormat:MTLPixelFormatR32Uint] == 128);
+    auto cb = [dev newCommandBuffer];
+    auto alloc = [dev newCommandAllocator];
+    [cb beginCommandBufferWithAllocator:alloc];
+    auto ml = [cb machineLearningCommandEncoder];
+    [ml dispatchNetworkWithIntermediatesHeap:(id)[NSObject new]];
+    [ml endEncoding];
+    [cb endCommandBuffer];
+    assert(nm_v2_test_mtl4_cb_error_code(cb) == NM_V2_ERR_INVALID_ARG);
+    [cb beginCommandBufferWithAllocator:alloc];
+    auto compute = [cb computeCommandEncoder];
+    [compute setThreadgroupMemoryLength:16 atIndex:NSUIntegerMax];
+    [compute endEncoding];
+    [cb endCommandBuffer];
+    assert(nm_v2_test_mtl4_cb_error_code(cb) == NM_V2_ERR_INVALID_ARG);
+    auto oversized = [MTLTensorDescriptor new];
+    NSInteger dims[] = {65536, 65536};
+    oversized.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dims];
+    oversized.dataType = MTLTensorDataTypeUInt8;
+    assert([dev tensorSizeAndAlignWithDescriptor:oversized].size == 0);
+    puts("PASS: Metal 4 frontend, ML, tensor selectors and texture buffer alignment");
+}
+
 static void test_metal4_arena_rotation(id<MTLDevice> dev) {
     auto ring = @[[dev newCommandAllocator], [dev newCommandAllocator], [dev newCommandAllocator]];
     uint64_t peak = 0;
@@ -11452,7 +11610,9 @@ static void test_metal4_compute_and_counter_fences(id<MTLDevice> dev) {
               visibilityOptions:MTL4VisibilityOptionDevice];
     [ml updateFence:fML afterEncoderStages:MTLStageMachineLearning];
     [ml endEncoding];
-    assert(nm_v2_test_mtl4_fence_last_signal_stages(fML) == nm_v2_test_mtl4_fence_last_signal_stages(fBlit));
+    assert(nm_v2_test_mtl4_fence_last_signal_stages(fML) ==
+           (nm_v2_test_mtl4_fence_last_signal_stages(fBlit) |
+            nm_v2_test_mtl4_fence_last_signal_stages(fCompute)));
     id<MTLFence> unused = [dev newFence];
     [ml updateFence:unused afterEncoderStages:MTLStageMachineLearning];
     assert(nm_v2_test_mtl4_fence_last_signal_stages(unused) == 0u);
@@ -15710,6 +15870,8 @@ int main() {
         NMV2_RUN_TEST(test_p2_01_new_function_with_name_arc_ownership, dev);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+        NMV2_RUN_TEST(test_metal4_m89_selectors, dev);
+        NMV2_RUN_TEST(test_metal4_m89_fx, dev);
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_q1_timeout, dev);
         NMV2_RUN_TEST(test_metal4_q1_rid, dev);
