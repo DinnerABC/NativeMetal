@@ -46753,6 +46753,12 @@ static inline Class nm_v2_device_superclass(void) {
 #include "IOQueue.inc"
 static id<MTLRenderPipelineState> nm_classic_mesh(id<MTLDevice>, MTLMeshRenderPipelineDescriptor *, NSError **);
 static id<MTLRenderPipelineState> nm_classic_tile(id<MTLDevice>, MTLTileRenderPipelineDescriptor *, NSError **);
+// Metal exposes name publicly but only supplies this initializer at runtime.
+// A typed init-family send preserves ARC's consumed receiver / retained result.
+@interface MTLArchitecture (NMV2ArchitectureInit)
+- (instancetype)initWithCPUType:(int)type cpuSubtype:(int)subtype;
+@end
+
 @implementation NMV2DeviceMethods
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d
     options:(MTLPipelineOption)o reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)error {
@@ -47459,6 +47465,16 @@ static NSUInteger nm_q2_texture_count(bool owners);
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+- (MTLArchitecture *)architecture {
+    static MTLArchitecture *sArch = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // Match the Apple7 compatibility profile (applegpu_g13g).
+        if ([MTLArchitecture instancesRespondToSelector:@selector(initWithCPUType:cpuSubtype:)])
+            sArch = [[MTLArchitecture alloc] initWithCPUType:0x01000013 cpuSubtype:0x132];
+    });
+    return sArch;
+}
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
 #if TARGET_OS_OSX
     // M88 experimental client profile. Route the family queries to the real

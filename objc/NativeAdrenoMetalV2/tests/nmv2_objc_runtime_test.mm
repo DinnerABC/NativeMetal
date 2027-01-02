@@ -429,6 +429,18 @@ static void test_protocol_selector_coverage(id<MTLDevice> dev) {
            sizeof(pairs) / sizeof(pairs[0]));
 }
 
+static void test_device_architecture(id<MTLDevice> dev) {
+    if (@available(macOS 14.0, *)) {
+        MTLArchitecture *arch = dev.architecture;
+        if (![arch isKindOfClass:MTLArchitecture.class] ||
+            ![arch.name isEqualToString:@"applegpu_g13g"] || arch != dev.architecture) {
+            fprintf(stderr, "FAIL: missing, unstable or unexpected MTLArchitecture\n");
+            std::abort();
+        }
+        printf("PASS: stable MTLArchitecture applegpu_g13g\n");
+    }
+}
+
 // Capability getters that `_MTLDevice` / `_MTLDeviceFeatureQueries` answer from a generic feature profile
 // must report what this driver actually does, and the macOS 27 queries clients call unconditionally must
 // return usable values.
@@ -16154,6 +16166,7 @@ int main() {
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
+        NMV2_RUN_TEST(test_device_architecture, dev);
         NMV2_RUN_TEST(test_device_capability_answers, dev);
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);

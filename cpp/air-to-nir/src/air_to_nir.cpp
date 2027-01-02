@@ -8456,6 +8456,25 @@ private:
         if (name=="air.reset_render_command")
             return lower_render_command(args,RenderCmdOp::Reset);
 
+        // AGX3 scalar element-mask loads used by the quantized edge loader.
+        // A disabled element must not dereference an out-of-bounds address.
+        if (starts_with(name,"llvm.agx3.load.with.emask.global.v1i") && args.size()==4 &&
+            args[0].is_ptr && args[1].ssa && args[2].ssa && args[3].ssa && inst.type_id<cur_mod_->types.size()) {
+            const auto &vec=cur_mod_->types[inst.type_id];
+            uint64_t count=0, bytes=0;
+            if (vec.kind!=TypeKind::Vector || vec.count!=1 ||
+                !eval_const_u64(args[2].ssa,count) || count!=1 ||
+                !eval_const_u64(args[3].ssa,bytes) || (bytes!=1 && bytes!=2 && bytes!=4) ||
+                cur_mod_->type_size_bytes(vec.elem_type)!=bytes)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,name);
+            auto *zero=nir_imm_intN_t(&b_,0,bytes*8);
+            auto *guard=nir_push_if(&b_,nir_ine_imm(&b_,nir_iand_imm(&b_,args[1].ssa,1),0));
+            AirVal element{};
+            if (!lower_load(args[0].ptr,vec.elem_type,1,element)) return false;
+            nir_pop_if(&b_,guard);
+            out.ssa=nir_if_phi(&b_,element.ssa,zero);
+            return true;
+        }
         if (starts_with(name, "__tensorops_impl_matmul2d_op_") || starts_with(name, "__tensorops_impl_convolution2d_op_") ||
             name == "air.get_descriptor_size_tensor" || name.find("_private_tensor.") != std::string::npos)
             return lower_tensor_ops(name, args, out);
@@ -12460,7 +12479,10 @@ private:
                         // byte arrays and are owned by the TensorOps lowering.
                         if (starts_with(fnSize->name, "_ZN5metal18cooperative_tensorIDh"))
                             alloc_count=64;
-                        else if (starts_with(fnSize->name, "_ZN5metal6tensorIU14MTLthreadgroupDh"))
+                        else if (starts_with(fnSize->name, "_ZN5metal18cooperative_tensorIf"))
+                            alloc_count=128; // 32 FP32 accumulators per lane
+                        else if (starts_with(fnSize->name, "_ZN5metal6tensorIU9MTLdeviceDh") ||
+                                 starts_with(fnSize->name, "_ZN5metal6tensorIU14MTLthreadgroupDh"))
                             alloc_count=20;
                     }
                 }
