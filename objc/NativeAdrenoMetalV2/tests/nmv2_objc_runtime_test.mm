@@ -160,6 +160,7 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
 #include <cstring>
 #include <ctime>
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <string>
 #include <vector>
@@ -11163,6 +11164,166 @@ static void test_metal4_command_options(id<MTLDevice> dev) {
     puts("PASS: Metal 4 command_options");
 }
 
+extern "C" uint32_t nm_v2_test_draw_count(id);
+extern "C" id<MTLRenderPipelineState> nm_v2_test_mesh_pipeline(
+    id<MTLComputePipelineState>, id<MTLRenderPipelineState>);
+
+static void test_metal4_phase2_perf(id<MTLDevice> dev) {
+    if (!nmv2_bench_enabled()) return;
+    auto cs = [dev newComputePipelineStateWithFunction:make_synthetic_ir3_function(dev, @"p2_cs", MTLFunctionTypeKernel) error:nil];
+    auto pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = make_synthetic_ir3_function(dev, @"p2_vs", MTLFunctionTypeVertex);
+    pd.fragmentFunction = make_synthetic_ir3_function(dev, @"p2_fs", MTLFunctionTypeFragment);
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    auto ps = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    auto tex = [dev newTextureWithDescriptor:td];
+    auto buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(cs && ps && tex && buf);
+    auto measure = [](const char *name, auto work, int n=201) {
+        using Clock = std::chrono::steady_clock;
+        std::vector<double> samples;
+        for (int i=-5;i<n;i++) @autoreleasepool {
+            auto start=Clock::now();
+            work();
+            if (i>=0) samples.push_back(std::chrono::duration<double,std::micro>(Clock::now()-start).count());
+        }
+        std::sort(samples.begin(),samples.end());
+        printf("%s median_us=%.3f p99_us=%.3f\n",name,samples[n/2],samples[(99*n-1)/100]);
+        fflush(stdout);
+    };
+    for (int workers : {1,4}) measure(workers==1?"dispatch1":"dispatch4",[&] {
+        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^(size_t) {
+            @autoreleasepool {
+                auto cb=[dev newCommandBuffer];
+                auto alloc=[dev newCommandAllocator];
+                [cb beginCommandBufferWithAllocator:alloc];
+                auto ce=[cb computeCommandEncoder];
+                [ce setComputePipelineState:cs];
+                auto desc=[MTL4ArgumentTableDescriptor new];
+                desc.maxBufferBindCount=1;
+                auto table=[dev newArgumentTableWithDescriptor:desc error:nil];
+                assert(table);
+                [table setAddress:buf.gpuAddress atIndex:0];
+                [ce setArgumentTable:table];
+                for (int i=0;i<2000/workers;i++)
+                    [ce dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                [ce endEncoding];
+                [cb endCommandBuffer];
+                assert(!nm_v2_test_mtl4_cb_error_code(cb) && nm_v2_test_mtl4_dispatch_count(cb)==2000u/workers);
+            }
+        });
+    });
+    auto q=[dev newCommandQueue];
+    auto mesh = nm_v2_test_mesh_pipeline(cs, ps);
+    measure("mesh64", [&] {
+        auto cb = [dev newCommandBuffer];
+        auto alloc = [dev newCommandAllocator];
+        [cb beginCommandBufferWithAllocator:alloc];
+        auto rp = [MTL4RenderPassDescriptor new];
+        rp.colorAttachments[0].texture = tex;
+        auto re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:mesh];
+        [re drawMeshThreadgroups:MTLSizeMake(64,1,1)
+            threadsPerObjectThreadgroup:MTLSizeMake(1,1,1)
+              threadsPerMeshThreadgroup:MTLSizeMake(32,1,1)];
+        [re endEncoding];
+        [cb endCommandBuffer];
+        assert(!nm_v2_test_mtl4_cb_error_code(cb));
+        assert(nm_v2_test_mtl4_dispatch_count(cb) == 1 && nm_v2_test_draw_count(cb) == 1);
+    });
+    for (int n : {256,500}) {
+        measure(n==256?"m4draw256":"m4draw500",[&] {
+            auto cb=[dev newCommandBuffer];
+            auto alloc=[dev newCommandAllocator];
+            [cb beginCommandBufferWithAllocator:alloc];
+            auto rp=[MTL4RenderPassDescriptor new];
+            rp.colorAttachments[0].texture=tex;
+            auto re=[cb renderCommandEncoderWithDescriptor:rp];
+            assert(re);
+            [re setRenderPipelineState:ps];
+            for(int i=0;i<n;i++) [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [re endEncoding];
+            assert(nm_v2_test_draw_count(cb) == (unsigned)n);
+            [cb endCommandBuffer];
+            assert(!nm_v2_test_mtl4_cb_error_code(cb));
+        });
+        measure(n==256?"m3draw256":"m3draw500",[&] {
+            auto cb=[q commandBuffer];
+            auto rp=[MTLRenderPassDescriptor new];
+            rp.colorAttachments[0].texture=tex;
+            auto re=[cb renderCommandEncoderWithDescriptor:rp];
+            assert(re);
+            [re setRenderPipelineState:ps];
+            for(int i=0;i<n;i++) [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [re endEncoding];
+            assert(nm_v2_test_draw_count(cb) == (unsigned)n);
+            assert(!cb.error);
+        });
+    }
+    measure("unified",[&] {
+        auto cb=[dev newCommandBuffer];
+        auto alloc=[dev newCommandAllocator];
+        [cb beginCommandBufferWithAllocator:alloc];
+        auto ce=[cb computeCommandEncoder];
+        [ce setComputePipelineState:cs];
+        for(int i=0;i<32;i++) {
+            [ce fillBuffer:buf range:NSMakeRange(0,64) value:0];
+            [ce dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        }
+        [ce endEncoding];
+        [cb endCommandBuffer];
+        assert(!nm_v2_test_mtl4_cb_error_code(cb) && nm_v2_test_mtl4_dispatch_count(cb)==32);
+        assert(nm_v2_test_mtl4_op_count(cb) >= 64);
+    });
+    measure("split",[&] {
+        auto cb=[q commandBuffer];
+        for(int i=0;i<32;i++) {
+            auto be=[cb blitCommandEncoder];
+            [be fillBuffer:buf range:NSMakeRange(0,64) value:0];
+            [be endEncoding];
+            auto ce=[cb computeCommandEncoder];
+            [ce setComputePipelineState:cs];
+            [ce dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [ce endEncoding];
+        }
+        assert(cb && !cb.error);
+    });
+    constexpr NSUInteger triangles=65536;
+    auto vb=[dev newBufferWithLength:triangles*36 options:MTLResourceStorageModeShared];
+    float *v=(float *)vb.contents;
+    for (NSUInteger i=0;i<triangles;i++) {
+        float x=i%256, y=i/256;
+        float t[]={x,y,0,x+1,y,0,x,y+1,0};
+        memcpy(v+9*i,t,sizeof(t));
+    }
+    auto geom=[MTL4AccelerationStructureTriangleGeometryDescriptor new];
+    geom.vertexBuffer=(MTL4BufferRange){vb.gpuAddress,vb.length};
+    geom.vertexStride=12;
+    geom.vertexFormat=MTLAttributeFormatFloat3;
+    geom.triangleCount=triangles;
+    auto desc=[MTL4PrimitiveAccelerationStructureDescriptor new];
+    desc.geometryDescriptors=@[geom];
+    desc.usage=MTLAccelerationStructureUsageRefit;
+    auto blas=[dev newAccelerationStructureWithSize:[dev accelerationStructureSizesWithDescriptor:desc].accelerationStructureSize];
+    auto cb=[dev newCommandBuffer];
+    auto alloc=[dev newCommandAllocator];
+    [cb beginCommandBufferWithAllocator:alloc];
+    auto ce=[cb computeCommandEncoder];
+    assert(ce && blas);
+    MTL4BufferRange scratch={};
+    [ce buildAccelerationStructure:blas descriptor:desc scratchBuffer:scratch];
+    measure("refit65k",[&] {
+        v[2]+=0.01f;
+        [ce refitAccelerationStructure:blas descriptor:desc destination:nil scratchBuffer:scratch];
+        assert(!nm_v2_test_mtl4_cb_error_code(cb));
+    },11);
+    [ce endEncoding];
+    [cb endCommandBuffer];
+
+}
+
 static void test_metal4_minimal_frontend(id<MTLDevice> dev) {
     assert([dev supportsFamily:MTLGPUFamilyMetal4]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMTL4CommandQueue)));
@@ -12156,6 +12317,10 @@ static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
                                                                                   width:32
                                                                                  height:32
                                                                               mipmapped:NO];
+    // The two custom sample positions below require a matching MSAA attachment.
+    td.textureType = MTLTextureType2DMultisample;
+    td.sampleCount = 2;
+    td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
     id<MTLBuffer> idxBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
@@ -12194,6 +12359,7 @@ static void test_metal4_rpd_sample_positions_and_zero_draws(id<MTLDevice> dev) {
                    indexBuffer:idxBuf.gpuAddress
              indexBufferLength:64
                  instanceCount:0];
+    assert(nm_v2_test_draw_count(cb4) == 0 && !nm_v2_test_mtl4_cb_error_code(cb4));
     [re1 endEncoding];
 
     // Pass 2: no custom sample positions -> reused RPD must reset sample position count to 0.
@@ -13089,6 +13255,34 @@ extern "C" bool nm_v2_soft_rt_trace_tlas(id<MTLAccelerationStructure> tlas,
                                          nm::rt::Hit *outHit,
                                          bool (*acceptFn)(const nm::rt::Hit *, void *),
                                          void *ctx);
+
+static void test_metal4_refit_bounds(id<MTLDevice>) {
+    for (bool hw : {false, true}) {
+        nm::rt::Blas blas;
+        for (unsigned i = 0; i < 37; ++i) {
+            float x = 2.f * i;
+            nm::rt::TriPrim t{};
+            t.v0 = {x, 0, 0};
+            t.v1 = {x+1, 0, 0};
+            t.v2 = {x, 1, 0};
+            t.primIndex = i;
+            blas.triangles.push_back(t);
+        }
+        nm::rt::build_triangle_blas(blas, hw);
+        const auto order = blas.primIndices;
+        for (auto &t : blas.triangles)
+            for (auto v : {&t.v0, &t.v1, &t.v2}) v->x += 128;
+        assert(nm::rt::refit_triangle_blas(blas));
+        assert(order == blas.primIndices && blas.rootBounds.lo.x == 128 && blas.rootBounds.hi.x == 201);
+        for (unsigned i = 0; i < 37; ++i) {
+            nm::rt::Hit hit{};
+            nm::rt::traverse_blas(blas, {128.25f+2*i, .25f, 1}, {0,0,-1}, 0, 0, 0, 0, false, {}, hit);
+            assert(hit.type == nm::rt::HitType::Triangle && hit.primitiveId == i);
+        }
+        blas.triangles.pop_back();
+        assert(!nm::rt::refit_triangle_blas(blas));
+    }
+}
 
 static void test_metal4_soft_rt_bvh_instancing_motion_and_curves(id<MTLDevice> dev) {
     assert(dev.supportsRaytracing && dev.supportsPrimitiveMotionBlur);
@@ -15872,6 +16066,7 @@ int main() {
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
         NMV2_RUN_TEST(test_metal4_m89_selectors, dev);
         NMV2_RUN_TEST(test_metal4_m89_fx, dev);
+        NMV2_RUN_TEST(test_metal4_phase2_perf, dev);
         NMV2_RUN_TEST(test_metal4_minimal_frontend, dev);
         NMV2_RUN_TEST(test_metal4_q1_timeout, dev);
         NMV2_RUN_TEST(test_metal4_q1_rid, dev);
@@ -15906,6 +16101,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_sparse_regions, dev);
         NMV2_RUN_TEST(test_metal4_rate_map_invariants, dev);
         NMV2_RUN_TEST(test_metal4_ml_fp16_prewarm_and_fallback, dev);
+        NMV2_RUN_TEST(test_metal4_refit_bounds, dev);
         NMV2_RUN_TEST(test_metal4_soft_rt_bvh_instancing_motion_and_curves, dev);
         NMV2_RUN_TEST(test_metal4_as_encoder_ops, dev);
         NMV2_RUN_TEST(test_metal4_ml_activation_and_norm_ops, dev);

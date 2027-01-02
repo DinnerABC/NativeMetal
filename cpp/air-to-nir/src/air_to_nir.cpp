@@ -5293,7 +5293,7 @@ private:
         return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
     }
 
-    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u) {
+    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u, bool matrix_lane_pair = false) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(res_tid)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
@@ -5403,7 +5403,7 @@ private:
             }
             return true;
         }
-        if (res_tid < cur_mod_->types.size() &&
+        if (!matrix_lane_pair && res_tid < cur_mod_->types.size() &&
             (cur_mod_->types[res_tid].kind == TypeKind::Array || is_non_nir_vector_type(res_tid)) &&
             cur_mod_->types[res_tid].count <= 64u) {
             out.is_agg = true;
@@ -11406,6 +11406,13 @@ private:
             nir_def *r_term = nir_imul(&b_, gr, row_s);
             nir_def *d0 = nir_imul_imm(&b_, nir_iadd(&b_, nir_imul(&b_, gc0, col_s), r_term), static_cast<int64_t>(elem_bytes));
             nir_def *d1 = nir_imul_imm(&b_, nir_iadd(&b_, nir_imul(&b_, gc1, col_s), r_term), static_cast<int64_t>(elem_bytes));
+            // The matrix type represents exactly two elements per lane.
+            // Preserve scalar alignment and the scalar path for transposed views.
+            uint64_t stride = 0;
+            if ((args[0].ptr.kind == PtrKind::DeviceBuffer ||
+                 args[0].ptr.kind == PtrKind::ThreadgroupBuffer) &&
+                eval_const_u64(col_s, stride) && stride == 1)
+                return lower_load(offset_ptr_bytes(args[0].ptr, d0), inst.type_id, elem_bytes, out, 0, true);
             AirVal e0, e1;
             if (!lower_load(offset_ptr_bytes(args[0].ptr, d0), elem_tid, elem_bytes, e0) ||
                 !lower_load(offset_ptr_bytes(args[0].ptr, d1), elem_tid, elem_bytes, e1)) {
@@ -11433,6 +11440,11 @@ private:
             nir_def *r_term = nir_imul(&b_, gr, row_s);
             nir_def *d0 = nir_imul_imm(&b_, nir_iadd(&b_, nir_imul(&b_, gc0, col_s), r_term), static_cast<int64_t>(elem_bytes));
             nir_def *d1 = nir_imul_imm(&b_, nir_iadd(&b_, nir_imul(&b_, gc1, col_s), r_term), static_cast<int64_t>(elem_bytes));
+            uint64_t stride = 0;
+            if ((args[1].ptr.kind == PtrKind::DeviceBuffer ||
+                 args[1].ptr.kind == PtrKind::ThreadgroupBuffer) &&
+                eval_const_u64(col_s, stride) && stride == 1)
+                return lower_store(offset_ptr_bytes(args[1].ptr, d0), args[0], elem_bytes);
             AirVal v0, v1;
             v0.type_id = elem_tid; v0.ssa = nir_channel(&b_, a0(), 0);
             v1.type_id = elem_tid; v1.ssa = nir_channel(&b_, a0(), 1);

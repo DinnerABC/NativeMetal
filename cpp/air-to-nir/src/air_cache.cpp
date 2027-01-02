@@ -808,9 +808,10 @@ static NmAirCacheStatus encode_snapshot(const NmAirCacheKey *key, const NmAirCom
     }
     const std::string rev = nm_air_compiler_revision();
 
-    // Build payload first so we can SHA-256 checksum it cleanly
-    std::vector<uint8_t> payload;
-    payload.reserve(shader->ir3_byte_count + 1024);
+    // Leave room for the header. Hash in place without copying the IR3 payload.
+    auto &payload = file_buf;
+    payload.reserve(shader->ir3_byte_count + 1152);
+    payload.resize(128);
     put_bytes(payload, rev.data(), rev.size());
     serialize_reflection_scalars(payload, r);
     put_bytes(payload, shader->ir3_bytes, shader->ir3_byte_count);
@@ -901,39 +902,41 @@ static NmAirCacheStatus encode_snapshot(const NmAirCacheKey *key, const NmAirCom
     }
 
     // Build fixed 128-byte header; v3 authenticates header[0..96) || payload under file_sha
-    if (payload.size() > kMaxCacheFileBytes - 128u) {
+    const size_t payload_size = payload.size() - 128;
+    if (payload_size > kMaxCacheFileBytes - 128u) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
 
-    file_buf.reserve(128 + payload.size());
-    put_u32(file_buf, kCacheMagic);
-    put_u32(file_buf, NM_AIR_CACHE_FORMAT_VERSION);
-    put_u32(file_buf, NM_AIR_CABI_VERSION);
-    put_u32(file_buf, r.chip_id);
-    put_u32(file_buf, static_cast<uint32_t>(payload.size()));
-    put_u32(file_buf, static_cast<uint32_t>(rev.size()));
-    put_u32(file_buf, static_cast<uint32_t>(shader->ir3_byte_count));
-    put_u32(file_buf, r.binding_count);
-    put_u32(file_buf, r.input_count);
-    put_u32(file_buf, r.output_count);
-    put_u32(file_buf, r.func_constant_count);
-    put_u32(file_buf, r.ubo_range_count);
-    put_u32(file_buf, r.inline_sampler_count);
-    put_u32(file_buf, r.imm_word_count);
-    put_u32(file_buf, 0u); // reserved0
-    put_u32(file_buf, 0u); // reserved1
-    put_bytes(file_buf, key->bytes, 32);
-    if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
+    std::vector<uint8_t> header;
+    header.reserve(128);
+    put_u32(header, kCacheMagic);
+    put_u32(header, NM_AIR_CACHE_FORMAT_VERSION);
+    put_u32(header, NM_AIR_CABI_VERSION);
+    put_u32(header, r.chip_id);
+    put_u32(header, static_cast<uint32_t>(payload_size));
+    put_u32(header, static_cast<uint32_t>(rev.size()));
+    put_u32(header, static_cast<uint32_t>(shader->ir3_byte_count));
+    put_u32(header, r.binding_count);
+    put_u32(header, r.input_count);
+    put_u32(header, r.output_count);
+    put_u32(header, r.func_constant_count);
+    put_u32(header, r.ubo_range_count);
+    put_u32(header, r.inline_sampler_count);
+    put_u32(header, r.imm_word_count);
+    put_u32(header, 0u); // reserved0
+    put_u32(header, 0u); // reserved1
+    put_bytes(header, key->bytes, 32);
+    if (header.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
 
     uint8_t file_sha[32]{};
-    if (!nm::air::sha256_bytes_two_part(file_buf.data(), 96, payload.data(), payload.size(), file_sha)) {
+    if (!nm::air::sha256_bytes_two_part(header.data(), 96, payload.data() + 128, payload_size, file_sha)) {
         return NM_AIR_CACHE_ERR_IO;
     }
 
-    put_bytes(file_buf, file_sha, 32);
+    put_bytes(header, file_sha, 32);
     // Header must be exactly 128 bytes
-    if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
-    put_bytes(file_buf, payload.data(), payload.size());
+    if (header.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
+    std::memcpy(payload.data(), header.data(), 128);
 
     return NM_AIR_CACHE_STORED;
 }
@@ -1320,13 +1323,14 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
                                         std::shared_ptr<const MappedAirPack> &out_pack) {
     static std::mutex s_pack_mu;
     static std::vector<std::shared_ptr<MappedAirPack>> s_packs;
-    std::lock_guard<std::mutex> lk(s_pack_mu);
+    std::unique_lock<std::mutex> lk(s_pack_mu);
     for (const auto &p : s_packs) {
         if (p->path == pack_path && (allow_mmap || p->fd >= 0)) {
             out_pack = p;
             return NM_AIR_CACHE_HIT;
         }
     }
+    lk.unlock(); // File I/O and index verification are independent across packs.
     ScopedFd fd_guard(::open(pack_path, O_RDONLY | O_CLOEXEC));
     if (fd_guard.fd < 0) {
         return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
@@ -1414,6 +1418,13 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
         entry->mapped_base = base;
         entry->fd = -1;
         entry->count = count;
+    }
+    lk.lock();
+    for (const auto &p : s_packs) {
+        if (p->path == pack_path && (allow_mmap || p->fd >= 0)) {
+            out_pack = p;
+            return NM_AIR_CACHE_HIT;
+        }
     }
     // Replace any existing entry for the same path and keep s_packs bounded so distinct paths never leak fds.
     s_packs.erase(

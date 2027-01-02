@@ -1868,17 +1868,17 @@ nm_v2_mtl4_flush_render_tables(__unsafe_unretained NMV2MTL4RenderCommandEncoder 
         nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_UNSUPPORTED,@"Mesh scratch budget exceeded");
         return;
     }
-    auto payload=[_device newBufferWithLength:p->_objectKernel?groups*16384:16384 options:MTLResourceStorageModeShared];
-    auto gridArgs=[_device newBufferWithLength:p->_objectKernel?groups*16:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> payload=p->_objectKernel ? [_device newBufferWithLength:groups*16384 options:MTLResourceStorageModeShared] : nil;
+    id<MTLBuffer> gridArgs=p->_objectKernel ? [_device newBufferWithLength:groups*16 options:MTLResourceStorageModeShared] : nil;
     auto record=[_device newBufferWithLength:records*p->_stride options:MTLResourceStorageModeShared];
     id<MTLBuffer> checked=input?[_device newBufferWithLength:16 options:MTLResourceStorageModeShared]:nil;
-    if ((input && !checked) || !payload || !gridArgs || !record || !nm_v2_mtl4_ensure_render_enc(self)) {
+    if ((input && !checked) || (p->_objectKernel && (!payload || !gridArgs)) || !record || !nm_v2_mtl4_ensure_render_enc(self)) {
         nm_v2_mtl4_report_cb_error(_underlyingCB,NM_V2_ERR_BACKEND,@"Mesh storage or pass allocation failed");
         return;
     }
     // Undispatched child slots must emit no triangles, including on BO reuse.
     memset(record.contents,0,record.length);
-    memset(gridArgs.contents,0,gridArgs.length);
+    if (gridArgs) memset(gridArgs.contents,0,gridArgs.length);
     [self _splitRenderPass];
     auto ce=[_underlyingCB computeCommandEncoder];
     if (!ce) {
@@ -2200,7 +2200,7 @@ static inline uint32_t nm_v2_mtl4_barrier_mode(MTLStages src, MTLStages dst,
         _computeEnc = [_underlyingCB computeCommandEncoder];
         _rawComputeEnc = [_computeEnc isKindOfClass:[NMV2ComputeCommandEncoder class]]
             ? (NMV2ComputeCommandEncoder *)_computeEnc : nil;
-        _cCache->reset(); // A blit split creates a fresh encoder with no bindings.
+        if (_cCache->table) _cCache->reset(); // Fresh encoder has no bindings.
         if (_label) _computeEnc.label = _label;
         if (_pso) [_computeEnc setComputePipelineState:_pso];
         for (NSUInteger i = 0u; i < _tgMem.size(); ++i) {
@@ -2887,6 +2887,24 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [self _transferSparse:nil from:0 to:buffer offset:range.location size:range.length value:value];
         return;
     }
+    // Serial native encoders share the command plan. Preserve the blit's
+    // access tracking and discard cached compute bindings on a batch split.
+    if (!_ended && _rawComputeEnc && _rawComputeEnc->_dispatchType == MTLDispatchTypeSerial &&
+        [buffer isKindOfClass:NMV2Buffer.class]) {
+        __unsafe_unretained NMV2Buffer *b = (NMV2Buffer *)buffer;
+        __unsafe_unretained NMV2CommandBuffer *cb = _rawComputeEnc->_cmdBuf;
+        if (cb && cb->_batch && !b->_isGpuRo && !b->_placementMap && range.length &&
+            range.location <= b->_length && range.length <= b->_length - range.location) {
+            BOOL split = NO;
+            nm4_fill_buffer(cb, b, range, value, &split);
+            if (split) {
+                [_computeEnc endEncoding];
+                _rawComputeEnc = nil;
+                _computeEnc = nil;
+            }
+            return;
+        }
+    }
     [[self _ensureBlit] fillBuffer:buffer range:range value:value];
 }
 
@@ -2965,7 +2983,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
 // Translate MTL4 address ranges before invoking the shared CPU BVH builder.
 // Validate the entire indexed extent before reading any vertex.
-static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStructureDescriptor *desc) {
+static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStructureDescriptor *desc, bool refit=false) {
     auto bytes=nm_rt_compute_sizes(desc).accelerationStructureSize;
     if (!bytes || bytes>dst->_storage.length) return false;
     auto st=nm_v2_state(dst.device);
@@ -3017,7 +3035,7 @@ static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStruc
         return nm_rt_build_as_from_descriptor(dst,t);
     }
     if (![desc isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class])
-        return nm_rt_build_as_from_descriptor(dst,desc);
+        return nm_rt_build_as_from_descriptor(dst,desc,refit);
     auto pd=(MTL4PrimitiveAccelerationStructureDescriptor *)desc;
     auto geoms=[NSMutableArray new];
     for (id raw in pd.geometryDescriptors) {
@@ -3091,8 +3109,10 @@ static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStruc
             if (!t.indexBuffer || io%bytes || g.triangleCount>g.indexBuffer.length/(3*bytes)) return false;
             auto data=(const uint8_t *)nm_rt_mapping(t.indexBuffer);
             if (!data) return false;
-            for (NSUInteger i=0;i<g.triangleCount*3;i++)
-                if (nm_rt_read_index(data+io,g.indexType,i)>last) return false;
+            const auto type=g.indexType;
+            const NSUInteger count=g.triangleCount*3;
+            for (NSUInteger i=0;i<count;i++)
+                if (nm_rt_read_index(data+io,type,i)>last) return false;
         } else if (g.triangleCount*3>last+1) return false;
         [geoms addObject:t];
     }
@@ -3101,7 +3121,7 @@ static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStruc
     converted.motionKeyframeCount=pd.motionKeyframeCount;
     converted.motionStartTime=pd.motionStartTime; converted.motionEndTime=pd.motionEndTime;
     converted.motionStartBorderMode=pd.motionStartBorderMode; converted.motionEndBorderMode=pd.motionEndBorderMode;
-    return nm_rt_build_as_from_descriptor(dst,converted);
+    return nm_rt_build_as_from_descriptor(dst,converted,refit);
 }
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
@@ -3146,8 +3166,7 @@ static bool nm_build_m4_as(NMV2AccelerationStructure *dst, MTL4AccelerationStruc
         [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Unsupported MTL4 acceleration structure refit"];
         return;
     }
-    // Software refit performs a full rebuild.
-    if (!nm_build_m4_as((NMV2AccelerationStructure *)target, descriptor))
+    if (!nm_build_m4_as((NMV2AccelerationStructure *)target, descriptor, target == sourceAccelerationStructure))
         [self _reportIndirectError:NM_V2_ERR_UNSUPPORTED message:@"Invalid refit geometry or range"];
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
@@ -5887,6 +5906,27 @@ extern "C" BOOL nm_v2_test_mtl4_flush_compute_args(id encObj,
 extern "C" uint32_t nm_v2_test_mtl4_fence_last_signal_stages(id fenceObj) {
     if (![fenceObj isKindOfClass:[NMV2Fence class]]) return 0u;
     return ((NMV2Fence *)fenceObj)->_lastSignalStages.load(std::memory_order_acquire);
+}
+
+extern "C" uint32_t nm_v2_test_draw_count(id cb) {
+    if ([cb isKindOfClass:NMV2MTL4CommandBuffer.class])
+        cb = ((NMV2MTL4CommandBuffer *)cb)->_underlyingCB;
+    return ((NMV2CommandBuffer *)cb)->_diagDrawCount;
+}
+
+// Exercise mesh command recording independently of the host MSL compiler.
+extern "C" id<MTLRenderPipelineState> nm_v2_test_mesh_pipeline(
+    id<MTLComputePipelineState> mesh, id<MTLRenderPipelineState> raster) {
+    auto p = [NMV2MeshPipeline new];
+    p->_device = raster.device;
+    p->_meshKernel = mesh;
+    p->_raster = raster;
+    p->_meshLimit = 32;
+    p->_stride = 256;
+    p->_indices = 3;
+    p->_children = 1;
+    p->_topology = MTLPrimitiveTypeTriangle;
+    return p;
 }
 
 extern "C" uint32_t nm_v2_test_mtl4_dispatch_count(id cb4) {

@@ -3422,6 +3422,16 @@ impl CommandPlan {
         fb_fetch_only: bool,
         cs_scope_hint: u8,
     ) {
+        // Consecutive unscoped device flushes have no intervening work.
+        // Never fold a fence, stage transition, FB fetch or texture-only hint.
+        if flush_cache && invalidate_cache && !fb_fetch_only && cs_scope_hint == 0
+            && matches!(self.ops.last(), Some(PlannedOp::ExplicitBarrier {
+                flush_cache: true, invalidate_cache: true, fb_fetch_only: false,
+                cs_scope_hint: 0, cs_tex_scope: false, src_stages: 0, dst_stages: 0, res_hints: 0,
+            }))
+        {
+            return;
+        }
         self.ops.push(PlannedOp::ExplicitBarrier {
             flush_cache,
             invalidate_cache,
@@ -12701,6 +12711,22 @@ mod plan_arena_tests {
             0,
             batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
         )
+    }
+
+    #[test]
+    fn duplicate_full_barriers_preserve_scopes_and_dispatch_boundaries() {
+        let mut plan = new_plan();
+        for _ in 0..256 {
+            plan.explicit_barrier(true, true);
+        }
+        assert_eq!(plan.ops.len(), 1);
+        plan.explicit_barrier_scoped_hint(true, true, false, 1);
+        plan.explicit_barrier(true, true);
+        plan.explicit_barrier_stages(true, true, 1, 2, 0);
+        plan.explicit_barrier(true, true);
+        plan.dispatch_compute_unaligned_slice([1; 3], [1; 3], [0; 3], None, &[], &[]);
+        plan.explicit_barrier(true, true);
+        assert_eq!(plan.ops.len(), 7);
     }
 
     #[test]

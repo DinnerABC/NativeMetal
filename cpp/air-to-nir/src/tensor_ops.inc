@@ -203,12 +203,23 @@ bool lower_tensor_ops(const std::string &name, const std::vector<AirVal> &a, Air
         auto *x=nir_umod(&b_,i,cols),*y=nir_udiv(&b_,i,cols);
         nir_store_var(&b_,inner,nir_imm_int(&b_,0),1);
         nir_store_var(&b_,acc,nir_imm_float(&b_,0),1);
+        // Byte offsets use the same wrapping u32 arithmetic as address().
+        // Increment the two offsets without changing reduction order or precision.
+        auto *ao=create_temp_var(glsl_uint_type(),"a_offset");
+        auto *bo=create_temp_var(glsl_uint_type(),"b_offset");
+        nir_store_var(&b_,ao,nir_imul(&b_,A.sy,y),1);
+        nir_store_var(&b_,bo,nir_imul(&b_,B.sx,x),1);
         auto *dot=nir_push_loop(&b_);
         auto *k=nir_load_var(&b_,inner);
         stop(nir_uge(&b_,k,limit));
         struct _nir_load_global_indices load{}; load.align_mul=2;
-        auto *u=_nir_build_load_global(&b_,1,16,address(A,k,y),load);
-        auto *v=_nir_build_load_global(&b_,1,16,address(B,x,k),load);
+        auto advance=[&](nir_variable *offset,nir_def *base,nir_def *stride) {
+            auto *pos=nir_load_var(&b_,offset);
+            nir_store_var(&b_,offset,nir_iadd(&b_,pos,stride),1);
+            return nir_iadd(&b_,base,nir_u2u64(&b_,pos));
+        };
+        auto *u=_nir_build_load_global(&b_,1,16,advance(ao,A.base,A.sx),load);
+        auto *v=_nir_build_load_global(&b_,1,16,advance(bo,B.base,B.sy),load);
         auto widen=[&](nir_def *value){ return bfloat ? bf16_to_f32(value) : nir_f2f32(&b_,value); };
         nir_store_var(&b_,acc,nir_fadd(&b_,nir_fmul(&b_,widen(u),widen(v)),nir_load_var(&b_,acc)),1);
         nir_store_var(&b_,inner,nir_iadd_imm(&b_,k,1),1);

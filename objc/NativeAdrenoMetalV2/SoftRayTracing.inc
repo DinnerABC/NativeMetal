@@ -283,12 +283,17 @@ static nm::rt::Mat4x3 nm_rt_from_mtl4x3(const MTLPackedFloat4x3 &m) {
 }
 
 static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
-                                           MTLAccelerationStructureDescriptor *descriptor) {
+                                           MTLAccelerationStructureDescriptor *descriptor, bool refit = false) {
     if (!as || !descriptor) return false;
     if ([descriptor isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
         auto *pdesc = (MTLPrimitiveAccelerationStructureDescriptor *)descriptor;
         as->_isTlas = NO;
+        auto old = std::move(as->_blas);
         as->_blas = nm::rt::Blas{};
+        if (refit && old.kind == nm::rt::PrimKind::Triangle) {
+            as->_blas.triangles.swap(old.triangles);
+            as->_blas.triangles.clear();
+        }
         bool sawMotion = false, sawCurve = false;
         NSArray<MTLAccelerationStructureGeometryDescriptor *> *geoms = pdesc.geometryDescriptors;
         if ([geoms.firstObject isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class]) {
@@ -343,17 +348,20 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
                 const uint8_t *ib = (const uint8_t *)nm_rt_mapping(tg.indexBuffer);
                 if (tg.indexBuffer && !ib) return false;
                 if (ib) ib += tg.indexBufferOffset;
-                for (NSUInteger ti = 0; ti < tg.triangleCount; ++ti) {
-                    const uint32_t i0 = nm_rt_read_index(ib, tg.indexType, ti * 3u + 0u);
-                    const uint32_t i1 = nm_rt_read_index(ib, tg.indexType, ti * 3u + 1u);
-                    const uint32_t i2 = nm_rt_read_index(ib, tg.indexType, ti * 3u + 2u);
+                const NSUInteger count = tg.triangleCount;
+                const auto type = tg.indexType;
+                const bool opaque = tg.opaque;
+                for (NSUInteger ti = 0; ti < count; ++ti) {
+                    const uint32_t i0 = nm_rt_read_index(ib, type, ti * 3u + 0u);
+                    const uint32_t i1 = nm_rt_read_index(ib, type, ti * 3u + 1u);
+                    const uint32_t i2 = nm_rt_read_index(ib, type, ti * 3u + 2u);
                     nm::rt::TriPrim tri{};
                     tri.v0 = nm_rt_read_vec3(vb, stride, i0);
                     tri.v1 = nm_rt_read_vec3(vb, stride, i1);
                     tri.v2 = nm_rt_read_vec3(vb, stride, i2);
                     tri.geomIndex = (uint32_t)gi;
                     tri.primIndex = (uint32_t)ti;
-                    tri.opaque = tg.opaque ? 1u : 0u;
+                    tri.opaque = opaque ? 1u : 0u;
                     as->_blas.triangles.push_back(tri);
                 }
             } else if ([gd isKindOfClass:[MTLAccelerationStructureMotionTriangleGeometryDescriptor class]]) {
@@ -426,7 +434,12 @@ static bool nm_rt_build_as_from_descriptor(NMV2AccelerationStructure *as,
         } else {
             const char *opt=getenv("NM_A740_HW_LEAF");
             const bool hw=!opt || !strcmp(opt,"1");
-            nm::rt::build_triangle_blas(as->_blas,hw);
+            if (refit && old.kind == nm::rt::PrimKind::Triangle) {
+                as->_blas.nodes.swap(old.nodes);
+                as->_blas.primIndices.swap(old.primIndices);
+            }
+            if (!refit || !nm::rt::refit_triangle_blas(as->_blas))
+                nm::rt::build_triangle_blas(as->_blas,hw);
             if (hw && (as->_storage.gpuAddress & 63u)) return false;
             nm::rt::serialize_triangle_blas_gpu(as->_blas, gpuBytes, hw);
             if (hw && getenv("NM_A740_LOG_LEAVES")) fprintf(stderr,"A740 static hardware leaves=%zu\n",as->_blas.primIndices.size());
@@ -602,6 +615,10 @@ static MTLAccelerationStructureSizes nm_rt_compute_sizes(MTLAccelerationStructur
                      scratchBuffer:(id<MTLBuffer>)scratchBuffer
                scratchBufferOffset:(NSUInteger)scratchBufferOffset {
     id<MTLAccelerationStructure> dst = destinationAccelerationStructure ?: sourceAccelerationStructure;
+    if (dst == sourceAccelerationStructure && !_ended && [dst isKindOfClass:NMV2AccelerationStructure.class]) {
+        nm_rt_build_as_from_descriptor((NMV2AccelerationStructure *)dst, descriptor, true);
+        return;
+    }
     [self buildAccelerationStructure:dst descriptor:descriptor
                        scratchBuffer:scratchBuffer scratchBufferOffset:scratchBufferOffset];
 }

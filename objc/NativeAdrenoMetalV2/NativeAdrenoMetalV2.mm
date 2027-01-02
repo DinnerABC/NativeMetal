@@ -35626,7 +35626,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     if (posCount) {
         MTLSamplePosition pts[4];
         bool valid = posCount <= 4 && posCount == rp.sample_count &&
-                     [desc getSamplePositions:pts count:4] == posCount;
+                     [desc getSamplePositions:pts count:posCount] == posCount;
         for (NSUInteger i = 0; valid && i < posCount; ++i) {
             float x = pts[i].x, y = pts[i].y;
             valid = x >= 0 && x <= 1 && y >= 0 && y <= 1;
@@ -36301,6 +36301,29 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
                sliceCount:slices levelCount:levels];
 }
 - (void)endEncoding {}
+static void nm4_fill_buffer(__unsafe_unretained NMV2CommandBuffer *cb,
+                            __unsafe_unretained NMV2Buffer *b, NSRange range,
+                            uint8_t value, BOOL *didSplit) {
+    [cb->_retainedObjects addObject:b];
+
+    // v228: Pure GPU fillBuffer for ALL byte alignments (4B-aligned uses CP_MEM_WRITE / A2D 32b;
+    // unaligned byte ranges use Adreno 750 A2D FMT6_8_UINT with zero batch splits or CPU drains).
+    std::vector<NMV2CmdPhysAccess> acc;
+    nm_v2_append_buffer_subrange_access(acc, b, (uint64_t)range.location, (uint64_t)range.length, YES);
+    if (![cb _recordCommandAccesses:acc allowSplit:YES outDidSplit:didSplit]) return;
+    const uint32_t dw = (uint32_t)value * 0x01010101u;
+    const int32_t frc = nm_v2_batch_blit_fill_buffer(
+        cb->_batch, b->_res.token_id, b->_res.token_generation,
+        b->_res.token_kind, b->_res.token_flags,
+        (uint64_t)range.location, (uint64_t)range.length, dw);
+    if (frc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(frc, @"nm_v2_batch_blit_fill_buffer failed");
+        }
+        return;
+    }
+    cb->_hasGpuCommands = YES;
+}
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Buffer *b = (NMV2Buffer *)buffer;
@@ -36319,25 +36342,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         nm_sparse_transfer(_cmdBuf, _sparseKernel, nil, 0, b, range.location, range.length, uint32_t(value)*0x01010101u);
         return;
     }
-    [_cmdBuf->_retainedObjects addObject:b];
-
-    // v228: Pure GPU fillBuffer for ALL byte alignments (4B-aligned uses CP_MEM_WRITE / A2D 32b;
-    // unaligned byte ranges use Adreno 750 A2D FMT6_8_UINT with zero batch splits or CPU drains).
-    std::vector<NMV2CmdPhysAccess> acc;
-    nm_v2_append_buffer_subrange_access(acc, b, (uint64_t)range.location, (uint64_t)range.length, YES);
-    if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
-    const uint32_t dw = (uint32_t)value * 0x01010101u;
-    const int32_t frc = nm_v2_batch_blit_fill_buffer(
-        _cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
-        b->_res.token_kind, b->_res.token_flags,
-        (uint64_t)range.location, (uint64_t)range.length, dw);
-    if (frc != NM_V2_OK) {
-        NMV2_LOCK(_cmdBuf) {
-            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(frc, @"nm_v2_batch_blit_fill_buffer failed");
-        }
-        return;
-    }
-    _cmdBuf->_hasGpuCommands = YES;
+    nm4_fill_buffer(_cmdBuf, b, range, value, nullptr);
 }
 // Caller has checked offsets, lengths, write permissions and overlap.
 static void nm4_copy_validated_buffers(__unsafe_unretained NMV2CommandBuffer *cb,
@@ -39984,7 +39989,8 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
     if (sCsMaxPerCb > 0u && _cmdBuf->_diagDispatchCount >= sCsMaxPerCb) {
         return;
     }
-    NMV2ComputePipelineState *origPipe = _unspecializedPipeline ? _unspecializedPipeline : _pipeline;
+    // The encoder owns both PSOs. Avoid shared ARC writes on every worker.
+    __unsafe_unretained NMV2ComputePipelineState *origPipe = _unspecializedPipeline ? _unspecializedPipeline : _pipeline;
     // Slot 31 is reserved for the VA table. Its specialization bit
     // selects the extended layout for direct placement arguments.
     uint32_t sparseMask = 0;
@@ -40103,7 +40109,9 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
     const BOOL needTpgCheck = (!origPipe->_isTpgSpecialized &&
         (origPipe->_pvtmemSizePerItem != 0u || wantNoSalu1x1Disp ||
          wantSubgroupW64Disp || wantSmallTpgDisp || wantWgsSpecDisp));
-    NMV2ComputePipelineState *activePipe = origPipe;
+    __unsafe_unretained NMV2ComputePipelineState *activePipe = origPipe;
+    // A newly compiled PSO may not enter the bounded LUT.
+    __attribute__((objc_precise_lifetime)) NMV2ComputePipelineState *specialization = nil;
     if (origPipe->_hasAirCompiled && origPipe->_function &&
         (wantGaMask != origPipe->_globalAddrBufMask || rawUboCnt > 0u || needTpgCheck)) {
         const uint32_t reqW = (uint32_t)threadsPerThreadgroup.width;
@@ -40177,7 +40185,7 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                 }
             }
             if (wantGaMask != origPipe->_globalAddrBufMask || uboSpecCount > 0u || needTpgCheck) {
-                NMV2ComputePipelineState *spec =
+                specialization =
                     [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup
                                                            largeBufferMask:largeBufMask
                                                               uboSpecCount:uboSpecCount
@@ -40185,7 +40193,7 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
                                                             uboSpecOffsets:(uboSpecCount ? origPipe->_idivUboOffsets : nullptr)
                                                              uboSpecValues:(uboSpecCount ? uboSpecVals : nullptr)
                                                                 uboSpecKey:uboSpecKey];
-                activePipe = spec ? spec : origPipe;
+                activePipe = specialization ? specialization : origPipe;
                 if (useFastLut && canCacheInLut) {
                     NMV2ComputePipelineState *storePso = activePipe ? activePipe : origPipe;
                     NMV2_LOCK(origPipe) {
@@ -40976,7 +40984,8 @@ static bool nm_valid_grid(MTLSize groups, MTLSize threads, MTLSize local, NSUInt
     BOOL wantTier2 = NO;
     NmV2ResourceInfo t2Tex{}, t2Smp{};
     if (!_tier2HeapsBound) {
-        NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+        __unsafe_unretained NMV2DeviceState *devSt = _cmdBuf->_deviceState;
+        if (!devSt) devSt = nm_v2_state(_cmdBuf->_device);
         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
             wantTier2 = YES;
         }
@@ -43627,7 +43636,8 @@ static inline __attribute__((always_inline)) void nm4_set_scissor(
 
     BOOL tier2JustBound = NO;
     if (!_tier2HeapsBound) {
-        NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
+        __unsafe_unretained NMV2DeviceState *devSt = _cmdBuf->_deviceState;
+        if (!devSt) devSt = nm_v2_cb_device_state(_cmdBuf);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
             if (nm_v2_batch_set_graphics_bindless_pair(
@@ -44108,6 +44118,28 @@ static inline __attribute__((always_inline)) void nm4_draw_direct(
     uint32_t pt = NM_PRIM_TRIANGLE_LIST;
     if (!nm_v2_map_prim_type(primitiveType, &pt)) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+        return;
+    }
+    // Stay out of the large state assembly frame on consecutive direct draws.
+    // A full dirty target already covers this pipeline's writes. Keep late
+    // heap publication, pending indices and framebuffer fetch on the slow path.
+    if (self->_hasDrawnInPass && !self->_ended && !self->_rateAttachment &&
+        !self->_pendingIndexedDrawCount && !self->_pipelineStateDirty &&
+        self->_pipeline && self->_slots && self->_cmdBuf && self->_cmdBuf->_batch &&
+        (self->_fbDirtyFullRt || !self->_pipeline->_fsColorWriteMask) &&
+        !self->_pipeline->_fsFbFetchMask && !self->_viewportScissorDirty &&
+        !self->_blendColorDirty && !self->_depthBiasDirty && !self->_depthStencilDirty &&
+        !self->_vsBindlessDirty && !self->_fsBindlessDirty &&
+        self->_hasEmittedVsBindless && self->_hasEmittedFsBindless &&
+        !self->_vsDirtyBufMask && !self->_fsDirtyBufMask &&
+        !self->_pipeline->_vsDirectUboCount && !self->_pipeline->_fsDirectUboCount &&
+        !self->_pipeline->_vertexBindingCount && !nm_v2_disable_bindless_skip() &&
+        (self->_tier2HeapsBound || (self->_cmdBuf->_deviceState &&
+            !self->_cmdBuf->_deviceState->_tier2HeapsReady.load(std::memory_order_acquire)))) {
+        const int32_t rc = nm_v2_batch_draw_primitives(self->_cmdBuf->_batch, pt,
+            (uint32_t)vertexStart, (uint32_t)vertexCount, (uint32_t)instanceCount, (uint32_t)baseInstance);
+        if (rc != NM_V2_OK) [self _recordError:rc message:@"Direct draw failed"];
+        else self->_cmdBuf->_diagDrawCount++;
         return;
     }
     NMV2DrawTail drawTail{};

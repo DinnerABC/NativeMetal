@@ -10809,6 +10809,29 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        // Direct dispatch cannot fail after validation. Avoid a transactional
+        // snapshot and two 32-slot arrays for the common zero/one binding case.
+        if f == NM_V2_COMPUTE_BUNDLE_DISPATCH && bnd.bound_count <= 1 {
+            let pc = if bnd.push_const_bytes == 0 {
+                &[][..]
+            } else {
+                unsafe { core::slice::from_raw_parts(bnd.push_consts, bnd.push_const_bytes as usize) }
+            };
+            let binding = if bnd.bound_count == 1 && unsafe { *bnd.bound_ids } != 0 {
+                let tok = unsafe { token_from_raw(*bnd.bound_ids, *bnd.bound_gens, *bnd.bound_kinds, 0) };
+                let write = bnd.bound_is_write.is_null() || unsafe { *bnd.bound_is_write } != 0;
+                Some((tok, if write { ACCESS_READ | ACCESS_WRITE } else { ACCESS_READ }))
+            } else {
+                None
+            };
+            p.dispatch_compute_unaligned_slice(
+                [bnd.gx, bnd.gy, bnd.gz],
+                [bnd.lx, bnd.ly, bnd.lz],
+                [bnd.last_lx, bnd.last_ly, bnd.last_lz],
+                None, binding.as_slice(), pc,
+            );
+            return NM_V2_OK;
+        }
         let res: Result<(), metal_plan::PlanError> = p.run_transactional(|p| {
             if (f & NM_V2_COMPUTE_BUNDLE_BINDLESS) != 0 {
                 let pool_tok = token_from_raw(

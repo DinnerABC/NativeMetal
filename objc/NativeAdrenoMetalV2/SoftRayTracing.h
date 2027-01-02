@@ -419,6 +419,35 @@ static inline void eval_curve(const CurvePrim &c, float t, Vec3 &pos, float &rad
 // ---------------------------------------------------------------------------
 // BLAS & TLAS builders
 // ---------------------------------------------------------------------------
+// build_bvh2 stores DFS preorder with an exclusive subtree end in each
+// interior node. Its right child follows the entire left subtree.
+static inline bool refit_triangle_blas(Blas &blas) {
+    if (blas.nodes.empty() || blas.primIndices.size() != blas.triangles.size()) return false;
+    for (size_t i = blas.nodes.size(); i-- > 0;) {
+        auto &n = blas.nodes[i];
+        Aabb box;
+        if (n.primCount) {
+            for (uint32_t j = 0; j < n.primCount; ++j) {
+                const auto &t = blas.triangles[blas.primIndices[n.leftOrFirst + j]];
+                box.expand(t.v0);
+                box.expand(t.v1);
+                box.expand(t.v2);
+            }
+        } else {
+            const auto &left = blas.nodes[i + 1];
+            const auto &right = blas.nodes[left.primCount ? i + 2 : left.leftOrFirst];
+            for (auto child : {&left, &right}) {
+                box.expand(Vec3{child->minX, child->minY, child->minZ});
+                box.expand(Vec3{child->maxX, child->maxY, child->maxZ});
+            }
+        }
+        n.minX = box.lo.x; n.minY = box.lo.y; n.minZ = box.lo.z;
+        n.maxX = box.hi.x; n.maxY = box.hi.y; n.maxZ = box.hi.z;
+        if (!i) blas.rootBounds = box;
+    }
+    return true;
+}
+
 static inline void build_triangle_blas(Blas &blas, bool hardware=false) {
     blas.kind = PrimKind::Triangle;
     std::vector<Aabb> bounds(blas.triangles.size());
